@@ -318,7 +318,7 @@ export class TaskInterventionRoute {
       } else if (isRunning && ensureOnly) {
         result = {suppressed:true,deliveryId:request.deliveryId ?? "",reason:"already_running"};
       } else if (isRunning) {
-        result = heldHumanRetry || message.source === "coordinator_request"
+        result = heldHumanRetry || message.source === "coordinator_request" || message.source === "card_link_unbound"
           ? await this.deps.runningInterventionTransition.queueOnly(task, message)
           : await this.deps.runningInterventionTransition.deliver(task, message, {
               queueIfUndelivered: request.queueIfRunning ?? true,
