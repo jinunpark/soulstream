@@ -1,4 +1,5 @@
-import { memo, useId, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { memo, useEffect, useId, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Clock, Wrench, X } from "lucide-react";
 import type { ChatMessage } from "../../lib/flatten-tree";
 import { cn } from "../../lib/cn";
@@ -10,18 +11,30 @@ import { EventTruncationMetadata } from "./EventTruncationMetadata";
 import { stripEventTruncationSuffix } from "../../lib/event-truncation-display";
 
 /** 그룹 내 개별 tool call 항목 (truncation lazy load 포함) */
-const ToolCallItem = memo(function ToolCallItem({
+export const ToolCallItem = memo(function ToolCallItem({
   msg,
   presentation = "default",
   sessionId,
+  focused = false,
+  focusRequestId,
 }: {
   msg: ChatMessage;
   presentation?: "default" | "manuscript";
   sessionId?: string;
+  focused?: boolean;
+  focusRequestId?: number;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [dismissedFocusRequest, setDismissedFocusRequest] = useState<number | null>(null);
   const legacyContent = useLazyLoadContent(msg);
   const traceContent = useLazyLoadToolTrace(msg);
+  const forcedOpen = focused
+    && focusRequestId !== undefined
+    && dismissedFocusRequest !== focusRequestId;
+  const isExpanded = expanded || forcedOpen;
+  useEffect(() => {
+    if (forcedOpen) traceContent.loadTrace();
+  }, [forcedOpen, traceContent.loadTrace]);
   const isDone = msg.toolResult !== undefined || msg.toolDurationMs !== undefined;
   const statusIcon = msg.isError ? "\u274C" : isDone ? "\u2705" : "\u{1F528}";
   const hasTrace = !!msg.toolTraceId;
@@ -39,14 +52,18 @@ const ToolCallItem = memo(function ToolCallItem({
     : "";
 
   const toggleExpanded = () => {
-    const next = !expanded;
+    if (forcedOpen) {
+      setDismissedFocusRequest(focusRequestId);
+      return;
+    }
+    const next = !isExpanded;
     setExpanded(next);
     if (next) traceContent.loadTrace();
   };
 
   const details = (
     <>
-      {expanded && (inputContent || msg.toolInputTruncation) && (
+      {isExpanded && (inputContent || msg.toolInputTruncation) && (
         <div className="ml-5 mt-0.5">
           <pre data-slot="chat-tool-body" className="text-xs text-muted-foreground bg-input rounded-floor px-2 py-1.5 whitespace-pre-wrap break-words overflow-auto max-h-40 font-mono">
             {displayInputContent}
@@ -60,7 +77,7 @@ const ToolCallItem = memo(function ToolCallItem({
           )}
         </div>
       )}
-      {expanded && (resultContent || msg.toolResultTruncation) && (
+      {isExpanded && (resultContent || msg.toolResultTruncation) && (
         <div className={cn("ml-5", msg.toolInputTruncation ? "mt-2" : "mt-0.5")}>
           <pre data-slot="chat-tool-body" className={cn(
             "text-xs bg-input rounded-floor px-2 py-1.5 whitespace-pre-wrap break-words overflow-auto max-h-40 font-mono",
@@ -84,12 +101,12 @@ const ToolCallItem = memo(function ToolCallItem({
           )}
         </div>
       )}
-      {expanded && traceContent.progressContent && (
+      {isExpanded && traceContent.progressContent && (
         <pre data-slot="chat-tool-body" className="text-xs text-muted-foreground bg-input rounded-floor px-2 py-1.5 ml-5 mt-0.5 whitespace-pre-wrap break-words overflow-auto max-h-40 font-mono">
           {traceContent.progressContent}
         </pre>
       )}
-      {expanded && hasTrace && (traceContent.loading || traceContent.error) && (
+      {isExpanded && hasTrace && (traceContent.loading || traceContent.error) && (
         <div className="ml-5">
           <ShowFullContentButton
             loading={traceContent.loading}
@@ -104,10 +121,14 @@ const ToolCallItem = memo(function ToolCallItem({
   if (presentation === "manuscript") {
     const StatusIcon = msg.isError ? X : isDone ? Check : Clock;
     return (
-      <div data-slot="manuscript-tool-call-item" data-tree-node-id={msg.treeNodeId}>
+      <div
+        data-slot="manuscript-tool-call-item"
+        data-tree-node-id={msg.treeNodeId}
+        data-chat-tool-item={msg.treeNodeId}
+      >
         <button
           type="button"
-          aria-expanded={expanded}
+          aria-expanded={isExpanded}
           data-slot="tool-call-item-toggle"
           onClick={toggleExpanded}
           className={cn(
@@ -115,7 +136,7 @@ const ToolCallItem = memo(function ToolCallItem({
             msg.isError ? "chat-tone-danger-text" : "text-muted-foreground",
           )}
         >
-          {expanded
+          {isExpanded
             ? <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
             : <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />}
           <StatusIcon className="size-3.5 shrink-0" aria-hidden="true" />
@@ -128,10 +149,10 @@ const ToolCallItem = memo(function ToolCallItem({
   }
 
   return (
-    <div>
+    <div data-tree-node-id={msg.treeNodeId} data-chat-tool-item={msg.treeNodeId}>
       <button
         type="button"
-        aria-expanded={expanded}
+        aria-expanded={isExpanded}
         data-slot="tool-call-item-toggle"
         onClick={toggleExpanded}
         className={cn(
@@ -140,7 +161,7 @@ const ToolCallItem = memo(function ToolCallItem({
           "hover:text-foreground",
         )}
       >
-        <span className="text-xs">{expanded ? "\u25BC" : "\u25B6"}</span>
+        <span className="text-xs">{isExpanded ? "\u25BC" : "\u25B6"}</span>
         <span>{statusIcon}</span>
         <span className="truncate">{msg.content}</span>
       </button>
@@ -149,6 +170,12 @@ const ToolCallItem = memo(function ToolCallItem({
   );
 });
 
+export function isToolFocusTarget(msg: ChatMessage, focusEventId?: number): boolean {
+  if (focusEventId === undefined) return false;
+  return msg.eventId === focusEventId
+    || (msg.treeNodeId?.endsWith(`-${focusEventId}`) ?? false);
+}
+
 /** 연속된 tool 메시지를 하나로 묶어 표시하는 그룹 컴포넌트 */
 export const ToolCallGroup = memo(function ToolCallGroup({
   messages,
@@ -156,13 +183,19 @@ export const ToolCallGroup = memo(function ToolCallGroup({
   sessionId,
   expanded: controlledExpanded,
   onExpandedChange,
+  toolFocusEventId,
+  toolFocusRequestId,
 }: {
   messages: ChatMessage[];
   presentation?: "default" | "manuscript";
   sessionId?: string;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
+  /** 검색 도착이 가리키는 도구 이벤트 id. 그 항목을 펼치고 고리를 받게 한다. */
+  toolFocusEventId?: number;
+  toolFocusRequestId?: number;
 }) {
+  const { t } = useTranslation();
   const activityBodyId = useId();
   const [internalExpanded, setInternalExpanded] = useState(false);
   const expanded = controlledExpanded ?? internalExpanded;
@@ -177,7 +210,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
   const allDone = messages.length > 0 && messages.every(
     (m) => m.toolResult !== undefined || m.toolDurationMs !== undefined,
   );
-  const statusLabel = hasError ? "실패" : allDone ? "완료" : "실행 중";
+  const statusLabel = hasError ? t("ui.chat.failed") : allDone ? t("ui.chat.done") : t("ui.chat.running");
   const statusClassName = hasError
     ? "chat-tone-danger-text"
     : allDone
@@ -197,9 +230,9 @@ export const ToolCallGroup = memo(function ToolCallGroup({
             title={
               <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
                 <Wrench className="size-3.5 shrink-0" aria-hidden="true" />
-                <span className="min-w-0 truncate font-medium">도구 {toolMessages.length}회</span>
-                {hasRunningTool && <span className="shrink-0">실행 중</span>}
-                {failureCount > 0 && <span className="shrink-0 chat-tone-danger-text">실패 {failureCount}</span>}
+                <span className="min-w-0 truncate font-medium">{t("ui.chat.toolCount", { total: toolMessages.length })}</span>
+                {hasRunningTool && <span className="shrink-0">{t("ui.chat.running")}</span>}
+                {failureCount > 0 && <span className="shrink-0 chat-tone-danger-text">{t("ui.chat.toolFailureCount", { total: failureCount })}</span>}
               </span>
             }
             align="end"
@@ -211,7 +244,16 @@ export const ToolCallGroup = memo(function ToolCallGroup({
           {expanded && (
             <div id={activityBodyId} data-slot="manuscript-activity-items" className="ml-5 mt-1 space-y-0.5">
               {messages.map((msg) => msg.role === "tool"
-                ? <ToolCallItem key={msg.id} msg={msg} presentation="manuscript" sessionId={sessionId} />
+                ? (
+                  <ToolCallItem
+                    key={msg.id}
+                    msg={msg}
+                    presentation="manuscript"
+                    sessionId={sessionId}
+                    focused={isToolFocusTarget(msg, toolFocusEventId)}
+                    focusRequestId={toolFocusRequestId}
+                  />
+                )
                 : <ThinkingMessage key={msg.id} msg={msg} presentation="manuscript" sessionId={sessionId} />)}
             </div>
           )}
@@ -236,13 +278,19 @@ export const ToolCallGroup = memo(function ToolCallGroup({
             : <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />}
           <Wrench className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="truncate font-medium">
-            도구 호출 {messages.length} · <span className={statusClassName}>{statusLabel}</span>
+            {t("ui.chat.toolCalls")} {messages.length} · <span className={statusClassName}>{statusLabel}</span>
           </span>
         </button>
         {expanded && (
           <div data-slot="tool-call-group-items" className="ml-4 mt-1 space-y-0.5">
             {messages.map((msg) => (
-              <ToolCallItem key={msg.id} msg={msg} sessionId={sessionId} />
+              <ToolCallItem
+                key={msg.id}
+                msg={msg}
+                sessionId={sessionId}
+                focused={isToolFocusTarget(msg, toolFocusEventId)}
+                focusRequestId={toolFocusRequestId}
+              />
             ))}
           </div>
         )}

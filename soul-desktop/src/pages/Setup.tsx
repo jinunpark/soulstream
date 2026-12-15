@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { normalizeUrl, checkReachability } from "../utils/url";
+import { normalizeUrl, checkReachability, describeError } from "../utils/url";
+import { useDesktopTranslation } from "../i18n";
 
 interface SetupProps {
   onConnect: (url: string) => void;
@@ -7,6 +8,7 @@ interface SetupProps {
 }
 
 export default function Setup({ onConnect, onSettings }: SetupProps) {
+  const { t } = useDesktopTranslation();
   const [urlInput, setUrlInput] = useState("");
   const [error, setError] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -19,7 +21,7 @@ export default function Setup({ onConnect, onSettings }: SetupProps) {
     try {
       fullUrl = normalizeUrl(urlInput);
     } catch {
-      setError("올바른 URL 형식이 아닙니다.");
+      setError(t("desktop.invalidUrl"));
       return;
     }
 
@@ -27,8 +29,8 @@ export default function Setup({ onConnect, onSettings }: SetupProps) {
     try {
       await checkReachability(fullUrl, 5000);
       onConnect(fullUrl);
-    } catch {
-      setError("서버에 연결할 수 없습니다. URL을 확인해 주세요.");
+    } catch (e) {
+      setError(describeError(e));
       setConnecting(false);
     }
   }
@@ -39,7 +41,7 @@ export default function Setup({ onConnect, onSettings }: SetupProps) {
         <div className="text-center mb-8">
           <h1 className="text-3xl font-bold mb-2">Soulstream</h1>
           <p className="text-[var(--color-text-muted)]">
-            서버 URL을 입력하여 시작하세요.
+            {t("desktop.setup.prompt")}
           </p>
         </div>
 
@@ -49,23 +51,21 @@ export default function Setup({ onConnect, onSettings }: SetupProps) {
               htmlFor="server-url"
               className="block text-sm font-medium mb-1.5"
             >
-              서버 URL
+              {t("desktop.setup.serverUrl")}
             </label>
-            <div className="flex">
-              <span className="inline-flex items-center px-3 rounded-l-floor border border-r-0 border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-muted)] text-sm">
-                https://
-              </span>
-              <input
-                id="server-url"
-                type="text"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="your-server.example.com"
-                className="flex-1 px-3 py-2 rounded-r-floor border border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-primary)] transition-colors"
-                disabled={connecting}
-                autoFocus
-              />
-            </div>
+            <input
+              id="server-url"
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="https://soul.example.com"
+              className="w-full px-3 py-2 rounded-floor border border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-primary)] transition-colors"
+              disabled={connecting}
+              autoFocus
+            />
+            <p className="mt-1.5 text-sm text-[var(--color-text-muted)]">
+              {t("desktop.setup.schemeHint")}
+            </p>
           </div>
 
           {error && (
@@ -77,7 +77,7 @@ export default function Setup({ onConnect, onSettings }: SetupProps) {
             disabled={connecting || !urlInput.trim()}
             className="w-full py-2.5 px-4 rounded-full bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {connecting ? "연결 중..." : "연결"}
+            {connecting ? t("desktop.setup.connecting") : t("accounts.common.connect")}
           </button>
         </form>
 
@@ -87,7 +87,7 @@ export default function Setup({ onConnect, onSettings }: SetupProps) {
               onClick={onSettings}
               className="text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text)] transition-colors"
             >
-              설정
+              {t("settings.title")}
             </button>
           </div>
         )}

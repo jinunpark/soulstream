@@ -4,6 +4,7 @@ import {
   buildModelPresetActionSheet,
   buildNodeActionSheet,
   formatModelPresetLabel,
+  formatModelPresetMeta,
   formatModelPresetUnavailableReason,
   resolveAgentActionSheetSelection,
   resolveFolderActionSheetSelection,
@@ -15,6 +16,8 @@ import {
   resolveSelectedNodeName,
   sortNewSessionFolders,
 } from '../newSessionSelection';
+import { applyLanguage } from '../../../i18n/appI18n';
+import type { ModelPresetAvailability } from '../../../../../packages/soul-ui/src/lib/model-preset-availability';
 
 describe('newSessionSelection', () => {
   test('maps node ActionSheet options and selected labels without undefined entries', () => {
@@ -71,13 +74,13 @@ describe('newSessionSelection', () => {
 
   test('maps agent ActionSheet options and selected labels', () => {
     const agents = [
-      { id: 'seosoyoung', name: '서소영' },
-      { id: 'roselin', name: '로젤린' },
+      { id: 'agent-s', name: '새마음' },
+      { id: 'agent-q', name: '라온빈' },
     ];
     const sheet = buildAgentActionSheet(agents);
 
     expect(sheet).toEqual({
-      options: ['자동 선택', '서소영', '로젤린', '취소'],
+      options: ['자동 선택', '새마음', '라온빈', '취소'],
       cancelButtonIndex: 3,
       title: '에이전트 선택',
     });
@@ -86,7 +89,7 @@ describe('newSessionSelection', () => {
       cancelled: false,
     });
     expect(resolveAgentActionSheetSelection(2, agents, sheet.cancelButtonIndex)).toEqual({
-      agentId: 'roselin',
+      agentId: 'agent-q',
       cancelled: false,
     });
     expect(resolveAgentActionSheetSelection(3, agents, sheet.cancelButtonIndex)).toEqual({
@@ -103,7 +106,7 @@ describe('newSessionSelection', () => {
       { nodeId: undefined },
     ] as any;
     const agents = [
-      { id: 'named', name: '서소영' },
+      { id: 'named', name: '새마음' },
       { id: 'null-name', name: null },
       { id: 'missing-name', name: undefined },
     ] as any;
@@ -117,7 +120,7 @@ describe('newSessionSelection', () => {
     ]);
     expect(buildAgentActionSheet(agents).options).toEqual([
       '자동 선택',
-      '서소영',
+      '새마음',
       '(이름 없는 에이전트)',
       '(이름 없는 에이전트)',
       '취소',
@@ -129,12 +132,12 @@ describe('newSessionSelection', () => {
     expect(resolveSelectedAgentName('null-name', agents)).toBe('(이름 없는 에이전트)');
   });
 
-  test('소진 모델은 이름만 빨강 표시하고 선택할 수 있다', () => {
-    const preset = { id: 'sol', label: 'Codex - 6.1 Sol', backend: 'codex',
+  test('소진 모델은 사유와 해제 시각을 붙여 빨강 표시하고 선택할 수 있다', () => {
+    const preset = { id: 'sol', label: 'Codex - 6.1 Quebec', backend: 'codex',
       available: true, reason: 'quota_exhausted', reason_label: '7일 사용량 제한',
-      resets_at: '2030-01-02T03:04:00.000Z', usage_warning: false };
+      resets_at: new Date(2030, 0, 2, 12, 4).toISOString(), usage_warning: false };
     const sheet = buildModelPresetActionSheet([preset]);
-    expect(sheet.options[1]).toBe(preset.label);
+    expect(sheet.options[1]).toBe('Codex - 6.1 Quebec (7일 사용량 제한) · 1/2 12:04 해제');
     expect(sheet.destructiveButtonIndex).toEqual([1]);
     expect(sheet.disabledButtonIndices).toEqual([]);
     expect(resolveModelPresetActionSheetSelection(1, [preset], sheet.cancelButtonIndex))
@@ -206,11 +209,83 @@ describe('newSessionSelection', () => {
     expect(unavailableReason).toBe('5시간 한도 거부 중 · 1/2 03:04 해제');
     expect(formatModelPresetLabel(preset, false))
       .toBe('거부 중 모델 (5시간 한도 거부 중) · 1/2 03:04 해제');
-    expect(formatModelPresetLabel({
-      ...preset,
+  });
+
+  test('소진 모델 표기는 사유와 해제 시각이 있을 때, 사유만 있을 때, 둘 다 없을 때를 가른다', () => {
+    const exhausted = {
+      id: 'sol',
+      label: 'Quebec',
+      backend: 'codex',
       available: true,
       reason: 'quota_exhausted',
-    }, false)).toBe('거부 중 모델');
+      reason_label: '7일 사용량 제한',
+      resets_at: new Date(2030, 10, 28, 12, 20).toISOString(),
+      usage_warning: false,
+    };
+
+    expect(formatModelPresetLabel(exhausted, false)).toBe('Quebec (7일 사용량 제한) · 11/28 12:20 해제');
+    expect(formatModelPresetLabel({ ...exhausted, resets_at: null }, false)).toBe('Quebec (7일 사용량 제한)');
+    expect(formatModelPresetLabel({ ...exhausted, reason_label: null, resets_at: null }, false)).toBe('Quebec');
+    expect(formatModelPresetLabel({ ...exhausted, usage_warning: true, resets_at: null })).toBe('Quebec (7일 사용량 제한)');
+  });
+
+  test('고른 모델 이름은 소진 모델의 사유와 해제 시각을 포함하고 자동일 때만 감싼다', () => {
+    const exhausted = {
+      id: 'sol',
+      label: 'Quebec',
+      backend: 'codex',
+      available: true,
+      reason: 'quota_exhausted',
+      reason_label: '7일 사용량 제한',
+      resets_at: new Date(2030, 10, 28, 12, 20).toISOString(),
+      usage_warning: false,
+    };
+
+    expect(resolveSelectedModelPresetName('sol', [exhausted], true, false))
+      .toBe('Quebec (7일 사용량 제한) · 11/28 12:20 해제');
+    expect(resolveSelectedModelPresetName('sol', [exhausted], true, false, true))
+      .toBe('자동 (Quebec) · 7일 사용량 제한 · 11/28 12:20 해제');
+  });
+
+  test('자동 선택 글자는 괄호를 겹치지 않고 사유와 해제 시각을 가운뎃점으로 잇는다', () => {
+    const exhausted: ModelPresetAvailability = {
+      id: 'sol',
+      label: 'Quebec',
+      backend: 'codex',
+      available: true,
+      reason: 'quota_exhausted',
+      reason_label: '7일 사용량 제한',
+      resets_at: new Date(2030, 10, 28, 12, 20).toISOString(),
+      usage_warning: false,
+    };
+    const auto = (preset: ModelPresetAvailability) =>
+      resolveSelectedModelPresetName('sol', [preset], true, false, true);
+
+    expect(auto({ ...exhausted, resets_at: null })).toBe('자동 (Quebec) · 7일 사용량 제한');
+    expect(auto({ ...exhausted, reason_label: null })).toBe('자동 (Quebec) · 11/28 12:20 해제');
+    expect(auto({ ...exhausted, reason_label: null, resets_at: null })).toBe('자동 (Quebec)');
+    expect(auto({ ...exhausted, available: false, reason: 'limit_rejected', reason_label: '5시간 한도 거부 중' }))
+      .toBe('자동 (Quebec) · 5시간 한도 거부 중 · 11/28 12:20 해제');
+  });
+
+  test('실행 조합 시트 메타 줄은 소진 모델의 사유와 해제 시각, 사용 불가 모델의 사유를 돌려준다', () => {
+    const exhausted = {
+      id: 'sol',
+      label: 'Quebec',
+      backend: 'codex',
+      available: true,
+      reason: 'quota_exhausted',
+      reason_label: '7일 사용량 제한',
+      resets_at: new Date(2030, 10, 28, 12, 20).toISOString(),
+      usage_warning: false,
+    };
+
+    expect(formatModelPresetMeta(exhausted)).toBe('7일 사용량 제한 · 11/28 12:20 해제');
+    expect(formatModelPresetMeta({ ...exhausted, resets_at: null })).toBe('7일 사용량 제한');
+    expect(formatModelPresetMeta({ ...exhausted, reason_label: null })).toBeNull();
+    expect(formatModelPresetMeta({ ...exhausted, reason: null })).toBeNull();
+    expect(formatModelPresetMeta({ ...exhausted, available: false, reason: 'auth_not_configured', reason_label: '인증 미설정' }))
+      .toBe('인증 미설정');
   });
 
   test('reset 시각은 오늘이면 시각만, 다른 날이면 로컬 날짜와 시각을 표시한다', () => {
@@ -264,16 +339,36 @@ describe('newSessionSelection', () => {
 });
 
 test('Antigravity uses existing warning, exhaustion and disabled model options without headroom numbers', () => {
-  const preset = { id: 'gemini-3.8-flash', label: 'Gemini - 3.8 Flash', backend: 'antigravity', available: true,
+  const preset = { id: 'gemini-3.8-uniform', label: 'Gemini - 3.8 Flash', backend: 'antigravity', available: true,
     reason: null, reason_label: null, resets_at: null, usage_warning: false,
     weekly_headroom: { status: 'ok' as const, headroom: 1.4, remaining_percent: 99.7, window_remaining_percent: 98.3, resets_at: null, observed_at: null, quota_label: '7일' } };
   expect(formatModelPresetLabel({ ...preset, usage_warning: true })).toBe('Gemini - 3.8 Flash (사용량 확인 지연)');
   const exhausted = { ...preset, reason: 'quota_exhausted', reason_label: '7일 사용량 제한' };
   const unavailable = { ...preset, id: 'gemini-4-argon', label: 'Gemini - 4 Argon', available: false, reason: 'auth_not_configured', reason_label: '인증 미설정' };
   const sheet = buildModelPresetActionSheet([exhausted, unavailable]);
-  expect(sheet.options[1]).toBe('Gemini - 3.8 Flash');
+  expect(sheet.options[1]).toBe('Gemini - 3.8 Flash (7일 사용량 제한)');
   expect(sheet.options[2]).toBe('Gemini - 4 Argon (인증 미설정)');
   expect(sheet.destructiveButtonIndex).toEqual([1]);
   expect(sheet.disabledButtonIndices).toEqual([2]);
-  expect(resolveModelPresetActionSheetSelection(1, [exhausted, unavailable], sheet.cancelButtonIndex)).toEqual({ cancelled: false, modelPresetId: 'gemini-3.8-flash' });
+  expect(resolveModelPresetActionSheetSelection(1, [exhausted, unavailable], sheet.cancelButtonIndex)).toEqual({ cancelled: false, modelPresetId: 'gemini-3.8-uniform' });
+});
+
+test('영어 화면의 모델 사유와 해제 시각, 사용량 확인 지연은 영어다', () => {
+  applyLanguage('en');
+  const preset: ModelPresetAvailability = { id: 'sol', label: 'Quebec', backend: 'codex', available: false,
+    reason: 'limit_rejected', reason_window: 'five_hour', reason_label: '5시간 한도 거부 중',
+    resets_at: new Date(2030, 10, 28, 12, 20).toISOString(), usage_warning: false };
+  const exhausted: ModelPresetAvailability = { ...preset, available: true, reason: 'quota_exhausted',
+    reason_window: 'seven_day', quota_label: '7일', reason_label: '7일 사용량 제한' };
+  const delayed: ModelPresetAvailability = { ...preset, available: true, reason: null, reason_label: null,
+    reason_window: undefined, resets_at: null, usage_warning: true };
+
+  const texts = [formatModelPresetUnavailableReason(preset), formatModelPresetLabel(preset, false),
+    formatModelPresetMeta(exhausted), formatModelPresetLabel(delayed)];
+
+  for (const text of texts) expect(text).not.toMatch(/[가-힣]/);
+  expect(texts[0]).toMatch(/5-hour.*12:20/);
+  expect(texts[2]).toMatch(/7-day.*12:20/);
+  expect(texts[3]).toMatch(/^Quebec \(.+\)$/);
+  applyLanguage('ko');
 });

@@ -4,13 +4,18 @@ import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-
 import { useTokens } from '../../theme';
 import { PhoneCardDetail, PhoneMarkdownDocument } from '../PhoneContentScreens';
 
+const mockPrevent: { prevent: boolean; callback: () => void } = { prevent: false, callback: () => {} };
 jest.mock('@react-navigation/native', () => ({
   useIsFocused: () => true,
+  // 막을지(prevent)와, 막힌 뒤 화면을 치우려던 동작이 들어왔을 때 부를 콜백을 시험이 쥔다.
+  usePreventRemove: (prevent: boolean, callback: () => void) => { mockPrevent.prevent = prevent; mockPrevent.callback = callback; },
   useFocusEffect: (effect: () => (() => void) | void) => {
     const ReactModule = require('react');
     ReactModule.useEffect(() => effect(), [effect]);
   },
 }));
+jest.mock('../../components/cardDesk/CardDesk', () => ({ CardDesk: () => null }));
+jest.mock('../PersistentSessionContext', () => ({ useCardDeskVisibility: jest.fn(), useOptionalPersistentSessionHost: () => null }));
 jest.mock('../../components/planner/CardDetailSheet', () => ({ CardDetailContent: () => null }));
 jest.mock('../../api/client', () => ({ createApiClient: () => ({}) }));
 jest.mock('../phoneSessionNavigation', () => ({ openPhoneChat: jest.fn() }));

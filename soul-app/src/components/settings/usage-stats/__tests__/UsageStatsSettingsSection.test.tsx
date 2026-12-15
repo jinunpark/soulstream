@@ -10,21 +10,22 @@ import {
 import {
   formatUsageStatsTokenCount,
   formatUsageStatsUsd,
-  isUsageStatsTokenPartial,
 } from '../../../../../../packages/soul-ui/src/lib/usage-stats-format';
 import { UsageStatsSettingsSection } from '../UsageStatsSettingsSection';
 import { UsageShareRow } from '../UsageShareRow';
+import { translateShared } from '../../../../i18n/appI18n';
+import { usePublishOriginsStore } from '../../../../store/publishOriginsStore';
 
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 const originalFetch = global.fetch;
 let pendingResponses: Promise<unknown>[];
 beforeEach(() => {
+  usePublishOriginsStore.setState({ systemTimezone: 'Asia/Seoul' });
   pendingResponses = [];
   jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-10-18T03:00:00.000Z'));
   jest.spyOn(Date.prototype, 'toLocaleDateString').mockReturnValue(USAGE_STATS_FIXTURE_ANCHOR);
   global.fetch = jest.fn(createUsageStatsMockFetch('ready', originalFetch, pendingResponses));
 });
-afterEach(() => { jest.restoreAllMocks(); global.fetch = originalFetch; });
+afterEach(() => { usePublishOriginsStore.getState().clear(); jest.restoreAllMocks(); global.fetch = originalFetch; });
 
 test.each(['loading', 'error', 'forbidden'] as const)('%s 응답 상태에서도 기간과 두 필터를 유지한다', async state => {
   const screen = render(<UsageStatsTestHarness initialState={state}><UsageStatsSettingsSection /></UsageStatsTestHarness>);
@@ -32,7 +33,7 @@ test.each(['loading', 'error', 'forbidden'] as const)('%s 응답 상태에서도
   if (state === 'error') expect(screen.getByText('다시 불러오기')).toBeTruthy();
   if (state === 'forbidden') expect(screen.getByText('이 통계를 볼 권한이 없습니다.')).toBeTruthy();
   expect(screen.getByTestId('usage-stats-controls')).toBeTruthy();
-  expect(screen.queryByTestId('settings-section-usage-stats-summary')).toBeNull();
+  expect(screen.getByTestId('settings-section-usage-stats-summary')).toBeTruthy();
   expect(screen.getByLabelText('모델: 모든 모델')).toBeTruthy();
   expect(screen.getByLabelText('프로젝트: 모든 프로젝트')).toBeTruthy();
 });
@@ -74,6 +75,20 @@ function immediateResponse(response: Response): Promise<Response> {
   return trackUsageStatsResponse(pendingResponses, Promise.resolve(response));
 }
 
+test.each([true, false])('집계되지 않은 날 안내는 해당 정보가 있을 때만 보인다: %s', async incomplete => {
+  const data = { ...buildUsageStatsOverview({ period: 'week', anchor: USAGE_STATS_FIXTURE_ANCHOR }),
+    ...(incomplete ? { unprepared_days: { count: 8, from: '2026-10-01', to: '2026-10-08' } } : {}) };
+  global.fetch = jest.fn(() => immediateResponse(new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+  const screen = render(<UsageStatsSettingsSection />);
+  await ready(screen);
+  const notice = screen.queryByTestId('usage-stats-unprepared-days');
+  expect(Boolean(notice)).toBe(incomplete);
+  if (notice) {
+    expect(notice.props.children).toContain('2026-10-01');
+    expect(notice.props.children).toContain('2026-10-08');
+  }
+});
+
 function expectCacheReadIncluded(screen: ReturnType<typeof render>) {
   expect(screen.getByTestId('settings-segment-usage-stats-cache-read-include').props.accessibilityState)
     .toMatchObject({ selected: true });
@@ -84,9 +99,103 @@ function requestUrl(input: unknown): URL {
 }
 
 async function chooseView(screen: ReturnType<typeof render>, name: '모델별' | '프로젝트별') {
-  fireEvent.press(screen.getByLabelText(/^보기:/));
   fireEvent.press(screen.getByLabelText(name));
 }
+
+test('보기 단추 아래에 두 필터가 있고 빈 화면에서도 보인다', async () => {
+  const screen = render(<UsageStatsTestHarness initialState="loading"><UsageStatsSettingsSection /></UsageStatsTestHarness>);
+  expect(screen.getByTestId('settings-segment-usage-stats-view-model').props.accessibilityState.selected).toBe(true);
+  fireEvent.press(screen.getByTestId('settings-segment-usage-stats-view-project'));
+  expect(screen.getByTestId('settings-segment-usage-stats-view-project').props.accessibilityState.selected).toBe(true);
+  expect(within(screen.getByTestId('usage-stats-models')).getByLabelText('모델: 모든 모델')).toBeTruthy();
+  expect(within(screen.getByTestId('usage-stats-models')).getByLabelText('프로젝트: 모든 프로젝트')).toBeTruthy();
+});
+
+test('조작 영역은 폭 측정 상태 없이 내용 폭으로 줄을 나눈다', async () => {
+  const screen = render(<UsageStatsTestHarness><UsageStatsSettingsSection /></UsageStatsTestHarness>);
+  await ready(screen);
+  expect(screen.getByTestId('usage-stats-models').props.onLayout).toBeUndefined();
+  expect(screen.getByTestId('usage-stats-view-measure-bundle').props.style).toMatchObject({ flexDirection: 'row', flexWrap: 'wrap' });
+  expect(screen.getByTestId('usage-stats-filters').props.style).toMatchObject({ flexDirection: 'row', flexWrap: 'wrap' });
+});
+
+test('조작 영역은 로딩, 오류, 정상 전환에서도 같은 인스턴스를 유지한다', async () => {
+  const resolveRequests: Array<(response: Response) => void> = [];
+  global.fetch = jest.fn(() => new Promise<Response>(resolve => { resolveRequests.push(resolve); }));
+  const screen = render(<UsageStatsSettingsSection />);
+  const controls = screen.getByTestId('usage-stats-models');
+  const overview = (period: 'week' | 'month') => new Response(JSON.stringify(buildUsageStatsOverview({
+    period, anchor: USAGE_STATS_FIXTURE_ANCHOR, provider: null, model: null, project_ids: [],
+  })), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  await act(async () => { resolveRequests.shift()!(overview('week')); });
+  expect(screen.getByTestId('usage-stats-models')).toBe(controls);
+  fireEvent.press(screen.getByTestId('settings-segment-usage-stats-period-month'));
+  expect(screen.getByTestId('usage-stats-models')).toBe(controls);
+  await act(async () => { resolveRequests.shift()!(new Response('{}', { status: 503 })); });
+  expect(screen.getByText('다시 불러오기')).toBeTruthy();
+  expect(screen.getByTestId('usage-stats-models')).toBe(controls);
+  fireEvent.press(screen.getByText('다시 불러오기'));
+  expect(screen.getByTestId('usage-stats-models')).toBe(controls);
+  await act(async () => { resolveRequests.shift()!(overview('month')); });
+  expect(screen.getByTestId('usage-stats-models')).toBe(controls);
+});
+
+test('모델 roster의 열한 색을 차트와 비중 행에 같이 쓴다', async () => {
+  const data = buildUsageStatsOverview({ period: 'week', anchor: USAGE_STATS_FIXTURE_ANCHOR, provider: 'claude' });
+  const models = Array.from({ length: 11 }, (_, index) => `fixture-model-${index}`);
+  const modelRow = data.by_model[0];
+  const point = data.series.find(item => item.provider !== undefined)!;
+  data.options.providers = [{ provider: 'claude', label: 'Claude' }];
+  data.options.models = models.map(model => ({ provider: 'claude', model, backend: 'claude', label: model }));
+  data.options.model_rosters = [{ provider: 'claude', models }];
+  data.by_model = models.map(model => ({ ...modelRow, provider: 'claude', model, attribution: 'model' }));
+  data.series = models.map(model => ({ ...point, provider: 'claude', model, label: model }));
+  global.fetch = jest.fn(() => immediateResponse(new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+  const screen = render(<UsageStatsSettingsSection />);
+  await ready(screen);
+  fireEvent.press(screen.getByLabelText('모델: 모든 모델'));
+  fireEvent.press(screen.getByLabelText('Claude'));
+  await ready(screen);
+  const colors = models.map(model => screen.UNSAFE_getByType(UsageStatsSettingsSection).findAllByType(UsageShareRow)
+    .find(row => row.props.testID === `usage-stats-model-row-claude-${model}`)!.props.color);
+  expect(new Set(colors).size).toBe(11);
+  expect(colors).not.toContain('#53575d');
+});
+
+test('요약 토큰과 정가는 캐시 포함으로 열리고 단추에 함께 반응한다', async () => {
+  const overview = buildUsageStatsOverview({ period: 'week', anchor: USAGE_STATS_FIXTURE_ANCHOR, provider: null, model: null, project_ids: [] });
+  Object.assign(overview.totals.metrics, {
+    total_tokens: 100, provider_total_tokens: 160, cache_read: 60, reference_cost_usd: 123.45,
+    reference_cost_breakdown: {
+      non_cache: { known_cost_usd: 78.45, is_partial: false },
+      cache_read: { known_cost_usd: 45, is_partial: false },
+    },
+  });
+  overview.totals.coverage.token_partials.total_tokens = false;
+  overview.totals.coverage.token_partials.provider_total_tokens = false;
+  overview.totals.coverage.token_partials.cache_read = false;
+  overview.totals.coverage.unpriced_events = 0;
+  overview.totals.coverage.missing_usage_turns = 0;
+  overview.totals.coverage.unattributed_missing_usage = false;
+  global.fetch = jest.fn(() => immediateResponse(new Response(JSON.stringify(overview), {
+    status: 200, headers: { 'Content-Type': 'application/json' },
+  })));
+  const screen = render(<UsageStatsSettingsSection />);
+  await ready(screen);
+  expect(screen.getByTestId('usage-stats-total-tokens').props.children).toBe('160');
+  expect(screen.getByTestId('usage-stats-cache-read-excluded').props.children).toBe('캐시 읽기 60 포함');
+  expect(screen.getByTestId('usage-stats-reference-cost').props.children).toBe('$123.45');
+  expect(screen.getByTestId('usage-stats-cache-read-cost-included').props.children).toBe('캐시 읽기 $45.00 포함');
+  fireEvent.press(screen.getByTestId('settings-segment-usage-stats-cache-read-exclude'));
+  expect(screen.getByTestId('usage-stats-total-tokens').props.children).toBe('100');
+  expect(screen.getByTestId('usage-stats-cache-read-excluded').props.children).toBe('캐시 읽기 60 제외');
+  expect(screen.getByTestId('usage-stats-reference-cost').props.children).toBe('$78.45');
+  expect(screen.getByTestId('usage-stats-cache-read-cost-included').props.children).toBe('캐시 읽기 $45.00 제외');
+  fireEvent.press(screen.getByTestId('settings-segment-usage-stats-cache-read-include'));
+  expect(screen.getByTestId('usage-stats-total-tokens').props.children).toBe('160');
+  expect(screen.getByTestId('usage-stats-reference-cost').props.children).toBe('$123.45');
+});
 
 test('첫 진입은 overview 하나를 받고 날짜 선택만 day 요청을 추가한다', async () => {
   (Date.prototype.toLocaleDateString as jest.Mock).mockReturnValue('2026-10-20');
@@ -134,7 +243,7 @@ test('날짜 상세 로딩 중에는 기존 요약과 그래프를 유지하고 
   expect(screen.getByLabelText('10월 16일 (금) 선택 해제')).toBeTruthy();
   expect(screen.getByTestId('usage-stats-total-tokens').props.children).toBe('불러오는 중…');
   expect(screen.getByTestId('usage-stats-reference-cost').props.children).toBe('불러오는 중…');
-  expect(screen.getByTestId('usage-stats-cache-read-excluded').props.children).toBe('캐시 읽기 제외');
+  expect(screen.getByTestId('usage-stats-cache-read-excluded').props.children).toBe('캐시 읽기 포함');
   expect(screen.getByTestId('usage-stats-cache-read-cost-included').props.children).toBe('캐시 읽기 포함');
   expect(screen.queryByTestId('usage-stats-cost-split')).toBeNull();
   expect(screen.getByTestId('usage-stats-observed-tokens').props.children).toBe('불러오는 중…');
@@ -161,17 +270,40 @@ test('날짜 상세 로딩 중에는 기존 요약과 그래프를 유지하고 
     finishDay(new Response(JSON.stringify(detail), { headers: { 'Content-Type': 'application/json' } }));
   });
   expect(screen.getByTestId('usage-stats-total-tokens').props.children)
-    .toBe(tokenDisplay(detail.totals.metrics.total_tokens, detail.totals.coverage));
+    .toBe(tokenDisplay(detail.totals.metrics.provider_total_tokens, detail.totals.coverage));
   expect(screen.getByTestId('usage-stats-reference-cost').props.children)
     .toBe(detail.totals.metrics.reference_cost_usd === null
       ? '미확인'
-      : `${formatUsageStatsUsd(detail.totals.metrics.reference_cost_usd)}${detail.totals.is_partial ? '+' : ''}`);
+      : `${formatUsageStatsUsd(detail.totals.metrics.reference_cost_usd, translateShared)}${detail.totals.is_partial ? '+' : ''}`);
   expect(screen.getByTestId('usage-stats-observed-tokens').props.children)
     .toBe(detail.input_material.observed_approximate_tokens === null
       ? '미기록'
       : `추정 약 ${detail.input_material.observed_approximate_tokens.toLocaleString('ko-KR')} 토큰`);
   expect(screen.getByTestId('usage-stats-input-harness').props.children).toBe('관측 안 됨');
   expect(request).toHaveBeenCalledTimes(2);
+});
+
+test('새 날짜 응답은 호환용 토큰 추정치가 있어도 글자 수를 표시한다', async () => {
+  const detail = buildUsageStatsDayDetail('2026-10-16', emptyFilter);
+  detail.input_material.observed_chars_utf16 = 27_331;
+  detail.input_material.observed_approximate_tokens = 6_831;
+  detail.input_material.parts = [
+    { category: 'soulstream_injection', source_key: 'atom', raw_chars_utf16: 27_323, approximate_tokens: 6_831, share: 1, measurement: 'estimate' },
+    { category: 'user_prompt', source_key: 'user', raw_chars_utf16: 8, approximate_tokens: null, share: null, measurement: 'unobserved' },
+    { category: 'harness_internal', source_key: null, raw_chars_utf16: null, approximate_tokens: null, share: null, measurement: 'unobserved' },
+  ];
+  const mockFetch = global.fetch;
+  global.fetch = jest.fn((input, init) => requestUrl(input).pathname.includes('/days/')
+    ? trackUsageStatsResponse(pendingResponses, Promise.resolve(new Response(JSON.stringify(detail), { headers: { 'Content-Type': 'application/json' } })))
+    : mockFetch(input, init));
+  const screen = render(<UsageStatsSettingsSection />);
+  await ready(screen);
+  fireEvent(screen.getByTestId('usage-stats-model-chart-day-2026-10-16'), 'accessibilityTap');
+  await ready(screen);
+  expect(screen.getByTestId('usage-stats-observed-tokens').props.children).toBe('27,331자');
+  expect(screen.getByText('27,323자')).toBeTruthy();
+  expect(screen.getByText('8자')).toBeTruthy();
+  expect(screen.getByTestId('usage-stats-input-harness').props.children).toBe('관측 안 됨');
 });
 
 test('KST 오늘에 시작하는 다음 주는 이전 주에서 이동할 수 있다', async () => {
@@ -210,7 +342,7 @@ test('비교 보기 전환은 금요일·정가·요약·입력을 유지하고 
   expect((global.fetch as jest.Mock).mock.calls.length).toBe(requests);
 });
 
-test('캐시 포함 선택은 요약을 유지하고 그래프와 모델·프로젝트 행의 토큰과 비중을 바꾼다', async () => {
+test('캐시 선택은 요약과 그래프와 모델·프로젝트 행의 토큰과 비중을 바꾼다', async () => {
   const overview = buildUsageStatsOverview(weekQuery);
   overview.series.forEach(point => {
     point.metrics.total_tokens = 10;
@@ -259,6 +391,7 @@ test('캐시 포함 선택은 요약을 유지하고 그래프와 모델·프로
     screen.getByTestId('usage-stats-cache-read-excluded').props.children,
     screen.getByTestId('usage-stats-cache-read-cost-included').props.children,
   ];
+  fireEvent.press(screen.getByTestId('settings-segment-usage-stats-cache-read-exclude'));
   const model = overview.by_model[0];
   const modelId = model.model !== null
     ? `usage-stats-model-row-${model.provider}-${model.model}`
@@ -276,20 +409,20 @@ test('캐시 포함 선택은 요약을 유지하고 그래프와 모델·프로
 
   expect(screen.getByTestId('settings-segment-usage-stats-cache-read-exclude').props.accessibilityState)
     .toMatchObject({ selected: true });
-  expect(screen.getByTestId(`${modelId}-value`).props.children).toBe(formatUsageStatsTokenCount(100));
+  expect(screen.getByTestId(`${modelId}-value`).props.children).toBe(formatUsageStatsTokenCount(100, 'ko-KR', translateShared));
   expect(within(screen.getByTestId(modelId)).getByText(`${excludedShare}%`)).toBeTruthy();
   expect(screen.getByTestId('usage-stats-model-chart-day-2026-10-16').props.accessibilityLabel)
-    .toContain(formatUsageStatsTokenCount(cacheExcludedGraphValue));
+    .toContain(formatUsageStatsTokenCount(cacheExcludedGraphValue, 'ko-KR', translateShared));
   expect(request).toHaveBeenCalledTimes(1);
 
   fireEvent.press(screen.getByTestId('settings-segment-usage-stats-cache-read-include'));
 
   expect(screen.getByTestId('settings-segment-usage-stats-cache-read-include').props.accessibilityState)
     .toMatchObject({ selected: true });
-  expect(screen.getByTestId(`${modelId}-value`).props.children).toBe(formatUsageStatsTokenCount(300));
+  expect(screen.getByTestId(`${modelId}-value`).props.children).toBe(formatUsageStatsTokenCount(300, 'ko-KR', translateShared));
   expect(within(screen.getByTestId(modelId)).getByText(`${includedShare}%`)).toBeTruthy();
   expect(screen.getByTestId('usage-stats-model-chart-day-2026-10-16').props.accessibilityLabel)
-    .toContain(formatUsageStatsTokenCount(cacheIncludedGraphValue));
+    .toContain(formatUsageStatsTokenCount(cacheIncludedGraphValue, 'ko-KR', translateShared));
   expect([
     screen.getByTestId('usage-stats-total-tokens').props.children,
     screen.getByTestId('usage-stats-reference-cost').props.children,
@@ -302,19 +435,19 @@ test('캐시 포함 선택은 요약을 유지하고 그래프와 모델·프로
   expect(screen.getByTestId(`${modelId}-value`).props.children).toBe('$50.00');
   expect(within(screen.getByTestId(modelId)).getByText(`${includedCostShare}%`)).toBeTruthy();
   expect(screen.getByTestId('usage-stats-model-chart-day-2026-10-16').props.accessibilityLabel)
-    .toContain(formatUsageStatsUsd(bucketSeries.length * 2));
+    .toContain(formatUsageStatsUsd(bucketSeries.length * 2, translateShared));
 
   fireEvent.press(screen.getByTestId('settings-segment-usage-stats-cache-read-exclude'));
   expect(screen.getByTestId(`${modelId}-value`).props.children).toBe('$25.00');
   expect(within(screen.getByTestId(modelId)).getByText(`${excludedCostShare}%`)).toBeTruthy();
   expect(screen.getByTestId('usage-stats-model-chart-day-2026-10-16').props.accessibilityLabel)
-    .toContain(formatUsageStatsUsd(bucketSeries.length));
+    .toContain(formatUsageStatsUsd(bucketSeries.length, translateShared));
   expect([
     screen.getByTestId('usage-stats-total-tokens').props.children,
     screen.getByTestId('usage-stats-reference-cost').props.children,
     screen.getByTestId('usage-stats-cache-read-excluded').props.children,
     screen.getByTestId('usage-stats-cache-read-cost-included').props.children,
-  ]).toEqual(summary);
+  ]).not.toEqual(summary);
 
   fireEvent.press(screen.getByTestId('settings-segment-usage-stats-cache-read-include'));
   await chooseView(screen, '프로젝트별');
@@ -324,11 +457,11 @@ test('캐시 포함 선택은 요약을 유지하고 그래프와 모델·프로
   const projectId = `usage-stats-project-row-${project.project_id === null ? '__unclassified__' : project.project_id}`;
   expect(screen.getByTestId(`${projectId}-value`).props.children).toBe('$50.00');
   expect(screen.getByTestId('usage-stats-project-chart-day-2026-10-16').props.accessibilityLabel)
-    .toContain(formatUsageStatsUsd(projectBucketSeries.length * 2));
+    .toContain(formatUsageStatsUsd(projectBucketSeries.length * 2, translateShared));
   fireEvent.press(screen.getByTestId('settings-segment-usage-stats-measure-tokens'));
-  expect(screen.getByTestId(`${projectId}-value`).props.children).toBe(formatUsageStatsTokenCount(300));
+  expect(screen.getByTestId(`${projectId}-value`).props.children).toBe(formatUsageStatsTokenCount(300, 'ko-KR', translateShared));
   expect(screen.getByTestId('usage-stats-project-chart-day-2026-10-16').props.accessibilityLabel)
-    .toContain(formatUsageStatsTokenCount(projectBucketSeries.length * 40));
+    .toContain(formatUsageStatsTokenCount(projectBucketSeries.length * 40, 'ko-KR', translateShared));
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -371,17 +504,13 @@ test('캐시 include 세그먼트는 보이는 글자 「포함」과 접근성 
   expect(screen.getByLabelText('캐시 포함').props.testID).toBe('settings-segment-usage-stats-cache-read-include');
 });
 
-test('보기 피커는 내용 폭이고 측정·캐시 세그먼트는 한 묶음으로 줄을 넘긴다', async () => {
+test('보기와 측정·캐시는 각각 버튼 묶음으로 놓인다', async () => {
   const screen = render(<UsageStatsTestHarness><UsageStatsSettingsSection /></UsageStatsTestHarness>);
   await ready(screen);
 
-  // 피커를 감싸는 View가 남은 폭을 차지하지 않는다. 줄은 넘칠 때만 묶음을 통째로 다음 줄로 보낸다.
   const viewMeasureRow = screen.getByTestId('usage-stats-view-measure-row');
-  expect(viewMeasureRow.props.style).toMatchObject({
-    flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center',
-  });
-  expect(within(viewMeasureRow).getByLabelText(/^보기:/)).toBeTruthy();
-  expect(screen.getByTestId('usage-stats-view-picker').props.style).toBeUndefined();
+  expect(within(viewMeasureRow).getByTestId('settings-segment-usage-stats-view-model')).toBeTruthy();
+  expect(within(viewMeasureRow).getByTestId('settings-segment-usage-stats-view-project')).toBeTruthy();
 
   const bundle = screen.getByTestId('usage-stats-view-measure-bundle');
   expect(within(bundle).getByTestId('settings-segment-usage-stats-measure-tokens')).toBeTruthy();
@@ -410,6 +539,7 @@ test('미확인 빈 기간에는 입력 자료 안내를 숨기고 그래프는 
   });
   overview.series = [];
   overview.totals.metrics.total_tokens = null;
+  overview.totals.metrics.provider_total_tokens = null;
   overview.totals.metrics.reference_cost_usd = null;
   overview.by_model = [];
   overview.by_project = [];
@@ -440,11 +570,11 @@ test('선택한 금요일의 요약과 입력 구성은 같은 날짜 상세로 
   await ready(screen);
 
   expect(screen.getByTestId('usage-stats-total-tokens').props.children)
-    .toBe(tokenDisplay(overview.totals.metrics.total_tokens, overview.totals.coverage));
+    .toBe(tokenDisplay(overview.totals.metrics.provider_total_tokens, overview.totals.coverage));
   fireEvent(screen.getByTestId('usage-stats-model-chart-day-2026-10-16'), 'accessibilityTap');
   await ready(screen);
   expect(screen.getByTestId('usage-stats-total-tokens').props.children)
-    .toBe(tokenDisplay(detail.totals.metrics.total_tokens, detail.totals.coverage));
+    .toBe(tokenDisplay(detail.totals.metrics.provider_total_tokens, detail.totals.coverage));
   await chooseView(screen, '프로젝트별');
   expect(screen.getByTestId('usage-stats-project-chart-day-2026-10-16').props.accessibilityState)
     .toMatchObject({ selected: true });
@@ -478,7 +608,7 @@ test('월 정가 모드는 미확인 Kimi 비캐시 비용을 표시하고 전�
   expect(screen.getByTestId('usage-stats-reference-cost').props.children)
     .toBe(cost === null
       ? '미확인'
-      : `${formatUsageStatsUsd(cost)}${month.totals.is_partial ? '+' : ''}`);
+      : `${formatUsageStatsUsd(cost, translateShared)}${month.totals.is_partial ? '+' : ''}`);
   expect(screen.getByTestId('usage-stats-model-row-kimi-provider-value').props.children)
     .toBe('정가 미확인');
 
@@ -500,11 +630,11 @@ test('기록 없음은 0 요약과 빈 차트를 보이고 프로젝트와 입�
 
   expect(screen.getByTestId('usage-stats-total-tokens').props.children).toBe('0');
   expect(screen.getByTestId('usage-stats-reference-cost').props.children).toBe('$0.00');
-  expect(screen.getByTestId('usage-stats-cache-read-excluded').props.children).toBe('캐시 읽기 0 제외');
+  expect(screen.getByTestId('usage-stats-cache-read-excluded').props.children).toBe('캐시 읽기 0 포함');
   expect(screen.getByTestId('usage-stats-cache-read-cost-included').props.children).toBe('캐시 읽기 $0.00 포함');
   expect(screen.queryByTestId('usage-stats-cost-split')).toBeNull();
   expect(screen.getByText('이 기간에 기록이 없습니다')).toBeTruthy();
-  expect(screen.queryByText('프로젝트별')).toBeNull();
+  expect(screen.getByTestId('settings-segment-usage-stats-view-project')).toBeTruthy();
   expect(screen.queryByText('입력 자료 구성')).toBeNull();
 });
 
@@ -524,7 +654,7 @@ const cacheSplitScenarios = [
     providerTotalPartial: false,
     pricedTokens: 225_000_000,
     expected: {
-      cacheReadLine: '캐시 읽기 3.1억 제외',
+      cacheReadLine: '캐시 읽기 3.1억 포함',
       cacheReadCostLine: '캐시 읽기 $78.45 포함',
       coverageLabel: '기록 토큰 50% 환산',
     },
@@ -544,7 +674,7 @@ const cacheSplitScenarios = [
     providerTotalPartial: true,
     pricedTokens: 225_000_000,
     expected: {
-      cacheReadLine: '캐시 읽기 3.1억+ 제외',
+      cacheReadLine: '캐시 읽기 3.1억+ 포함',
       cacheReadCostLine: '캐시 읽기 $78.45+ 포함',
       coverageLabel: '일부만 환산',
     },
@@ -697,7 +827,7 @@ test('웹 대시보드 프로젝트의 미기록 턴은 요약 전체 정가와 
   ]);
   expect(screen.getByTestId('usage-stats-reference-cost').props.children).toBe('$13.00+');
   fireEvent.press(screen.getByTestId('settings-segment-usage-stats-measure-cost'));
-  expect(screen.getByTestId('usage-stats-project-row-project-web-dashboard-value').props.children).toBe('$12.86+');
+  expect(screen.getByTestId('usage-stats-project-row-project-web-dashboard-value').props.children).toBe('$13.00+');
 });
 
 test('화면 진입은 실제 API 요청을 보낸다', async () => {
@@ -791,5 +921,5 @@ function tokenDisplay(
   coverage: { token_partials: { total_tokens: boolean; provider_total_tokens: boolean; ordinary_input: boolean; cache_read: boolean } },
 ): string {
   if (value === null) return '미기록';
-  return `${formatUsageStatsTokenCount(value)}${isUsageStatsTokenPartial(coverage) ? '+' : ''}`;
+  return `${formatUsageStatsTokenCount(value, 'ko-KR', translateShared)}${coverage.token_partials.provider_total_tokens ? '+' : ''}`;
 }

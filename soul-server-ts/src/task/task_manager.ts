@@ -4,7 +4,7 @@ import type { Logger } from "pino";
 
 import type { AgentRegistry } from "../agent_registry.js";
 import type { ModelCatalog } from "../model_catalog.js";
-import { UnknownModelPresetError } from "@soulstream/model-catalog";
+import { canonicalPresetId, UnknownModelPresetError } from "@soulstream/model-catalog";
 import type { FlatFolderContentHostClient } from "../catalog/flat_folder_content_host_client.js";
 import type { ExecutionContextBuilder } from "../context/context_builder.js";
 import type { PersistentResumeObserver } from "../context/persistent_jev_observer.js";
@@ -16,9 +16,9 @@ import {
   type SessionMutationHost,
 } from "../control_plane/persistence_host_clients.js";
 
-import { assertGenericTaskExecution, assertOrchestrationCreation, isOrchestrationDecisionTask } from "./task_orchestration_purpose.js";
-import type { Task } from "./task_models.js";
+import { isTerminalTaskStatus, type Task } from "./task_models.js";
 import { AutoResumeTransition } from "./task_auto_resume_transition.js";
+import type { LlmContinuation } from "./task_llm_continuation.js";
 import { createEvictedTaskLoader } from "./task_evicted_hydration.js";
 import { TaskLifecycleTransition, type TerminationCleanupPorts } from "./task_lifecycle_transition.js";
 import { TaskRunnerRecovery } from "./task_runner_recovery.js";
@@ -60,7 +60,7 @@ import {
   type ClaudeRuntimeTaskStopResult,
 } from "./claude_runtime_control.js";
 import { TaskClaudeRuntimeControlRoute } from "./task_claude_runtime_control_route.js";
-import { resolveModelPresetSelection } from "./task_model_preset.js";
+import { assertTrustedExecutionPresets, resolveModelPresetSelection } from "./task_model_preset.js";
 import {
   IsolationPolicyUnavailableError,
   resolveExecutionSecurityDecision,
@@ -106,6 +106,8 @@ export class TaskManager {
   private readonly sessionNotificationPublisher: SessionNotificationPublisher;
   private readonly claudeRuntimeControlRoute: TaskClaudeRuntimeControlRoute;
   private readonly loadEvictedTask: (sessionId: string) => Promise<Task | null>;
+  /** Reads the stored session as a fresh task without touching the memory map. */
+  private readonly readStoredTask: (sessionId: string) => Promise<Task | null>;
   readonly persistentSessions: PersistentSessionControl;
   private readonly sessionMutations: SessionMutationHost;
   private readonly runnerRecovery: TaskRunnerRecovery;
@@ -130,7 +132,8 @@ export class TaskManager {
     prepareAttachmentInput?: PrepareAttachmentInput,
   ) {
     this.sessionMutations = sessionMutations ?? createMissingSessionMutationHost();
-    const loadEvictedTask = createEvictedTaskLoader({ db, logger, nodeId });
+    const loadEvictedTask = createEvictedTaskLoader({ db, logger, nodeId, agentRegistry });
+    this.readStoredTask = loadEvictedTask;
     this.loadEvictedTask = (sessionId) => {
       const activeLoad = this.taskLoads.get(sessionId);
       if (activeLoad) return activeLoad;
@@ -248,6 +251,7 @@ export class TaskManager {
       deliveryRepository,
       deliveryRuntimeV2Enabled ? db.claudeBackgroundTasks() : undefined,
       deliveryRuntimeV2Enabled ? nodeId : undefined,
+      logger,
     );
     this.sessionNotificationPublisher = new SessionNotificationPublisher({
       broadcaster,
@@ -333,10 +337,11 @@ export class TaskManager {
     const agent = resolvedParams.profileId
       ? this.agentRegistry?.get(resolvedParams.profileId)
       : undefined;
-    const canonicalParams = agent && resolvedParams.profileId !== agent.id
-      ? { ...resolvedParams, profileId: agent.id }
-      : resolvedParams;
-    assertOrchestrationCreation(canonicalParams);
+    const canonicalParams = this.withNumberedPresets(
+      agent && resolvedParams.profileId !== agent.id
+        ? { ...resolvedParams, profileId: agent.id }
+        : resolvedParams,
+    );
     // Reasoning effort is decided exactly once, here, so every creation entry
     // point (REST, cross-node WS, local MCP, remote MCP) shares one validator.
     // Callers must not pre-resolve or pre-validate it.
@@ -345,9 +350,17 @@ export class TaskManager {
       : undefined;
     const effortPreset = selectedPreset
       ?? resolveEffortPreset(canonicalParams.modelPreset, this.modelCatalog);
+    assertTrustedExecutionPresets({
+      agent: canonicalParams.agentProfileSnapshot ?? agent,
+      presetId: selectedPreset?.id ?? (canonicalParams.modelPreset?.trim() || null),
+      fallbackPresetIds: canonicalParams.modelPresetFallbacks ?? [],
+      platform: process.platform,
+      modelCatalog: this.modelCatalog,
+    });
     const reasoningEffort = resolveReasoningEffortForCreate(
       effortPreset,
       canonicalParams.reasoningEffort,
+      (canonicalParams.agentProfileSnapshot ?? agent)?.reasoning_effort,
     );
     const paramsWithEffort: CreateTaskParams = {
       ...canonicalParams,
@@ -364,6 +377,23 @@ export class TaskManager {
       modelPresetBackend: selectedPreset.backend,
       modelPresetEnv: selectedPreset.env,
     });
+  }
+
+  /**
+   * 패밀리 이름으로 들어온 프리셋을 넘버링 id로 바꾼다. 세션 행과 대체 정책에는
+   * 가리키는 판이 바뀌어도 흔들리지 않는 실제 프리셋 id만 남는다.
+   */
+  private withNumberedPresets(params: CreateTaskParams): CreateTaskParams {
+    const catalog = this.modelCatalog;
+    if (!catalog) return params;
+    const aliases = catalog.snapshot().preset_aliases;
+    const numbered = (id: string) => canonicalPresetId(aliases, id.trim());
+    return {
+      ...params,
+      ...(params.modelPreset ? { modelPreset: numbered(params.modelPreset) } : {}),
+      ...(params.initialModelPreset ? { initialModelPreset: numbered(params.initialModelPreset) } : {}),
+      ...(params.modelPresetFallbacks ? { modelPresetFallbacks: params.modelPresetFallbacks.map(numbered) } : {}),
+    };
   }
 
   getTask(sessionId: string): Task | undefined {
@@ -422,12 +452,12 @@ export class TaskManager {
    */
   async resolveScheduleResumeTask(sessionId: string): Promise<Task | null> {
     const task = await this.resolveNotificationTask(sessionId);
-    return task && isOrchestrationDecisionTask(task) ? null : task;
+    return task;
   }
 
   async hydrateRunnerRecoveryTask(sessionId: string): Promise<Task | null> {
     const task = await this.runnerRecovery.hydrate(sessionId);
-    return task && isOrchestrationDecisionTask(task) ? null : task;
+    return task;
   }
 
   async listExistingSessionIds(sessionIds: string[]): Promise<string[]> {
@@ -475,7 +505,6 @@ export class TaskManager {
     task: Task,
     onResume: StartExecutionCallback,
   ): Promise<boolean> {
-    if (isOrchestrationDecisionTask(task)) return false;
     return await this.autoResumeTransition.resumeQueuedAfterTerminal(task, onResume);
   }
 
@@ -485,7 +514,7 @@ export class TaskManager {
 
   getDeliveryConsumptionRecorder(): Pick<
     TaskDeliveryLedgerGate,
-    "recordConsumed" | "recordTurnStarted"
+    "recordConsumed" | "recordTurnStarted" | "recordRunnerHandoff"
       | "recordPendingSuperseded" | "discardIfConsumed"
       | "recordConsumptionFailure" | "recordAdmissionFailure"
       | "recordRuntimeFollowupRelationConsumed"
@@ -686,24 +715,82 @@ export class TaskManager {
     params: AddInterventionParams,
     onResume: StartExecutionCallback,
   ): Promise<AddInterventionResult> {
-    const task = await this.resolveNotificationTask(params.agentSessionId);
-    if (task) assertGenericTaskExecution(task);
+    await this.resolveNotificationTask(params.agentSessionId);
     return await this.interventionRoute.addIntervention(params, onResume);
   }
 
   async ensureRunning(params: AddInterventionParams, onResume: StartExecutionCallback) {
-    const task = await this.resolveNotificationTask(params.agentSessionId);
-    if (task) assertGenericTaskExecution(task);
+    await this.resolveNotificationTask(params.agentSessionId);
     return this.interventionRoute.ensureRunning(params, onResume);
+  }
+
+  /** 끝난 llm 세션에 글을 보내면 claude 엔진 대신 이 이어 쓰기가 같은 세션을 재개한다. */
+  attachLlmContinuation(continuation: LlmContinuation): void {
+    this.autoResumeTransition.attachLlmContinuation(continuation);
   }
 
   private async resolveNotificationTask(sessionId: string): Promise<Task | null> {
     const active = this.tasks.get(sessionId);
-    if (active) return active;
+    if (active) return await this.reloadRestingPersistentTaskIfMoved(active);
     const loaded = await this.loadEvictedTask(sessionId);
     if (!loaded) return null;
     this.tasks.set(sessionId, loaded);
     return loaded;
   }
 
+  /**
+   * A resting PAS can be handed to another node (its saved run node, or a fallback model) and
+   * later handed back here. The central handoff records a pending generation that targets this
+   * node, but the memory task cached before the session left still holds the old terminal record,
+   * model and generation, so resuming it would be refused. When the store holds a handoff to this
+   * node that memory has not seen, drop the memory task and continue from the stored one. A failed
+   * read keeps the memory task, as before.
+   */
+  private async reloadRestingPersistentTaskIfMoved(task: Task): Promise<Task> {
+    if (!isIdleRestingPersistentTask(task)) return task;
+    let stored: Task | null;
+    try {
+      stored = await this.readStoredTask(task.agentSessionId);
+    } catch (error) {
+      this.logger.warn(
+        { err: error, sessionId: task.agentSessionId },
+        "resting persistent task could not be compared with the store; resuming the memory task",
+      );
+      return task;
+    }
+    const handoff = stored?.persistentGeneration?.pending;
+    if (
+      !stored
+      || handoff?.targetNodeId !== this.nodeId
+      || handoff.requestedAt === task.persistentGeneration?.pending?.requestedAt
+    ) {
+      return task;
+    }
+    // The read awaited: another caller may have started or replaced this task meanwhile.
+    const current = this.tasks.get(task.agentSessionId);
+    if (current !== task || !isIdleRestingPersistentTask(task)) return current ?? task;
+    this.logger.info(
+      {
+        sessionId: task.agentSessionId,
+        memoryTerminalEventId: task.terminalEventId ?? null,
+        storedTerminalEventId: stored.terminalEventId ?? null,
+        handoffRequestedAt: handoff.requestedAt,
+      },
+      "resting persistent task was handed back to this node; continuing from the store",
+    );
+    this.forgetTaskObject(task);
+    this.tasks.set(task.agentSessionId, stored);
+    return stored;
+  }
+
+}
+
+function isIdleRestingPersistentTask(task: Task): boolean {
+  return task.persistent === true
+    && isTerminalTaskStatus(task.status)
+    && task.executionPromise === undefined
+    && task.executionActivation === undefined
+    && task.runnerRetainedForDetachedWork !== true
+    && task.runnerReleaseClaim === undefined
+    && task.interventionQueue.length === 0;
 }

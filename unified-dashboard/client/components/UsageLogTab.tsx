@@ -1,3 +1,5 @@
+import { clockOptions } from "@soulstream/i18n";
+import { useTranslation } from "react-i18next";
 /**
  * 사용 로그 열람 탭.
  *
@@ -5,7 +7,7 @@
  * 연결된 대상으로 건너뛴다. 점수·집계·해석은 두지 않는다 —
  * 이탈을 취소로, 체류를 집중으로 읽는 판단은 사람이 한다.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, useDashboardStore } from "@seosoyoung/soul-ui";
 
 type UiEventRef = { kind: string; id: string } | null;
@@ -36,48 +38,37 @@ type InstallRow = {
   eventCount: number;
 };
 
-/** 사람이 읽는 이름. 해석을 섞지 않는다 — "이탈"이지 "취소"가 아니다. */
-const EVENT_LABELS: Readonly<Record<string, string>> = {
-  view_open: "화면 열기",
-  search_submit: "검색 실행",
-  search_result: "검색 결과",
-  search_result_open: "결과 선택",
-  notification_open: "알림 클릭",
-  compose_start: "입력 시작",
-  compose_submit: "전송",
-  compose_result: "전송 결과",
-  compose_abandon: "작성 중 이탈",
-  compose_resume: "작성 복귀",
-  app_active: "활성",
-  app_inactive: "비활성",
-  action_start: "조작 시작",
-  action_end: "조작 종료",
-};
-
-const CLIENT_LABELS: Readonly<Record<string, string>> = {
-  browser: "웹",
-  "soul-app": "앱",
-};
-
 export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}) {
+  const { t, i18n } = useTranslation();
   const [date, setDate] = useState(() => todayInputValue());
   const [installId, setInstallId] = useState("");
   const [events, setEvents] = useState<UiEventRow[]>([]);
   const [installs, setInstalls] = useState<InstallRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const revision = useRef(0);
 
   const setActiveSession = useDashboardStore((s) => s.setActiveSession);
   const selectFolder = useDashboardStore((s) => s.selectFolder);
 
   const range = useMemo(() => dayRange(date), [date]);
 
+  const eventParams = useCallback(() => {
+    const params = new URLSearchParams({ from: range.from, to: range.to, limit: "500" });
+    if (installId) params.set("installId", installId);
+    return params;
+  }, [range.from, range.to, installId]);
+
   const load = useCallback(async () => {
+    revision.current += 1;
     setLoading(true);
     setError(null);
+    setNextCursor(null);
+    setLoadingMore(false);
     try {
-      const params = new URLSearchParams({ from: range.from, to: range.to, limit: "500" });
-      if (installId) params.set("installId", installId);
+      const params = eventParams();
       const [eventsResponse, installsResponse] = await Promise.all([
         request(`/api/ui-events?${params}`, { credentials: "same-origin" }),
         request(
@@ -85,9 +76,10 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
           { credentials: "same-origin" },
         ),
       ]);
-      if (!eventsResponse.ok) throw new Error(`조회 실패: ${eventsResponse.status}`);
+      if (!eventsResponse.ok) throw new Error(t("admin.log.requestError", { status: eventsResponse.status }));
       const body = await eventsResponse.json();
       setEvents(body.events ?? []);
+      setNextCursor(body.nextCursor ?? null);
       if (installsResponse.ok) {
         setInstalls((await installsResponse.json()).installs ?? []);
       }
@@ -96,9 +88,29 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
     } finally {
       setLoading(false);
     }
-  }, [range.from, range.to, installId]);
+  }, [range.from, range.to, eventParams, request, t]);
 
   useEffect(() => { void load(); }, [load]);
+
+  const loadMore = async (cursor: string) => {
+    const current = revision.current;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const params = eventParams();
+      params.set("cursor", cursor);
+      const response = await request(`/api/ui-events?${params}`, { credentials: "same-origin" });
+      if (!response.ok) throw new Error(t("admin.log.requestError", { status: response.status }));
+      const body = await response.json();
+      if (current !== revision.current) return;
+      setEvents((shown) => [...shown, ...(body.events ?? [])]);
+      setNextCursor(body.nextCursor ?? null);
+    } catch (cause) {
+      if (current === revision.current) setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (current === revision.current) setLoadingMore(false);
+    }
+  };
 
   /** 연결된 대상으로 이동한다. 이동할 수 없는 대상이면 아무 일도 하지 않는다. */
   const openTarget = (target: UiEventRef): void => {
@@ -111,7 +123,7 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
     <div className="space-y-3">
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-          날짜
+          {t("admin.log.date")}
           <input
             type="date"
             value={date}
@@ -120,16 +132,16 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
           />
         </label>
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-          기기
+          {t("admin.log.device")}
           <select
             value={installId}
             onChange={(event) => setInstallId(event.target.value)}
             className="rounded-floor border border-border bg-transparent px-2 py-1 text-sm"
           >
-            <option value="">전체</option>
+            <option value="">{t("admin.log.all")}</option>
             {installs.map((install) => (
               <option key={install.installId} value={install.installId}>
-                {CLIENT_LABELS[install.clientKind] ?? install.clientKind}
+                {t(`admin.log.${install.clientKind}`, { defaultValue: install.clientKind })}
                 {" · "}
                 {install.installId.slice(0, 8)} ({install.eventCount})
               </option>
@@ -137,7 +149,7 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
           </select>
         </label>
         <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-          {loading ? "불러오는 중..." : "새로고침"}
+          {loading ? t("admin.log.loading") : t("admin.log.refresh")}
         </Button>
       </div>
 
@@ -145,7 +157,7 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
 
       {!loading && !error && events.length === 0 && (
         <div className="py-8 text-center text-sm text-muted-foreground">
-          이 날짜에 기록된 사용 로그가 없습니다.
+          {t("admin.log.empty")}
         </div>
       )}
 
@@ -154,24 +166,24 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-background">
               <tr className="text-muted-foreground">
-                <th className="px-2 py-1 font-normal">시각</th>
-                <th className="px-2 py-1 font-normal">기기</th>
-                <th className="px-2 py-1 font-normal">사건</th>
-                <th className="px-2 py-1 font-normal">진입</th>
-                <th className="px-2 py-1 font-normal">대상</th>
-                <th className="px-2 py-1 font-normal">세부</th>
+                <th className="px-2 py-1 font-normal">{t("admin.log.time")}</th>
+                <th className="px-2 py-1 font-normal">{t("admin.log.device")}</th>
+                <th className="px-2 py-1 font-normal">{t("admin.log.event")}</th>
+                <th className="px-2 py-1 font-normal">{t("admin.log.entry")}</th>
+                <th className="px-2 py-1 font-normal">{t("admin.log.target")}</th>
+                <th className="px-2 py-1 font-normal">{t("admin.log.details")}</th>
               </tr>
             </thead>
             <tbody>
               {events.map((event) => (
                 <tr key={event.eventId} className="border-t border-border/60">
                   <td className="whitespace-nowrap px-2 py-1 tabular-nums" data-v3-selectable-content="true">
-                    {clockTime(event.occurredAt)}
+                    {clockTime(event.occurredAt, i18n.resolvedLanguage)}
                   </td>
                   <td className="px-2 py-1" data-v3-selectable-content="true">
-                    {CLIENT_LABELS[event.clientKind] ?? event.clientKind}
+                    {t(`admin.log.${event.clientKind}`, { defaultValue: event.clientKind })}
                   </td>
-                  <td className="px-2 py-1" data-v3-selectable-content="true">{EVENT_LABELS[event.type] ?? event.type}</td>
+                  <td className="px-2 py-1" data-v3-selectable-content="true">{t(`admin.log.${event.type}`, { defaultValue: event.type })}</td>
                   <td className="px-2 py-1 text-muted-foreground" data-v3-selectable-content="true">{event.entry ?? "—"}</td>
                   <td className="px-2 py-1" data-v3-selectable-content="true">
                     {event.target === null ? (
@@ -194,8 +206,14 @@ export function UsageLogTab({ request = fetch }: { request?: typeof fetch } = {}
         </div>
       )}
 
+      {nextCursor && (
+        <Button variant="outline" size="sm" onClick={() => void loadMore(nextCursor)} disabled={loadingMore}>
+          {t("admin.log.loadMore")}
+        </Button>
+      )}
+
       <p className="text-xs text-muted-foreground">
-        원시 기록 30일 보존. 이동/체류 시간은 해석 없이 사실만 남습니다.
+        {t("admin.log.retention")}
       </p>
     </div>
   );
@@ -207,9 +225,9 @@ function summarize(attrs: Record<string, unknown>): string {
   return entries.map(([key, value]) => `${key}=${String(value)}`).join(" ");
 }
 
-function clockTime(iso: string): string {
+function clockTime(iso: string, locale: string | undefined): string {
   const parsed = new Date(iso);
-  return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleTimeString();
+  return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleTimeString(locale, { ...clockOptions(), second: "2-digit" });
 }
 
 function todayInputValue(): string {

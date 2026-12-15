@@ -10,6 +10,7 @@ import type {
 import type {
   InterveneResponse,
   MessageContextItem,
+  SessionEvent,
 } from './types';
 import type { MessagesResponse, ToolTraceResponse } from './historyTypes';
 import { useAuthStore } from '../store/authStore';
@@ -20,7 +21,10 @@ import { parseReviewAcknowledgeResponse } from './reviewAcknowledge';
 import type { SessionWorkspaceResponse } from '../../../packages/wire-schema/src/session_workspace';
 
 export interface CreateSessionRequest {
-  prompt: string;
+  /** 그대로 보내는 첫 지시문(오늘 카드 작성 경로). 후속 세션은 `initialInstruction`을 쓴다. */
+  prompt?: string;
+  /** 후속 세션의 사용자 지시(빈 값 허용). 서버가 설치 언어의 앞머리나 대기 문장을 붙인다. */
+  initialInstruction?: string;
   folderId?: string;
   agentId?: string;
   nodeId?: string;
@@ -113,6 +117,23 @@ export function createSessionEndpoints({
         signal ? { signal } : undefined,
       ).then((r) => readJson(r, 'getDeliveryFailures')),
 
+    /** 검색 도착 카드가 펼칠 때 원문 한 건을 읽는다. 없거나 잘못된 id는 ApiHttpError로 알린다. */
+    getSessionEvent: (
+      sessionId: string,
+      eventId: number,
+      signal?: AbortSignal,
+    ): Promise<SessionEvent> =>
+      authFetch(
+        `${base}/api/sessions/${encodeURIComponent(sessionId)}/events/${encodeURIComponent(String(eventId))}`,
+        signal ? { signal } : undefined,
+      ).then(async (response) => {
+        const record = await readJson<{ id: number; event: SessionEvent }>(
+          response,
+          'getSessionEvent',
+        );
+        return record.event;
+      }),
+
     // 세션 과거 메시지 페이지네이션 조회.
     getMessages: (
       sessionId: string,
@@ -129,7 +150,15 @@ export function createSessionEndpoints({
     // 기본 timeline은 비가시 이벤트를 제외하고, debugKinds가 있으면 서버가 고른 debug 이벤트를 더한다.
     getTimeline: (
       sessionId: string,
-      params?: { before?: string; limit?: number; signal?: AbortSignal; eventTypes?: string[]; debugKinds?: string[] },
+      params?: {
+        before?: string;
+        after?: string;
+        around?: number;
+        limit?: number;
+        signal?: AbortSignal;
+        eventTypes?: string[];
+        debugKinds?: string[];
+      },
     ): Promise<MessagesResponse> => {
       const { signal, eventTypes, debugKinds, ...queryParams } = params ?? {};
       const query = {
@@ -142,7 +171,10 @@ export function createSessionEndpoints({
       return authFetch(
         `${base}/api/sessions/${sessionId}/timeline${qs ? `?${qs}` : ''}`,
         signal ? { signal } : undefined,
-      ).then((r) => readJson(r, 'getTimeline'));
+      ).then(async (r) => {
+        if (r.status === 202) return r.json() as Promise<MessagesResponse>;
+        return readJson<MessagesResponse>(r, 'getTimeline');
+      });
     },
 
     getTimelineTrace: (
@@ -159,13 +191,18 @@ export function createSessionEndpoints({
     createSession: (body: CreateSessionRequest): Promise<CreateSessionResponse> => {
       const profile = decodeAuthJwt(useAuthStore.getState().jwt);
       const caller_info = buildSoulAppCallerInfo(profile);
-      const prompt = appendAttachmentPathNotes(body.prompt, body.attachmentPaths);
+      const prompt = body.prompt === undefined
+        ? undefined
+        : appendAttachmentPathNotes(body.prompt, body.attachmentPaths);
       return authFetch(`${base}/api/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...body,
           prompt,
+          ...(body.initialInstruction === undefined
+            ? {}
+            : { initial_instruction: appendAttachmentPathNotes(body.initialInstruction, body.attachmentPaths) }),
           caller_info,
           ...(body.predecessorSessionId
             ? { predecessor_session_id: body.predecessorSessionId }
@@ -174,6 +211,7 @@ export function createSessionEndpoints({
           ...(body.extraContextItems?.length
             ? { extra_context_items: body.extraContextItems }
             : {}),
+          initialInstruction: undefined,
           predecessorSessionId: undefined,
           modelPreset: undefined,
           extraContextItems: undefined,
@@ -207,6 +245,7 @@ export function createSessionEndpoints({
       text: string,
       attachmentPaths?: string[],
       contextItems?: MessageContextItem[],
+      deliveryId?: string,
     ): Promise<InterveneResponse> => {
       const profile = decodeAuthJwt(useAuthStore.getState().jwt);
       const caller_info = buildSoulAppCallerInfo(profile);
@@ -222,6 +261,7 @@ export function createSessionEndpoints({
           ...(attachmentPaths && attachmentPaths.length > 0
             ? { attachmentPaths }
             : {}),
+          ...(deliveryId ? { delivery_id: deliveryId, ack_mode: 'durable' } : {}),
         }),
       }).then((response) => readJson<InterveneResponse>(response, 'intervene'));
     },

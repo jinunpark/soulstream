@@ -6,7 +6,6 @@ import type { ContextItem } from "@soulstream/wire-schema";
 import type { AgentRegistry } from "../agent_registry.js";
 import type { AgentProfile } from "@soulstream/agent-profile-contract";
 import type { ModelCatalog } from "../model_catalog.js";
-import { normalizeOptionalString } from "../agent_config_service.js";
 import type {
   ClaudePermissionMode,
   EngineInterventionFailureReason,
@@ -22,13 +21,8 @@ import type { TaskExecutor } from "../task/task_executor.js";
 import { isActiveTaskStatus, type CallerInfo, type SessionCreationWarning, type Task } from "../task/task_models.js";
 import type { DeliveryIntent } from "@soulstream/wire-schema/session-delivery";
 import { resolveModelPresetSelection } from "../task/task_model_preset.js";
-import type { NewSessionAgentProfileSource } from "../agent_profile_source.js";
-import type { PurposeDecisionCommand, PurposeDecisionRunner } from "../card-orchestration/purpose_runner.js";
-
-export interface OrchestrationWorkerAdmission {
-  cardId: string; runId: string; executionToken: string;
-}
-export type AuthorizeOrchestrationWorker = (request: OrchestrationWorkerAdmission & { sessionId: string }) => Promise<boolean>;
+import { AgentProfileUnavailableError, ORCH_NEW_SESSION_PROFILE_WAIT_MS, type NewSessionAgentProfileSource } from "../agent_profile_source.js";
+import { CommandDispatchError } from "./command_family.js";
 
 interface TaskRuntimeCommandsDeps {
   agentRegistry: Pick<AgentRegistry, "get">;
@@ -39,12 +33,9 @@ interface TaskRuntimeCommandsDeps {
   agentProfileSource?: NewSessionAgentProfileSource;
   mcpConfigService?: Pick<McpConfigService, "waitForInitialCentralSync" | "assertCentralReady">;
   centralSyncTimeoutMs?: number;
-  decisionRunner?: Pick<PurposeDecisionRunner, "create" | "cancel" | "prepare">;
-  authorizeOrchestrationWorker?: AuthorizeOrchestrationWorker;
 }
 
 export interface CreateSessionRuntimeParams {
-  orchestrationAdmission?: OrchestrationWorkerAdmission;
   agentSessionId: string;
   prompt: string;
   profileId: string;
@@ -75,7 +66,6 @@ export interface CreateSessionRuntimeParams {
 }
 
 export interface InterveneRuntimeParams {
-  orchestrationAdmission?: OrchestrationWorkerAdmission;
   agentSessionId: string;
   text: string;
   user?: string;
@@ -95,6 +85,9 @@ export interface InterveneRuntimeParams {
   callerTurnId?: string;
   deliveryCreatedAt?: string;
   deliveryAttemptToken?: string;
+  deliveryPreDispatched?: boolean;
+  deliveryPayloadHash?: string;
+  deliveryAttemptCount?: number;
   rateLimitType?: string;
   resetsAt?: string;
 }
@@ -106,7 +99,9 @@ export interface SessionCreatedAck {
   warnings?: SessionCreationWarning[];
 }
 
-export type InterveneAck =
+export type InterveneAck = InterveneOutcomeAck & { deliveryLedgerDeferred?: true };
+
+type InterveneOutcomeAck =
   | {
       type: "intervene_ack";
       requestId: string;
@@ -189,23 +184,9 @@ export class UnknownAgentProfileError extends Error {
 export class TaskRuntimeCommands {
   constructor(private readonly deps: TaskRuntimeCommandsDeps) {}
 
-  createDecisionSession(params: PurposeDecisionCommand): Promise<Task> {
-    if (!this.deps.decisionRunner) throw new Error("Dedicated decision runtime unavailable");
-    return this.deps.decisionRunner.create(params);
-  }
-
-  prepareDecisionSession(params: Pick<PurposeDecisionCommand, "profileId" | "modelPreset">) {
-    if (!this.deps.decisionRunner) return Promise.resolve({ status: "unavailable" as const, reason: "decision_runtime_unavailable" });
-    return this.deps.decisionRunner.prepare(params);
-  }
-
-  cancelDecisionSession(sessionId: string): boolean {
-    return this.deps.decisionRunner?.cancel(sessionId) ?? false;
-  }
-
   async createSession(params: CreateSessionRuntimeParams): Promise<Task> {
     await this.waitForMcpSync();
-    const resolvedAgent = await this.resolveNewSessionAgent(params.profileId);
+    const resolvedAgent = await this.resolveNewSessionAgent(params.profileId, { awaitCentral: true });
     const agent = resolvedAgent.profile;
     const preset = resolveModelPresetSelection(
       params,
@@ -215,7 +196,6 @@ export class TaskRuntimeCommands {
     const prompt = params.attachmentIds && params.attachmentIds.length > 0
       ? params.prompt
       : appendAttachmentPathNotes(params.prompt, params.attachmentPaths);
-    await this.authorizeWorker(params.agentSessionId, params.orchestrationAdmission, params.cardId ?? null);
     const task = await this.deps.taskManager.createTask({
       agentSessionId: params.agentSessionId,
       prompt,
@@ -266,11 +246,10 @@ export class TaskRuntimeCommands {
   }
 
   async intervene(params: InterveneRuntimeParams): Promise<AddInterventionResult> {
-    await this.authorizeWorker(params.agentSessionId, params.orchestrationAdmission);
     return await this.deps.taskManager.addIntervention(
       {
         agentSessionId: params.agentSessionId,
-        text: params.attachmentIds && params.attachmentIds.length > 0
+        text: params.deliveryPreDispatched || (params.attachmentIds && params.attachmentIds.length > 0)
           ? params.text
           : appendAttachmentPathNotes(params.text, params.attachmentPaths),
         user: params.user ?? "upstream",
@@ -290,6 +269,9 @@ export class TaskRuntimeCommands {
         callerTurnId: params.callerTurnId,
         deliveryCreatedAt: params.deliveryCreatedAt,
         deliveryAttemptToken: params.deliveryAttemptToken,
+        deliveryPreDispatched: params.deliveryPreDispatched,
+        deliveryPayloadHash: params.deliveryPayloadHash,
+        deliveryAttemptCount: params.deliveryAttemptCount,
         rateLimitType: params.rateLimitType,
         resetsAt: params.resetsAt,
       },
@@ -317,19 +299,6 @@ export class TaskRuntimeCommands {
     this.deps.mcpConfigService?.assertCentralReady();
   }
 
-  private async authorizeWorker(sessionId: string, marker?: OrchestrationWorkerAdmission, cardId?: string | null): Promise<void> {
-    if (marker === undefined) return;
-    if (!marker || typeof marker.runId !== "string" || !marker.runId
-      || typeof marker.executionToken !== "string" || !marker.executionToken
-      || typeof marker.cardId !== "string" || !marker.cardId
-      || (cardId !== undefined && marker.cardId !== cardId)
-      || !this.deps.authorizeOrchestrationWorker
-      || !await this.deps.authorizeOrchestrationWorker({ sessionId, cardId: marker.cardId,
-        runId: marker.runId, executionToken: marker.executionToken })) {
-      throw new Error("Worker admission denied");
-    }
-  }
-
   private requireAgent(profileId: string): AgentProfile {
     const agent = this.deps.agentRegistry.get(profileId);
     if (!agent) {
@@ -338,7 +307,7 @@ export class TaskRuntimeCommands {
     return agent;
   }
 
-  async resolveNewSessionAgent(profileId: string): Promise<{
+  async resolveNewSessionAgent(profileId: string, options: { awaitCentral?: boolean } = {}): Promise<{
     profile: AgentProfile;
     hasDbPortrait: boolean;
     fromSource: boolean;
@@ -347,7 +316,15 @@ export class TaskRuntimeCommands {
       const profile = this.requireAgent(profileId);
       return { profile, hasDbPortrait: false, fromSource: false };
     }
-    const resolved = await this.deps.agentProfileSource.resolve(profileId);
+    let resolved;
+    try {
+      resolved = options.awaitCentral
+        ? await this.deps.agentProfileSource.resolveForNewSession(profileId, ORCH_NEW_SESSION_PROFILE_WAIT_MS)
+        : await this.deps.agentProfileSource.resolve(profileId);
+    } catch (error) {
+      if (error instanceof AgentProfileUnavailableError) throw new CommandDispatchError(error.message, error.code, error.details);
+      throw error;
+    }
     if (!resolved) throw new UnknownAgentProfileError(profileId);
     return {
       profile: resolved.profile,
@@ -389,6 +366,15 @@ export function buildInterveneAck(params: {
   agentSessionId: string;
   result: AddInterventionResult;
 }): InterveneAck {
+  const ack = buildInterveneOutcomeAck(params);
+  return params.result.deliveryLedgerDeferred ? { ...ack, deliveryLedgerDeferred: true } : ack;
+}
+
+function buildInterveneOutcomeAck(params: {
+  requestId: string;
+  agentSessionId: string;
+  result: AddInterventionResult;
+}): InterveneOutcomeAck {
   const { requestId, agentSessionId, result } = params;
   if ("queued" in result) {
     return {
@@ -462,4 +448,8 @@ export function buildInterveneAck(params: {
   }
   const exhaustive: never = result;
   throw new Error(`Unknown intervention result: ${JSON.stringify(exhaustive)}`);
+}
+
+function normalizeOptionalString(value: string | null | undefined): string | undefined {
+  return value?.trim() || undefined;
 }

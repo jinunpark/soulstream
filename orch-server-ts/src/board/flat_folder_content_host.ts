@@ -1,3 +1,4 @@
+import type { FolderPolicy } from "../board/folder_policy.js";
 import type { LiveDbSqlResolver } from "../runtime/live_db_sql.js";
 import type { SessionFolderMoveService } from "../session/session_folder_move_service.js";
 import { CustomViewProjectionRepository } from "./custom_view_repository.js";
@@ -21,7 +22,7 @@ export class FlatFolderContentHost {
     this.sqlResolver = new FolderContentSqlResolver(resolver);
   }
 
-  async moveBoardItem(boardItemId: string, targetFolderId: string, idempotencyKey: string): Promise<CatalogBoardItemRow> {
+  async moveBoardItem(boardItemId: string, targetFolderId: string, idempotencyKey: string, policy?: FolderPolicy): Promise<CatalogBoardItemRow> {
     const item = await this.reads.getBoardItemById(boardItemId);
     if (!item) throw Object.assign(new Error("Board item not found"), { statusCode: 404 });
     if ((item.membershipKind ?? "primary") !== "primary") throw Object.assign(new Error("Only primary membership can be moved"), { statusCode: 422 });
@@ -30,7 +31,7 @@ export class FlatFolderContentHost {
     let moved: CatalogBoardItemRow;
     let sessionIds: readonly string[] | undefined;
     if (item.itemType === "session") {
-      const result = await this.sessions.moveSessionsToFolder([item.itemId], targetFolderId);
+      const result = await this.sessions.moveSessionsToFolder([item.itemId], targetFolderId, policy);
       sessionIds = result.sessionIds;
       moved = { ...item, folderId: targetFolderId };
     } else if (item.itemType === "subfolder") {
@@ -49,6 +50,7 @@ export class FlatFolderContentHost {
   }
 
   async upsertCustomViewBoardItem(input: {
+    actorSessionId?:string|null;
     folderId: string; boardItemId: string; customViewId: string; title: string; html: string;
     revision: number; x: number; y: number; metadata?: Record<string, unknown>;
   }) {
@@ -56,8 +58,8 @@ export class FlatFolderContentHost {
     const metadata = { ...input.metadata, title: input.title,
       preview: input.html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180), revision: input.revision };
     const rows = await sql<readonly BoardItemDbRow[]>`
-      INSERT INTO board_items (id, folder_id, item_type, item_id, x, y, metadata)
-      VALUES (${input.boardItemId}, ${input.folderId}, 'custom_view', ${input.customViewId}, ${input.x}, ${input.y}, ${sql.json(metadata)}::jsonb)
+      INSERT INTO board_items (id, folder_id, item_type, item_id, x, y, metadata, created_by_user_id)
+      VALUES (${input.boardItemId}, ${input.folderId}, 'custom_view', ${input.customViewId}, ${input.x}, ${input.y}, ${sql.json(metadata)}::jsonb, creation_owner(NULL,${input.actorSessionId??null}))
       ON CONFLICT (id) DO UPDATE SET metadata = EXCLUDED.metadata, updated_at = NOW() RETURNING *
     `;
     return toCatalogBoardItemRow(rows[0]!);

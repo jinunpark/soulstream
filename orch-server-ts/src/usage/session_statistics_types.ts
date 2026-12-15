@@ -6,10 +6,11 @@ import type {
 import type { BoardAccess } from "../board/board_access.js";
 import type { FolderRecord } from "../folders/folder_route_access.js";
 import type { CanonicalSessionStatisticsRow } from "./session_statistics_canonical_sql.js";
+import type { SessionSubagentUsage } from "../control_plane/repositories/turn_usage_subagent_reader.js";
 
 export type SessionStatisticsReadRequest = {
   query: UsageStatsQuery;
-  timezone: "Asia/Seoul";
+  timezone: string;
   asOf: string;
   access: Required<BoardAccess>;
   visibleFolders: readonly FolderRecord[];
@@ -34,12 +35,15 @@ export type SessionStatisticsReadResult = {
   sessions: readonly SessionStatisticsScopeSession[];
   rows: readonly CanonicalSessionStatisticsRow[];
   costDecimals: ReadonlyMap<string, string>;
+  subagentUsage?: ReadonlyMap<string, SessionSubagentUsage>;
 };
+
+export type SessionStatisticsSliceOptions = { statementTimeoutMs?: number };
 
 export type SessionStatisticsRepositoryPort = {
   daily?: import("./session_statistics_daily_repository.js").SessionStatisticsDailyRepositoryPort;
   readMetadata?(input: SessionStatisticsReadRequest): Promise<SessionStatisticsReadResult>;
-  readSlice?(input: SessionStatisticsReadRequest, day: string): Promise<SessionStatisticsReadResult>;
+  readSlice?(input: SessionStatisticsReadRequest, day: string, options?: SessionStatisticsSliceOptions): Promise<SessionStatisticsReadResult>;
   readOverviewSlice?(input: SessionStatisticsReadRequest, day: string): Promise<SessionStatisticsReadResult>;
   read(input: SessionStatisticsReadRequest): Promise<SessionStatisticsReadResult>;
 };

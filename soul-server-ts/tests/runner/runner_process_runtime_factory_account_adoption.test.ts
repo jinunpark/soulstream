@@ -113,7 +113,6 @@ describe("Claude account pool live runner adoption", () => {
         SOUL_RUNNER_LEASE_TIMEOUT_MS: 90_000,
         INCOMING_FILE_DIR: directory,
         SOULSTREAM_NODE_ID: "node-test",
-        CODEX_ADAPTER_MODE: "sdk",
         CLAUDE_SESSION_RUNTIME_V2_ENABLED: false,
         CLAUDE_SESSION_RUNTIME_IDLE_TTL_MS: 300_000,
         CLAUDE_SESSION_RUNTIME_MAX_ENTRIES: 16,
@@ -151,10 +150,7 @@ describe("Claude account pool live runner adoption", () => {
       lastReadEventId: 0,
       interventionQueue: [],
     } as Task;
-    const runtime = factory.recover!(task, registration, {
-      persistRunState: vi.fn(async () => undefined),
-      persistSessionItems: vi.fn(async () => undefined),
-    }, "adopt");
+    const runtime = factory.recover!(task, registration, "adopt");
 
     await expect(runtime.dispatcher.prepareSession(sessionId))
       .rejects.toThrow("stop after host binding restore");
@@ -189,10 +185,7 @@ describe("Claude account pool live runner adoption", () => {
       lastReadEventId: 0,
       interventionQueue: [],
     } as Task;
-    const kimiRuntime = factory.recover!(kimiTask, kimiRegistration, {
-      persistRunState: vi.fn(async () => undefined),
-      persistSessionItems: vi.fn(async () => undefined),
-    }, "adopt");
+    const kimiRuntime = factory.recover!(kimiTask, kimiRegistration, "adopt");
 
     await expect(kimiRuntime.dispatcher.prepareSession(kimiSessionId))
       .rejects.toThrow("stop after Kimi adoption");
@@ -243,10 +236,7 @@ describe("Claude account pool live runner adoption", () => {
       lastReadEventId: 0,
       interventionQueue: [],
     } as Task;
-    const legacyRuntime = factory.recover!(legacyTask, legacyRegistration, {
-      persistRunState: vi.fn(async () => undefined),
-      persistSessionItems: vi.fn(async () => undefined),
-    }, "adopt");
+    const legacyRuntime = factory.recover!(legacyTask, legacyRegistration, "adopt");
 
     await expect(legacyRuntime.dispatcher.prepareSession(legacySessionId))
       .rejects.toThrow("stop after old runner adoption");
@@ -266,9 +256,6 @@ describe("Claude account pool live runner adoption", () => {
         exclude_ids: [],
       }],
       correlationId: "host:claude-account-select",
-    }, { agentSessionId: "session-new-runner" } as Task, {
-      persistRunState: vi.fn(async () => undefined),
-      persistSessionItems: vi.fn(async () => undefined),
-    }, {} as never)).rejects.toThrow("Claude account pool host service is unavailable");
+    }, { agentSessionId: "session-new-runner" } as Task, {} as never)).rejects.toThrow("Claude account pool host service is unavailable");
   });
 });

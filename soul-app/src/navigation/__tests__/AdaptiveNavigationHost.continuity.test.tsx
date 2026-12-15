@@ -8,7 +8,6 @@ jest.mock('react-native-screens', () => {
 jest.mock('../../hooks/useSessionsStream', () => ({ useSessionsStream: jest.fn() }));
 jest.mock('../../hooks/useNodeConnectivityStream', () => ({ useNodeConnectivityStream: jest.fn() }));
 jest.mock('../../components/UiUsageEventsHost', () => ({ UiUsageEventsHost: () => null }));
-jest.mock('../../screens/DailyPlannerScreen', () => ({ DailyPlannerScreen: require('react').forwardRef(() => null) }));
 jest.mock('../PhoneCardHome', () => ({ PhoneCardHome: () => require('react').createElement(require('react-native').View, { testID: 'real-daily' }) }));
 jest.mock('../../screens/FolderListScreen', () => ({ FolderListScreen: () => require('react').createElement(require('react-native').View, { testID: 'real-folder' }) }));
 jest.mock('../../screens/SessionFeedScreen', () => ({ SessionFeedScreen: () => require('react').createElement(require('react-native').View, { testID: 'real-feed' }) }));
@@ -189,6 +188,33 @@ test('tablet overlay closure and a newer selection win over the old phone snapsh
   act(() => { useUIStore.getState().closeFolderOverlay(); });
   view.rerender(shell('phone'));
   await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Feed'));
+  view.unmount();
+});
+
+test('검색어는 phone → tablet → phone 전환 뒤에도 남는다', async () => {
+  const navigation = createNavigationContainerRef<any>();
+  const shell = (device: 'phone' | 'tabletPortrait') => <PersistentSessionProvider><LayoutContinuityProvider>
+    <AdaptiveNavigationHost device={device} containerRef={navigation} />
+  </LayoutContinuityProvider></PersistentSessionProvider>;
+  useSearchStore.getState().closeTabletSearch();
+  const view = render(shell('phone'));
+  await waitFor(() => expect(navigation.isReady()).toBe(true));
+  act(() => { navigation.navigate('FeedTab', { screen: 'Search' }); });
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Search'));
+  act(() => { useSearchStore.getState().setQuery('지도 검색'); });
+
+  await act(async () => { view.rerender(shell('tabletPortrait')); });
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Main'));
+  expect(useSearchStore.getState()).toMatchObject({ query: '지도 검색', tabletActive: true });
+
+  await act(async () => { view.rerender(shell('phone')); });
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Search'));
+  expect(useSearchStore.getState().query).toBe('지도 검색');
+
+  act(() => { useSearchStore.getState().setQuery(''); });
+  await act(async () => { view.rerender(shell('tabletPortrait')); });
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Main'));
+  expect(useSearchStore.getState().query).toBe('');
   view.unmount();
 });
 

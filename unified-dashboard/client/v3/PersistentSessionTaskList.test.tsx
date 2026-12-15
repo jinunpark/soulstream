@@ -1,3 +1,4 @@
+import { createI18n } from "@soulstream/i18n";
 /** @vitest-environment jsdom */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -7,14 +8,16 @@ import { useCardStore } from "@seosoyoung/soul-ui/cards/card-store";
 import { CardRowView } from "./CardRow";
 import { PersistentSessionTaskList, groupPersistentSessionTasks, isQuestionTooltipCard, latestUnansweredTooltipQuestion, persistentTaskTooltipContent } from "./PersistentSessionTaskList";
 import { reviewSession } from "./components-review-fixtures";
+import { createDomView, enableReactAct } from "../tests/dom_test_helpers";
 
+const { t } = createI18n("ko");
 const membershipMock = vi.hoisted(() => vi.fn());
 vi.mock("./use-card-membership", () => ({ useCardMembership: membershipMock }));
 
 const baseCard = (id: string, status: CardRow["status"], positionKey = id, queuePositionKey: string | null = null): CardRow => ({
   id, folderId: "folder", title: `카드 ${id}`, request: "", brief: "", attachments: [], status, blockedKind: null,
-  blockedDetail: null, positionKey, queuePositionKey, assigneeKind: "session", assigneeAgentId: "roselin",
-  assigneeUserId: null, assigneeSessionId: "session", nodeId: "eiaserinnys", modelPreset: "codex-6-luna",
+  blockedDetail: null, positionKey, queuePositionKey, assigneeKind: "session", assigneeAgentId: "agent-q",
+  assigneeUserId: null, assigneeSessionId: "session", nodeId: "node-m", modelPreset: "codex-6-oscar",
   version: 1, archived: false, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z",
 });
 const originalStoreActions = { loadCard: useCardStore.getState().loadCard, mutate: useCardStore.getState().mutate };
@@ -38,7 +41,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
-  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  enableReactAct();
   window.matchMedia = vi.fn().mockImplementation((media: string) => ({
     matches: false,
     media,
@@ -49,9 +52,7 @@ beforeEach(() => {
     removeListener: vi.fn(),
     dispatchEvent: vi.fn(),
   }));
-  container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
+  ({ container, root } = createDomView());
   membershipMock.mockReset();
 });
 
@@ -62,6 +63,17 @@ afterEach(async () => {
 });
 
 describe("persistent session task list", () => {
+  it("선행 대기 문구를 툴팁에 보이고 멈춘 카드 행에 경고를 표시한다", async () => {
+    const card: CardRow = {...baseCard("dependency", "queued"), dependsOn:[{id:"ahead",number:12,title:"선행",status:"cancelled",archived:false,met:false}]};
+    expect(persistentTaskTooltipContent(card, false, t)).toEqual({dependency:"선행 취소됨 #12"});
+    await act(() => root.render(<CardRowView card={card} variant="summary" onOpen={()=>{}}/>));
+    const alert = container.querySelector('[aria-label="선행 취소됨 #12"]');
+    expect(alert).not.toBeNull();
+    expect(container.querySelector(".v3-card-summary-title")?.contains(alert)).toBe(false);
+    expect(alert?.parentElement?.className).toBe("v3-card-summary-heading");
+    await act(() => root.render(<CardRowView card={card} onOpen={()=>{}}/>));
+    expect(container.querySelector(".v3-run-card-turn")?.textContent).toContain("선행 취소됨 #12");
+  });
   it("identifies blocked question cards for an isolated tooltip provider", () => {
     expect(isQuestionTooltipCard({ ...baseCard("question", "blocked"), blockedKind: "question" })).toBe(true);
     expect(isQuestionTooltipCard({ ...baseCard("blocked", "blocked"), blockedKind: "limit" })).toBe(false);
@@ -75,16 +87,16 @@ describe("persistent session task list", () => {
       now: { text: "현재 진행", turn: "user" as const, ask: "확인 요청", updatedAt: "2026-10-14T00:00:00Z", sessionId: "session" },
     };
 
-    expect(persistentTaskTooltipContent(card, true)).toEqual({
+    expect(persistentTaskTooltipContent(card, true, t)).toEqual({
       title: "PAS 카드 목록 호버 툴팁", now: "현재 진행", ask: "확인 요청",
     });
-    expect(persistentTaskTooltipContent(card, false)).toEqual({ now: "현재 진행", ask: "확인 요청" });
-    expect(persistentTaskTooltipContent({ ...card, now: { ...card.now, turn: "agent" } }, false))
+    expect(persistentTaskTooltipContent(card, false, t)).toEqual({ now: "현재 진행", ask: "확인 요청" });
+    expect(persistentTaskTooltipContent({ ...card, now: { ...card.now, turn: "agent" } }, false, t))
       .toEqual({ now: "현재 진행" });
-    expect(persistentTaskTooltipContent({ ...card, now: { ...card.now, text: "", ask: "   " } }, false)).toBeNull();
-    expect(persistentTaskTooltipContent({ ...card, now: { ...card.now, text: "", ask: "다음 확인" } }, false))
+    expect(persistentTaskTooltipContent({ ...card, now: { ...card.now, text: "", ask: "   " } }, false, t)).toBeNull();
+    expect(persistentTaskTooltipContent({ ...card, now: { ...card.now, text: "", ask: "다음 확인" } }, false, t))
       .toEqual({ ask: "다음 확인" });
-    expect(persistentTaskTooltipContent({ ...card, now: null }, false, question("selected", "2026-10-14T10:00:00Z", ["계속"])))
+    expect(persistentTaskTooltipContent({ ...card, now: null }, false, t, question("selected", "2026-10-14T10:00:00Z", ["계속"])))
       .toEqual({ ask: "질문 selected" });
   });
 
@@ -95,7 +107,7 @@ describe("persistent session task list", () => {
       question("latest-open", "2026-10-14T09:00:00Z", ["계속", "보류"]),
     ]);
     expect(latestUnansweredTooltipQuestion(detail)).toEqual(detail.questions[2]);
-    expect(persistentTaskTooltipContent({ ...detail.card, now: { text: "진행", turn: "user", ask: "질문 latest-open", updatedAt: "2026-10-14T10:00:00Z", sessionId: "session" } }, false, detail.questions[2])?.ask)
+    expect(persistentTaskTooltipContent({ ...detail.card, now: { text: "진행", turn: "user", ask: "질문 latest-open", updatedAt: "2026-10-14T10:00:00Z", sessionId: "session" } }, false, t, detail.questions[2])?.ask)
       .toBe("질문 latest-open");
     const twoOpen = cardDetail(detail.card, [
       question("older-open", "2026-10-13T10:00:00Z", ["이전 선택지"]),
@@ -104,7 +116,7 @@ describe("persistent session task list", () => {
     const afterLatestAnswer = cardDetail(detail.card, [twoOpen.questions[0]!, question("latest-open", "2026-10-14T10:00:00Z", ["계속", "보류"], "완료")]);
     const nextQuestion = latestUnansweredTooltipQuestion(afterLatestAnswer)!;
     expect(nextQuestion.id).toBe("older-open");
-    expect(persistentTaskTooltipContent({ ...detail.card, now: { text: "진행", turn: "user", ask: "질문 latest-open", updatedAt: "2026-10-14T10:00:00Z", sessionId: "session" } }, false, nextQuestion)?.ask)
+    expect(persistentTaskTooltipContent({ ...detail.card, now: { text: "진행", turn: "user", ask: "질문 latest-open", updatedAt: "2026-10-14T10:00:00Z", sessionId: "session" } }, false, t, nextQuestion)?.ask)
       .toBe("질문 older-open");
     expect(latestUnansweredTooltipQuestion(cardDetail(detail.card, [question("free", "2026-10-14T10:00:00Z", null)]))?.options).toBeNull();
     expect(latestUnansweredTooltipQuestion(cardDetail(detail.card, [question("done", "2026-10-14T10:00:00Z", ["답"], "완료")]))).toBeNull();
@@ -220,26 +232,29 @@ describe("persistent session task list", () => {
       baseCard("running", "running"), baseCard("awaiting", "awaiting_verification"),
     ];
 
-    expect(groupPersistentSessionTasks(cards).map(group => group.status)).toEqual([
+    expect(groupPersistentSessionTasks(cards, t).map(group => group.status)).toEqual([
       "running", "blocked", "awaiting_verification", "review", "queued", "todo",
     ]);
-    expect(groupPersistentSessionTasks(cards).find(group => group.status === "awaiting_verification")?.label)
+    expect(groupPersistentSessionTasks(cards, t).find(group => group.status === "awaiting_verification")?.label)
       .toBe("검증 대기");
-    expect(groupPersistentSessionTasks(cards).flatMap(group => group.cards.map(card => card.id)))
+    expect(groupPersistentSessionTasks(cards, t).flatMap(group => group.cards.map(card => card.id)))
       .not.toContain("done");
-    expect(groupPersistentSessionTasks(cards).flatMap(group => group.cards.map(card => card.id)))
+    expect(groupPersistentSessionTasks(cards, t).flatMap(group => group.cards.map(card => card.id)))
       .not.toContain("cancelled");
   });
 
-  it("sorts queued cards by queue position and other groups by position", () => {
+  it("sorts queued cards by queue position and other groups by status change time", () => {
+    const changed = (card: CardRow, statusChangedAt: string): CardRow => ({ ...card, statusChangedAt });
     const cards = [
-      baseCard("running-z", "running", "z"), baseCard("running-a", "running", "a"),
-      baseCard("queued-z", "queued", "a", "z"), baseCard("queued-a", "queued", "z", "a"),
+      changed(baseCard("running-old", "running", "a"), "2026-10-02T00:00:00Z"),
+      changed(baseCard("running-new", "running", "z"), "2026-10-05T00:00:00Z"),
+      changed(baseCard("queued-z", "queued", "a", "z"), "2026-10-09T00:00:00Z"),
+      changed(baseCard("queued-a", "queued", "z", "a"), "2026-10-03T00:00:00Z"),
     ];
-    const groups = groupPersistentSessionTasks(cards);
+    const groups = groupPersistentSessionTasks(cards, t);
 
     expect(groups.find(group => group.status === "running")?.cards.map(card => card.id))
-      .toEqual(["running-a", "running-z"]);
+      .toEqual(["running-new", "running-old"]);
     expect(groups.find(group => group.status === "queued")?.cards.map(card => card.id))
       .toEqual(["queued-a", "queued-z"]);
   });

@@ -1,4 +1,5 @@
 import { forwardRef, useImperativeHandle, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { findNodeHandle, Platform, Pressable, Text, View } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -8,7 +9,8 @@ import type { CardDto } from '../../api/cardTypes';
 import { useTokens } from '../../theme';
 import { createPostItRoles, type PostItVariant } from '../../theme/postItRoles';
 import { postItActivityText } from '../../lib/postit-activity';
-import { MANUAL_STATUS_COLUMNS, BOARD_LONG_PRESS_MS } from '../../lib/card-board-layout';
+import { manualStatusColumns, BOARD_LONG_PRESS_MS } from '../../lib/card-board-layout';
+import { translate as appTranslate, translateShared } from '../../i18n/appI18n';
 import { useCardTransition } from '../../hooks/useCardTransition';
 import { useSessionStore } from '../../store/sessionStore';
 import { useSettingsStore } from '../../store/settingsStore';
@@ -28,6 +30,10 @@ import { CardStatusChip } from './CardRow';
 import { CardStatusMenu } from './CardStatusMenu';
 import { cardAskPreview, cardProgressText, cardItemDisplayColor, EMPTY_PENDING_ITEM_CONFIRMATIONS, summarizeCardItems } from '../../lib/card-check-item-summary';
 import { useCardStore } from '../../store/cardStore';
+import { cardDependencyDisplay } from '../../../../packages/wire-schema/src/card_dependency_display';
+
+// 오류 띠 바탕: 종이 다섯 색 모두에서 오류 글자 대비 4.5:1 이상이 나오도록 옅게 둔다(capture-card-dependencies.cjs가 화소로 잰다).
+const DEPENDENCY_ERROR_ALPHA = 0.08;
 
 export function postItRotation(id: string) {
   return ((Array.from(id).reduce((sum, character) => sum + character.charCodeAt(0), 0) % 5) - 2) * 0.4;
@@ -40,15 +46,15 @@ function buildPostItContextMenuActions(
   selectStatus: (status: CardStatus) => void,
 ): PlannerContextMenuAction[] {
   return [
-    { key: 'copy-id', label: '카드 ID 복사', onSelect: async () => { await Clipboard.setStringAsync(card.id); } },
-    { key: 'change-color', label: '카드 색상 변경', separatorBefore: true, disabled: pending,
-      disabledReason: pending ? '카드 변경 중입니다.' : undefined, onSelect: changeColor },
-    ...MANUAL_STATUS_COLUMNS.map(([status, label]) => ({
+    { key: 'copy-id', label: appTranslate('cards:copyCardId'), onSelect: async () => { await Clipboard.setStringAsync(card.id); } },
+    { key: 'change-color', label: appTranslate('cards:changeColor'), separatorBefore: true, disabled: pending,
+      disabledReason: pending ? appTranslate('app-cards:postit.pending') : undefined, onSelect: changeColor },
+    ...manualStatusColumns().map(([status, label]) => ({
       key: `status-${status}`,
       label,
       separatorBefore: status === 'todo',
       disabled: pending,
-      disabledReason: pending ? '카드 변경 중입니다.' : undefined,
+      disabledReason: pending ? appTranslate('app-cards:postit.pending') : undefined,
       onSelect: () => selectStatus(status),
     })),
   ];
@@ -75,6 +81,7 @@ type CardMenuState = { entry: 'status' | 'color'; visible: boolean };
 export const PostItCard = forwardRef<PostItCardHandle, PostItCardProps>(function PostItCard({
   api, card, variant = 'full', onOpen, boardManaged = false, alignPaper = false, canPress = () => true, canOpenContextMenu = () => true,
 }, ref) {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const roles = createPostItRoles(t, variant, card.color ?? 'yellow');
   const rotation = postItRotation(card.id);
@@ -100,14 +107,18 @@ export const PostItCard = forwardRef<PostItCardHandle, PostItCardProps>(function
     agentPortraitUrl: portraits.forSession(assigned?.agentPortraitUrl, assigned?.agentId ?? card.assigneeAgentId) || null,
   };
   const avatar = resolveSessionCardAvatar(identity, serverUrl);
-  const name = card.assigneeKind === 'human' ? card.assigneeUserId ?? '사용자'
-    : card.assigneeKind ? resolveSessionAgentLabel(identity) : '담당 미지정';
+  const name = card.assigneeKind === 'human' ? card.assigneeUserId ?? translate('cards:user')
+    : card.assigneeKind ? resolveSessionAgentLabel(identity) : translate('cards:unassigned');
   const { transition, pending } = useCardTransition(api, card.id);
   const activity = card.latestActivity;
   const displayTitle = card.number == null ? card.title : `#${card.number} ${card.title}`;
-  const body = activity ? postItActivityText(activity) : card.request || '아직 지시나 보고가 없습니다.';
+  const body = activity ? postItActivityText(activity) : card.request || translate('app-cards:postit.noActivity');
   const itemSummary = summarizeCardItems(card.items, pendingItemConfirmations);
   const askPreview = cardAskPreview(itemSummary.needsReview, card.now?.ask);
+  // 선행 대기·멈춤 문구는 같은 자리의 「볼 것 N」과 ask를 대신한다(웹 PostItCard와 같은 판정).
+  const dependency = cardDependencyDisplay(card.status, card.dependsOn, translateShared);
+  const bandLines = variant === 'compact' ? 1 : 2;
+  const dependencyReservedLines = dependency ? Math.ceil((roles.label.lineHeight * bandLines + t.uiSpacing.xs * 2) / roles.body.lineHeight) : 0;
   const canInteract = () => canPress() && !suppressDirectPress.current;
   const open = () => {
     if (!canInteract()) return;
@@ -172,7 +183,7 @@ export const PostItCard = forwardRef<PostItCardHandle, PostItCardProps>(function
       <AppGlassCard role="canvas" cornerRadius={roles.radius}>
         <View testID={`postit-card-${card.id}`} style={{ width: roles.width, height: roles.height, flexShrink: 0,
           backgroundColor: roles.paper, borderRadius: roles.radius, transform: [...(alignPaper ? [{ translateX: alignment }] : []), { rotate: `${rotation}deg` }] }}>
-          <Pressable ref={openTarget} testID={`postit-open-${card.id}`} onPress={open} accessibilityLabel={`${displayTitle} 카드 상세`}
+          <Pressable ref={openTarget} testID={`postit-open-${card.id}`} onPress={open} accessibilityLabel={translate('app-cards:row.detail', { title: displayTitle })}
             {...directHoldProps}
             style={{ flex: 1, minHeight: t.hitTarget.min, padding: roles.padding, paddingBottom: roles.padding + roles.footerHeight + roles.gap }}>
             <Text testID={`postit-title-${card.id}`} style={roles.title} numberOfLines={2}>{displayTitle}</Text>
@@ -184,22 +195,27 @@ export const PostItCard = forwardRef<PostItCardHandle, PostItCardProps>(function
                     backgroundColor: cardItemDisplayColor(item.display, t.colors) }} />)}
                 {cardProgressText(itemSummary) ? <Text style={roles.label} accessibilityLabel={cardProgressText(itemSummary)}>{cardProgressText(itemSummary)}</Text> : null}
               </View> : null}
-              <Text testID={`postit-body-${card.id}`} style={roles.body} numberOfLines={card.now ? 1 : Math.max(1, bodyLines - (itemSummary.total ? 1 : 0))} ellipsizeMode="tail">
+              <Text testID={`postit-body-${card.id}`} style={roles.body} numberOfLines={card.now ? 1 : Math.max(1, bodyLines - (itemSummary.total ? 1 : 0) - dependencyReservedLines)} ellipsizeMode="tail">
                 {card.now?.text ? card.now.text : <>
                   <Text testID={`postit-activity-chip-${card.id}`} style={{ ...roles.label, fontWeight: '600', backgroundColor: roles.colors.surfaceCode }}>
-                    {activity?.kind === 'report' ? '[보고]' : '[지시]'}
+                    {`[${translate(activity?.kind === 'report' ? 'cards:report' : 'cards:instructions')}]`}
                   </Text>{' '}{body}
                 </>}
               </Text>
-              {card.now?.turn === 'user' && askPreview ? <Text testID={`postit-${card.id}-ask-preview`} accessibilityLabel={askPreview} numberOfLines={variant === 'compact' ? 1 : 2} ellipsizeMode="tail"
+              {dependency ? <Text testID={`postit-${card.id}-dependency`} accessibilityLabel={dependency.text} numberOfLines={bandLines} ellipsizeMode="tail"
+                style={{ ...roles.label,
+                  // 가로 여백은 배경 상자가 있는 오류 톤에만 둔다. 중립 띠는 제목·본문과 같은 시작선에 놓는다.
+                  ...(dependency.tone === 'error' ? { color: roles.colors.errorText, backgroundColor: withAlphaColor(roles.colors.error, DEPENDENCY_ERROR_ALPHA), paddingHorizontal: t.uiSpacing.sm } : {}),
+                  borderRadius: t.radius.floor, paddingVertical: t.uiSpacing.xs }}>{dependency.text}</Text>
+              : card.now?.turn === 'user' && askPreview ? <Text testID={`postit-${card.id}-ask-preview`} accessibilityLabel={askPreview} numberOfLines={variant === 'compact' ? 1 : 2} ellipsizeMode="tail"
                 style={{ ...roles.label, color: roles.body.color, backgroundColor: withAlphaColor(roles.colors.warning, 0.12), borderRadius: t.radius.floor, paddingHorizontal: t.uiSpacing.sm, paddingVertical: t.uiSpacing.xs }}>
-                {itemSummary.needsReview ? <Text style={{ color: roles.colors.warningText, fontWeight: '700' }}>볼 것 {itemSummary.needsReview}</Text> : null}{card.now.ask ? `${itemSummary.needsReview ? ' ' : ''}${card.now.ask}` : ''}
+                {itemSummary.needsReview ? <Text style={{ color: roles.colors.warningText, fontWeight: '700' }}>{translate('cards:toReviewCount', { count: itemSummary.needsReview })}</Text> : null}{card.now.ask ? `${itemSummary.needsReview ? ' ' : ''}${card.now.ask}` : ''}
               </Text> : null}
             </View>
           </Pressable>
           <View testID={`postit-footer-${card.id}`} style={{ position: 'absolute', bottom: roles.padding, left: roles.padding, right: roles.padding,
             height: roles.footerHeight, flexDirection: 'row', alignItems: 'center', gap: t.uiSpacing.xs }}>
-            <Pressable accessibilityRole="button" accessibilityLabel={`${card.title} 담당 상세`} onPress={open}
+            <Pressable accessibilityRole="button" accessibilityLabel={translate('app-cards:postit.assigneeDetail', { title: card.title })} onPress={open}
               {...directHoldProps}
               style={{ flex: 1, minWidth: 0, minHeight: t.hitTarget.min, flexDirection: 'row', alignItems: 'center', gap: t.uiSpacing.xs }}>
               {avatar.uri ? <RemoteImage source={resolveRemoteImageSource(avatar.uri, serverUrl, jwt)}
@@ -207,15 +223,15 @@ export const PostItCard = forwardRef<PostItCardHandle, PostItCardProps>(function
                 : <Text style={roles.label}>{card.assigneeKind === 'human' ? '👤' : card.assigneeKind ? '🤖' : '·'}</Text>}
               <Text style={{ ...roles.label, flex: 1, minWidth: 0 }} numberOfLines={1}>{name}</Text>
             </Pressable>
-            <CompactTouchTarget testID={`postit-status-${card.id}`} accessibilityRole="button" accessibilityLabel="상태 변경"
+            <CompactTouchTarget testID={`postit-status-${card.id}`} accessibilityRole="button" accessibilityLabel={translate('app-cards:detail.changeStatus')}
               disabled={!api || pending} onPress={openStatusMenu}>
-              <CardStatusChip card={card} board colors={roles.colors} />
+              <CardStatusChip card={card} board postIt colors={roles.colors} />
             </CompactTouchTarget>
             {!api && card.status === 'review' ? <GlassButton iconOnly size="compact" borderRadius={t.foundation.radius.capsule}
-              accessibilityLabel="완료" disabled onPress={() => {}} surfaceTestID={`postit-complete-${card.id}`}>
+              accessibilityLabel={translate('cards:complete')} disabled onPress={() => {}} surfaceTestID={`postit-complete-${card.id}`}>
               <Ionicons name="checkmark" size={t.iconSize.standard} color={t.colors.textSecondary} />
             </GlassButton> : card.status === 'review' ? <GlassButton iconOnly size="compact" borderRadius={t.foundation.radius.capsule}
-              busy={pending} accessibilityLabel="완료" surfaceTestID={`postit-complete-${card.id}`} onPress={() => { if (canInteract()) void transition(card, 'done'); }}>
+              busy={pending} accessibilityLabel={translate('cards:complete')} surfaceTestID={`postit-complete-${card.id}`} onPress={() => { if (canInteract()) void transition(card, 'done'); }}>
               <Ionicons name="checkmark" size={t.iconSize.standard} color={t.colors.textSecondary} />
             </GlassButton> : null}
           </View>

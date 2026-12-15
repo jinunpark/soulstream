@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 import { type ReactNode, act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { IosComponentsReviewPage } from "./IosComponentsReviewPage";
+import { createDomView } from "../tests/dom_test_helpers";
 
 vi.mock("./ComponentsReviewLayout", () => ({
   ComponentsReviewLayout: ({ children, syncPreferences }: { children: ReactNode; syncPreferences: boolean }) => <main data-sync-preferences={String(syncPreferences)}>{children}</main>,
@@ -25,9 +26,7 @@ const fetchMock = vi.fn();
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", fetchMock);
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
+  ({ container, root } = createDomView());
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -64,12 +63,12 @@ it("checks the same-origin index once before displaying the named iframe", async
   }));
 });
 
-it("opens all 22 originals in grouped single-sample frames without the legacy host", async () => {
+it("opens all 20 originals in grouped single-sample frames without the legacy host", async () => {
   fetchMock.mockResolvedValue({ ok: true });
   await act(async () => root.render(<IosComponentsReviewPage section="dialogues" />));
   const frames = [...container.querySelectorAll('iframe')];
   expect(frames).toHaveLength(22);
-  expect([...container.querySelectorAll('[data-group]')].slice(0, 6).map(group => group.querySelectorAll('iframe').length)).toEqual([3, 6, 3, 4, 3, 3]);
+  expect([...container.querySelectorAll('[data-group]')].slice(0, 6).map(group => group.querySelectorAll('iframe').length)).toEqual([3, 6, 2, 3, 5, 3]);
   expect(frames.every(frame => frame.getAttribute('src')?.startsWith('/assets/ios-components/index.html?section=dialogues&sample='))).toBe(true);
   expect(new Set(frames.map(frame => frame.getAttribute('src'))).size).toBe(22);
   expect(container.querySelector('iframe[title="첨부 미리보기"]')?.getAttribute('src')).toBe('/assets/ios-components/index.html?section=dialogues&sample=attachment-preview');

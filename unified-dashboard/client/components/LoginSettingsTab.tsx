@@ -1,0 +1,153 @@
+import { DirectorySettings } from "./DirectorySettings";
+import { useEffect, useState, type FormEvent } from "react";
+import { useTranslation } from "react-i18next";
+import { Button, Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle, FrameLoading, Input, Switch, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@seosoyoung/soul-ui";
+
+type Provider = { id: string; name: string; issuer: string; clientId: string; enabled: boolean; callbackUrl: string };
+type Form = Provider & { clientSecret: string };
+
+export function LoginSettingsTab({ request = fetch, userEmail, isAdmin = true, onEmailChanged }: { request?: typeof fetch; userEmail?: string; isAdmin?: boolean; onEmailChanged?: () => Promise<void> }) {
+  const { t } = useTranslation();
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [form, setForm] = useState<Form | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [passwordEnabled, setPasswordEnabled] = useState<boolean | null>(null);
+  const [passwordConfigured, setPasswordConfigured] = useState<boolean | null>(null);
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+
+  const loadPassword = async () => {
+    try {
+      const response = await request("/api/admin/auth/password-login", { credentials: "same-origin" });
+      if (!response.ok) throw new Error();
+      const { password_login_enabled: value, password_configured: configured } = await response.json();
+      if (typeof value !== "boolean" || typeof configured !== "boolean") throw new Error();
+      setPasswordEnabled(value);
+      setPasswordConfigured(configured);
+      setPasswordError(null);
+    } catch { setPasswordError(t("auth.passwordSettings.error")); }
+  };
+  const changePassword = async (enabled: boolean) => {
+    setPasswordSaving(true); setPasswordError(null);
+    try {
+      const response = await request("/api/admin/auth/password-login", { method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password_login_enabled: enabled }) });
+      if (response.status === 409) {
+        const body = await response.json().catch(() => ({}));
+        if (body.code === "password_not_configured") { setPasswordConfigured(false); setPasswordEnabled(false); throw new Error(t("auth.passwordSettings.notConfigured")); }
+        throw new Error(t("auth.passwordSettings.needsExternal"));
+      }
+      if (!response.ok) throw new Error(t("auth.passwordSettings.error"));
+      setPasswordEnabled((await response.json()).password_login_enabled);
+    } catch (cause) { setPasswordError(cause instanceof Error ? cause.message : t("auth.passwordSettings.error")); }
+    finally { setPasswordSaving(false); }
+  };
+  const [email, setEmail] = useState(userEmail ?? "");
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [emailSaved, setEmailSaved] = useState(false);
+  const [availableProviders, setAvailableProviders] = useState<Array<{ id: string; name: string }>>([]);
+  useEffect(() => { setEmail(userEmail ?? ""); }, [userEmail]);
+
+  const load = async () => {
+    setLoading(true);
+    setLoadFailed(false);
+    try {
+      const response = await request(isAdmin ? "/api/admin/oidc-providers" : "/api/auth/config", { credentials: "same-origin" });
+      if (!response.ok) throw new Error(t("auth.providers.error"));
+      const data = await response.json();
+      if (isAdmin) {
+        const rows = data.providers as Provider[];
+        setProviders(rows);
+        setAvailableProviders(rows.filter(provider => provider.enabled));
+      } else setAvailableProviders(data.oidcProviders ?? []);
+    } catch (cause) { setLoadFailed(true); setError(cause instanceof Error ? cause.message : t("auth.providers.error")); }
+    finally { setLoading(false); }
+  };
+  const changeEmail = async (event: FormEvent) => {
+    event.preventDefault();
+    if (emailSaving) return;
+    setEmailSaving(true); setEmailError(null); setEmailSaved(false);
+    try {
+      const response = await request("/api/auth/me/email", { method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }) });
+      if (!response.ok) throw new Error(t(response.status === 409 ? "auth.account.emailInUse" : response.status === 422 ? "auth.account.emailUnverified" : "auth.account.emailError"));
+      const result = await response.json();
+      setEmail(result.email);
+      await onEmailChanged?.();
+      setEmailSaved(true);
+    } catch (cause) { setEmailError(cause instanceof Error ? cause.message : t("auth.account.emailError")); }
+    finally { setEmailSaving(false); }
+  };
+  useEffect(() => { void load(); if (isAdmin) void loadPassword(); }, []);
+
+  const create = async () => {
+    setError(null);
+    try {
+      const response = await request("/api/admin/oidc-providers/new", { credentials: "same-origin" });
+      if (!response.ok) throw new Error(t("auth.providers.error"));
+      const draft = await response.json();
+      setEditing(false);
+      setCopied(false);
+      setForm({ id: draft.id, callbackUrl: draft.callbackUrl, name: "", issuer: "", clientId: "", clientSecret: "", enabled: true });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : t("auth.providers.error")); }
+  };
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!form || saving) return;
+    setSaving(true); setError(null);
+    try {
+      const response = await request(editing ? `/api/admin/oidc-providers/${encodeURIComponent(form.id)}` : "/api/admin/oidc-providers", {
+        method: editing ? "PATCH" : "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form),
+      });
+      if (!response.ok) throw new Error(t("auth.providers.error"));
+      setForm(null);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : t("auth.providers.error")); }
+    finally { setSaving(false); }
+  };
+  const remove = async (provider: Provider) => {
+    if (!window.confirm(t("auth.providers.deleteConfirm"))) return;
+    setError(null);
+    try {
+      const response = await request(`/api/admin/oidc-providers/${encodeURIComponent(provider.id)}`, { method: "DELETE", credentials: "same-origin" });
+      if (!response.ok) throw new Error(t("auth.providers.error"));
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : t("auth.providers.error")); }
+  };
+  return <div className="flex min-h-[420px] flex-col gap-3">
+    {userEmail && <section className="space-y-3" aria-label={t("auth.account.title")}>
+      <h3 className="text-sm font-semibold">{t("auth.account.title")}</h3>
+      <form onSubmit={event => void changeEmail(event)} className="space-y-2">
+        <label htmlFor="account-email" className="block text-sm font-medium">{t("auth.account.email")}</label><div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center"><Input id="account-email" className="min-w-0" type="email" autoComplete="email" required value={email} disabled={emailSaving} onChange={event => { setEmail(event.target.value); setEmailSaved(false); }} /><Button type="submit" variant="outline" className="self-end" disabled={emailSaving}>{t("auth.account.changeEmail")}</Button></div>
+        {emailError && <p role="alert" className="text-sm text-destructive-foreground">{emailError}</p>}
+        {emailSaved && <p role="status" className="text-sm">{t("auth.account.emailSaved")}</p>}
+      </form>
+      {availableProviders.map(provider => <div key={provider.id} className="flex items-center justify-between gap-2"><span className="text-sm">{provider.name}</span><Button variant="outline" onClick={() => window.location.assign(`/api/auth/link/oidc/${encodeURIComponent(provider.id)}/start`)}>{t("auth.account.link")}</Button></div>)}
+    </section>}
+    {isAdmin && <>
+    <label className="flex items-center gap-2"><Switch checked={passwordEnabled ?? false} disabled={passwordSaving || passwordEnabled === null || !passwordConfigured} onCheckedChange={enabled => void changePassword(enabled)} />{t("auth.passwordSettings.title")}</label>
+    <p className="text-sm text-muted-foreground">{t("auth.passwordSettings.scope")}</p>
+    {passwordConfigured === false && <p className="text-sm text-muted-foreground">{t("auth.passwordSettings.notConfigured")}</p>}
+    {passwordError && <div role="alert" className="text-sm text-destructive-foreground">{passwordError}{passwordEnabled === null && <Button size="sm" variant="ghost" onClick={() => void loadPassword()}>{t("auth.providers.retry")}</Button>}</div>}
+    <div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-semibold">{t("auth.providers.title")}</h3><p className="text-xs text-muted-foreground">{t("auth.providers.description")}</p></div><Button size="sm" onClick={() => void create()}>{t("auth.providers.add")}</Button></div>
+    {error && <div role="alert" className="text-sm text-destructive-foreground">{error}{loadFailed && <Button size="sm" variant="ghost" onClick={() => { setError(null); void load(); }}>{t("auth.providers.retry")}</Button>}</div>}
+    <div className="rounded-floor border border-border"><Table className="table-auto"><TableHeader><TableRow><TableHead className="w-full sm:w-1/3">{t("auth.providers.name")}</TableHead><TableHead className="hidden sm:table-cell">{t("auth.providers.issuer")}</TableHead><TableHead className="hidden sm:table-cell">{t("auth.providers.enabled")}</TableHead><TableHead className="w-px" /></TableRow></TableHeader><TableBody>
+      {loading ? <TableRow><TableCell colSpan={4}><FrameLoading inline label={t("auth.providers.loading")} /></TableCell></TableRow> : loadFailed ? null : providers.length === 0 ? <TableRow><TableCell colSpan={4}>{t("auth.providers.empty")}</TableCell></TableRow> : providers.map(provider => <TableRow key={provider.id}><TableCell className="max-w-0"><span className="block truncate" title={provider.name}>{provider.name}</span><span className="block truncate text-muted-foreground sm:hidden" title={provider.issuer}>{provider.issuer}</span></TableCell><TableCell className="hidden max-w-0 truncate sm:table-cell" title={provider.issuer}>{provider.issuer}</TableCell><TableCell className="hidden sm:table-cell">{provider.enabled ? "✓" : "—"}</TableCell><TableCell className="whitespace-nowrap"><Button variant="ghost" size="sm" onClick={() => { setEditing(true); setCopied(false); setForm({ ...provider, clientSecret: "" }); }}>{t("auth.providers.edit")}</Button><Button variant="ghost" size="sm" onClick={() => void remove(provider)}>{t("auth.providers.delete")}</Button></TableCell></TableRow>)}
+    </TableBody></Table></div>
+    <DirectorySettings request={request} />
+    <Dialog open={form !== null} onOpenChange={open => { if (!open && !saving) setForm(null); }}><DialogPopup className="approved-dialog max-w-xl"><DialogHeader><DialogTitle>{t(editing ? "auth.providers.edit" : "auth.providers.add")}</DialogTitle><DialogDescription>{t("auth.providers.description")}</DialogDescription></DialogHeader><DialogPanel>
+      {form && <form id="oidc-provider-form" onSubmit={event => void save(event)} className="space-y-4">
+        {error && <p role="alert" className="text-sm text-destructive-foreground">{error}</p>}
+        {(["name", "issuer", "clientId", "clientSecret"] as const).map(field => <label key={field} className="block space-y-1.5"><span className="text-sm font-medium text-muted-foreground">{t(`auth.providers.${field}`)}</span><Input type={field === "clientSecret" ? "password" : field === "issuer" ? "url" : "text"} value={form[field]} required={field !== "clientSecret" || !editing} onChange={event => setForm({ ...form, [field]: event.target.value })} />{field === "clientSecret" && editing && <span className="text-xs text-muted-foreground">{t("auth.providers.secretHelp")}</span>}</label>)}
+        {form.issuer.startsWith("https://login.microsoftonline.com/") && <p className="text-xs text-muted-foreground">{t("auth.providers.entraHelp")}</p>}
+        <div className="space-y-1.5"><span className="text-sm font-medium text-muted-foreground">{t("auth.providers.callback")}</span><div className="flex items-start gap-2"><code data-testid="oidc-callback-url" className="min-w-0 flex-1 break-all rounded-floor border border-border px-3 py-2 text-sm" data-v3-selectable-content="true">{form.callbackUrl}</code><Button type="button" variant="outline" onClick={() => { void navigator.clipboard.writeText(form.callbackUrl).then(() => setCopied(true)).catch(() => setError(t("auth.providers.error"))); }}>{t(copied ? "auth.providers.copied" : "auth.providers.copy")}</Button></div></div>
+        <label className="flex items-center gap-2"><Switch checked={form.enabled} onCheckedChange={enabled => setForm({ ...form, enabled })} />{t("auth.providers.enabled")}</label>
+      </form>}
+    </DialogPanel><DialogFooter><Button variant="outline" onClick={() => setForm(null)} disabled={saving}>{t("auth.providers.cancel")}</Button><Button type="submit" form="oidc-provider-form" disabled={saving}>{t("auth.providers.save")}</Button></DialogFooter></DialogPopup></Dialog>
+    </>}
+  </div>;
+}

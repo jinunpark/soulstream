@@ -1,23 +1,22 @@
 import { useMemo } from 'react';
+import { useTranslation } from 'react-i18next';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import type { ApiClient } from '../../api/client';
 import type { PlannerFolderDetail } from '../../api/plannerTypes';
 import type { Folder } from '../../api/types';
-import { usePlannerActions } from '../../hooks/usePlannerActions';
 import { usePlannerContextMenus } from '../../hooks/usePlannerContextMenus';
 import { useSessionStore } from '../../store/sessionStore';
-import { useUIStore } from '../../store/uiStore';
 import { createPlannerVisualRoles, useTokens, type DesignTokens } from '../../theme';
 import { GroupedGlassSheet } from './GroupedGlassSheet';
 import { FrameLoading } from '../FrameLoading';
 import { NewFolderSheet } from './NewFolderSheet';
 import { PlannerFolderRow } from './PlannerFolderRow';
-import { ProjectContextEditor } from './ProjectContextEditor';
+import { useFolderSettingsActions } from './folderSettingsActions';
 import { PlannerSectionHeader } from './PlannerSectionHeader';
 import { folderPage, folderWorkspaceSummary } from './folderWorkspaceModel';
 
 export function FolderWorkspaceSections({
-  api, folder, detail, loading, error, active, loadMoreSubfolders, onOpenFolder,
+  api, folder, detail, loading, error, loadMoreSubfolders, onOpenFolder,
   parentFolder, newFolderDraft, onNewFolderDraftChange,
 }: {
   api: ApiClient | null;
@@ -32,21 +31,20 @@ export function FolderWorkspaceSections({
   newFolderDraft: { parentPageId: string } | null;
   onNewFolderDraftChange(draft: { parentPageId: string } | null): void;
 }) {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t), [t]);
   const menus = usePlannerContextMenus(api);
-  const actions = usePlannerActions(api);
+  const settingsActions = useFolderSettingsActions(api);
   const folders = useSessionStore((state) => state.catalog.folders);
-  const today = useUIStore((state) => state.todayDate);
   const children = detail?.subfolders.items ?? [];
   return (
     <>
-      <ProjectContextEditor api={api} projectPageId={folder.projectPageId!} active={active} />
       {error ? <Text style={styles.error}>{error}</Text> : null}
       {!detail && loading ? <FrameLoading testID="folder-sections-loading" inline /> : null}
       <View style={styles.section}>
-        <PlannerSectionHeader title="하위 폴더" testID="planner-section-header-subfolders"
-          actionLabel="새 폴더"
+        <PlannerSectionHeader title={translate('folders:workspace.subfolders')} testID="planner-section-header-subfolders"
+          actionLabel={translate('folders:common.newFolder')}
           onAction={() => onNewFolderDraftChange({ parentPageId: folder.projectPageId! })} />
         <GroupedGlassSheet testID="folder-child-sheet">
           {parentFolder?.projectPageId && onOpenFolder ? (
@@ -70,7 +68,7 @@ export function FolderWorkspaceSections({
         </GroupedGlassSheet>
         {detail?.subfolders.nextCursor ? (
           <TouchableOpacity style={styles.action} onPress={loadMoreSubfolders}>
-            <Text style={styles.link}>하위 폴더 더 보기</Text>
+            <Text style={styles.link}>{translate('folders:workspace.moreSubfolders')}</Text>
           </TouchableOpacity>
         ) : null}
       </View>
@@ -78,10 +76,9 @@ export function FolderWorkspaceSections({
         visible={newFolderDraft !== null}
         api={api}
         folders={folders}
-        dailyDate={today}
-        defaultProjectPageId={newFolderDraft?.parentPageId ?? folder.projectPageId!}
+        target={{ kind: 'create', parentProjectPageId: newFolderDraft?.parentPageId ?? folder.projectPageId! }}
         onClose={() => onNewFolderDraftChange(null)}
-        onSubmit={actions.createFolder}
+        onSubmit={settingsActions.createFolder}
       />
     </>
   );

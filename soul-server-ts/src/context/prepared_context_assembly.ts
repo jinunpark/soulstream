@@ -51,6 +51,7 @@ export interface PreparedContext {
 }
 
 export interface PreparedContextAssemblyInput {
+  ownerRestricted?: boolean;
   nodeId: string;
   task: Task;
   agent: AgentProfile;
@@ -129,6 +130,11 @@ export function assemblePreparedContext(args: PreparedContextAssemblyInput): Pre
 
   const combinedContextItems: ContextItem[] = [soulstreamItem];
   const contextParts: Array<InputMaterialPartV1[] | null> = [null];
+  const languageItem = replyLanguageItem(args.task);
+  if (languageItem) {
+    combinedContextItems.push(languageItem);
+    contextParts.push(null);
+  }
   if (args.persistentReportItem) {
     combinedContextItems.push(args.persistentReportItem);
     contextParts.push(null);
@@ -181,6 +187,7 @@ export function assemblePreparedContext(args: PreparedContextAssemblyInput): Pre
   for (const item of withoutSessionContextSourceMarkers(args.task.contextItems)
     .filter((entry) => (
       entry.key !== "assigned_cards"
+      && (!args.ownerRestricted || !["running_sessions", "board_workspace", "page_context"].includes(entry.key))
       && entry.key !== SYSTEM_ABORT_NOTICE_KEY
     ))) {
     combinedContextItems.push(item);
@@ -209,3 +216,4 @@ export function assemblePreparedContext(args: PreparedContextAssemblyInput): Pre
       : {}),
   };
 }
+import { replyLanguageItem } from "./reply_language.js";

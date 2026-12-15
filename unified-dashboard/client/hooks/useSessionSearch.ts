@@ -1,39 +1,21 @@
-/**
- * useSessionSearch - 세션 기록 BM25 전문 검색 hook (unified-dashboard)
- *
- * /cogito/search 엔드포인트를 호출하여 세션 이벤트를 검색합니다.
- * soul-dashboard의 useSessionSearch.ts에서 포팅.
- * orch의 /cogito/search가 공유 PostgreSQL을 직접 조회합니다.
- */
-
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useUiEventTracker } from "@seosoyoung/soul-ui";
 import {
-  DEFAULT_SEARCH_CATEGORIES,
-  type SearchEventCategory,
+  DEFAULT_SEARCH_FILTERS,
+  buildCogitoSearchQuery,
+  buildSessionListSearchQuery,
+  buildSessionSearchRows,
+  buildSessionSearchUrl,
+  searchUpdatedAfter,
+  type SearchFilters,
   type SearchResultItem,
+  type SearchScope,
+  type SessionSearchFilters,
+  type SessionSearchResult,
+  type SessionSearchRow,
 } from "@soulstream/search-contract";
-
-export interface SearchSessionResult {
-  session_id: string;
-  title: string;
-  excerpt: string;
-  updated_at: string | null;
-  task_id: string | null;
-  task_title: string | null;
-  parent_session_id: string | null;
-  best_match: {
-    event_id: number | null;
-    match_source: string;
-    excerpt: string;
-  };
-  evidence: Array<{
-    source: string;
-    event_id: number | null;
-    excerpt: string;
-  }>;
-  session_url: string;
-}
+import { fetchMissingSessions } from "../lib/search-session-supplement";
+import { useSearchSessionStore, type SearchSessionStoreState } from "../lib/search-session-store";
 
 export interface SearchStatus {
   search?: {
@@ -50,23 +32,7 @@ export interface SearchStatus {
   db_cancel?: "failed";
 }
 
-export interface SearchFilters {
-  searchSessionId: boolean;
-  eventCategories: SearchEventCategory[] | null;
-  includeTurnSummaries: boolean;
-  includeHighlight: boolean;
-  includeStory: boolean;
-}
-
 export type SessionSearchMode = "lexical" | "expanded";
-
-export const DEFAULT_SEARCH_FILTERS: SearchFilters = {
-  searchSessionId: true,
-  eventCategories: [...DEFAULT_SEARCH_CATEGORIES],
-  includeTurnSummaries: false,
-  includeHighlight: false,
-  includeStory: false,
-};
 
 export type SearchNavigationResult = {
     kind: "folder";
@@ -82,31 +48,22 @@ export function buildSessionSearchRequestUrl(
   topK: number,
   mode: SessionSearchMode = "expanded",
 ): string {
-  const params = new URLSearchParams({
-    q: query,
-    top_k: String(topK),
-    search_session_id: String(filters.searchSessionId),
+  const params = buildCogitoSearchQuery({
+    query,
+    topK,
+    sessionSearchMode: mode,
+    sessionFilters: buildSessionFilters(filters),
+    eventCategories: filters.eventCategories,
+    includeTurnSummaries: filters.includeTurnSummaries,
+    includeHighlight: filters.includeHighlight,
+    includeStory: filters.includeStory,
   });
-  params.set("include_session_results", "true");
-  params.set("session_search_mode", mode);
-  if (filters.eventCategories !== null) {
-    params.set("event_categories", filters.eventCategories.join(","));
-  }
-  if (filters.includeTurnSummaries) {
-    params.set("include_turn_summaries", "true");
-  }
-  if (filters.includeHighlight) {
-    params.set("include_highlight", "true");
-  }
-  if (filters.includeStory) {
-    params.set("include_story", "true");
-  }
   return `/cogito/search?${params}`;
 }
 
 export function hasExactNormalizedSessionTitle(
   query: string,
-  results: readonly Pick<SearchSessionResult, "title">[],
+  results: readonly Pick<SessionSearchResult, "title">[],
 ): boolean {
   const normalizedQuery = normalizeExactTitle(query);
   return normalizedQuery.length > 0 && results.some(
@@ -115,9 +72,9 @@ export function hasExactNormalizedSessionTitle(
 }
 
 function preserveSessionAnchors(
-  lexical: readonly SearchSessionResult[],
-  expanded: readonly SearchSessionResult[],
-): SearchSessionResult[] {
+  lexical: readonly SessionSearchResult[],
+  expanded: readonly SessionSearchResult[],
+): SessionSearchResult[] {
   const lexicalById = new Map(lexical.map((session) => [session.session_id, session]));
   return expanded.map((session) => {
     const initial = lexicalById.get(session.session_id);
@@ -142,7 +99,8 @@ export function useSessionSearch(request: typeof fetch = fetch) {
   const [results, setResults] = useState<SearchResultItem[]>([]);
   const [navigationResults, setNavigationResults] =
     useState<SearchNavigationResult[]>([]);
-  const [sessionResults, setSessionResults] = useState<SearchSessionResult[]>([]);
+  const [sessionResults, setSessionResults] = useState<SessionSearchResult[]>([]);
+  const [rows, setRows] = useState<SessionSearchRow[]>([]);
   const [searchStatus, setSearchStatus] = useState<SearchStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [expansionPending, setExpansionPending] = useState(false);
@@ -150,14 +108,41 @@ export function useSessionSearch(request: typeof fetch = fetch) {
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | undefined>(undefined);
   const searchSequence = useRef(0);
-  // 사용 로그: 실제로 요청이 나간 검색만 센다. 타건 자체는 남기지 않는다.
   const trackUiEvent = useUiEventTracker();
   const searchFlowIdRef = useRef<string | null>(null);
+
+  const [searchedFor, setSearchedFor] = useState<Pick<SearchSessionStoreState, "query" | "filters" | "scope"> | null>(() => {
+    const { query, filters, scope } = useSearchSessionStore.getState();
+    return { query, filters, scope };
+  });
+  const publishRows = useCallback((nextRows: SessionSearchRow[], expanded = false) => {
+    setRows(nextRows);
+    useSearchSessionStore.getState().setRows(nextRows, expanded);
+  }, []);
 
   useEffect(() => () => {
     abortRef.current?.abort();
     searchSequence.current += 1;
   }, []);
+
+  const invalidate = useCallback(() => {
+    abortRef.current?.abort();
+    searchSequence.current += 1;
+    setSearchedFor(null);
+    setLoading(false);
+    setExpansionPending(false);
+  }, []);
+
+  const clear = useCallback(() => {
+    setResults([]);
+    setNavigationResults([]);
+    setSessionResults([]);
+    publishRows([]);
+    setSearchStatus(null);
+    setError(null);
+    setExpansionFailed(false);
+    invalidate();
+  }, [invalidate, publishRows]);
 
   const search = useCallback(
     async (
@@ -165,21 +150,9 @@ export function useSessionSearch(request: typeof fetch = fetch) {
       filters: SearchFilters = DEFAULT_SEARCH_FILTERS,
       topK = 20,
       trigger: SearchTrigger = "typing",
+      scope: SearchScope = "all",
     ) => {
-      if (!query.trim()) {
-        abortRef.current?.abort();
-        searchSequence.current += 1;
-        setResults([]);
-        setNavigationResults([]);
-        setSessionResults([]);
-        setSearchStatus(null);
-        setLoading(false);
-        setExpansionPending(false);
-        setExpansionFailed(false);
-        setError(null);
-        return;
-      }
-      // 진행 중인 이전 요청 취소
+      if (!query.trim()) return clear();
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -193,16 +166,42 @@ export function useSessionSearch(request: typeof fetch = fetch) {
         attrs: {
           queryText: query,
           trigger,
-          searchSessionId: String(filters.searchSessionId),
+          scope,
         },
       });
 
+      setSearchedFor({ query, filters, scope });
       setLoading(true);
       setExpansionPending(false);
       setExpansionFailed(false);
       setError(null);
       let lexicalPublished = false;
       try {
+        if (scope === "sessions") {
+          const page = await requestSessionRows(
+            request,
+            query,
+            filters,
+            topK,
+            controller.signal,
+          );
+          if (sequence !== searchSequence.current) return;
+          setResults([]);
+          setNavigationResults([]);
+          setSessionResults(page.sessions);
+          publishRows(page.rows);
+          setSearchStatus(null);
+          setLoading(false);
+          trackUiEvent("search_result", {
+            flowId,
+            attrs: {
+              status: "ok",
+              durationMs: Date.now() - startedAt,
+              resultCount: page.sessions.length,
+            },
+          });
+          return;
+        }
         const res = await request(buildSessionSearchRequestUrl(query, filters, topK, "lexical"), {
           signal: controller.signal,
         });
@@ -212,11 +211,17 @@ export function useSessionSearch(request: typeof fetch = fetch) {
         }
         const data = await res.json();
         if (sequence !== searchSequence.current) return;
-        setResults(data.results ?? []);
+        const lexicalResults: SearchResultItem[] = data.results ?? [];
+        const lexicalSessions: SessionSearchResult[] = data.session_results ?? [];
+        setResults(lexicalResults);
         setNavigationResults(data.navigation_results ?? []);
-        const lexicalSessions = data.session_results ?? [];
         lexicalPublished = true;
         setSessionResults(lexicalSessions);
+        publishRows(buildSessionSearchRows({
+          scope,
+          sessionResults: lexicalSessions,
+          results: lexicalResults,
+        }));
         setSearchStatus(data.search_status ?? null);
         setLoading(false);
         if (hasExactNormalizedSessionTitle(query, lexicalSessions)) {
@@ -256,12 +261,19 @@ export function useSessionSearch(request: typeof fetch = fetch) {
           });
           return;
         }
-        setResults(expanded.results ?? []);
-        setNavigationResults(expanded.navigation_results ?? []);
-        setSessionResults(preserveSessionAnchors(
+        const expandedResults: SearchResultItem[] = expanded.results ?? [];
+        const expandedSessions = preserveSessionAnchors(
           lexicalSessions,
           expanded.session_results ?? [],
-        ));
+        );
+        setResults(expandedResults);
+        setNavigationResults(expanded.navigation_results ?? []);
+        setSessionResults(expandedSessions);
+        publishRows(buildSessionSearchRows({
+          scope,
+          sessionResults: expandedSessions,
+          results: expandedResults,
+        }), true);
         setSearchStatus(expanded.search_status ?? null);
         trackUiEvent("search_result", {
           flowId,
@@ -275,7 +287,6 @@ export function useSessionSearch(request: typeof fetch = fetch) {
         });
       } catch (e) {
         if (e instanceof DOMException && e.name === "AbortError") {
-          // 다음 타건이 앞선 판정을 버린 경우. 버려진 검색도 사실이라 남긴다.
           trackUiEvent("search_result", {
             flowId,
             attrs: { status: "aborted", durationMs: Date.now() - startedAt },
@@ -299,30 +310,14 @@ export function useSessionSearch(request: typeof fetch = fetch) {
         }
       }
     },
-    [trackUiEvent],
+    [trackUiEvent, request, publishRows, clear],
   );
-
-  const invalidate = useCallback(() => {
-    abortRef.current?.abort();
-    searchSequence.current += 1;
-    setLoading(false);
-    setExpansionPending(false);
-  }, []);
-
-  const clear = useCallback(() => {
-    setResults([]);
-    setNavigationResults([]);
-    setSessionResults([]);
-    setSearchStatus(null);
-    setError(null);
-    setExpansionFailed(false);
-    invalidate();
-  }, [invalidate]);
 
   return {
     results,
     navigationResults,
     sessionResults,
+    rows,
     searchStatus,
     loading,
     expansionPending,
@@ -331,7 +326,106 @@ export function useSessionSearch(request: typeof fetch = fetch) {
     search,
     invalidate,
     clear,
-    // 결과 선택 이벤트를 같은 검색에 묶기 위한 상관키.
+    searchedFor,
+    supplementSessions: useCallback((
+      sessionIds: readonly string[],
+      knownSessionIds: ReadonlySet<string>,
+    ) => fetchMissingSessions(sessionIds, knownSessionIds, request), [request]),
     currentSearchFlowId: () => searchFlowIdRef.current,
   };
+}
+
+function buildSessionFilters(filters: SearchFilters): SessionSearchFilters {
+  const updatedAfter = searchUpdatedAfter(filters.period, new Date());
+  return {
+    folderId: filters.folderId,
+    nodeId: filters.nodeId,
+    statuses: filters.statuses,
+    backends: filters.backends,
+    ...(updatedAfter === null ? {} : { updatedAfter }),
+  };
+}
+
+async function requestSessionRows(
+  request: typeof fetch,
+  query: string,
+  filters: SearchFilters,
+  topK: number,
+  signal: AbortSignal,
+): Promise<{ sessions: SessionSearchResult[]; rows: SessionSearchRow[] }> {
+  const params = buildSessionListSearchQuery({
+    query,
+    folderId: filters.folderId,
+    nodeId: filters.nodeId,
+    statuses: filters.statuses,
+    backends: filters.backends,
+    updatedAfter: searchUpdatedAfter(filters.period, new Date()),
+    limit: topK,
+  });
+  const res = await request(`/api/sessions?${params.toString()}`, { signal });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail ?? `Search failed: ${res.status}`);
+  }
+  const data = await res.json();
+  const sessionRows: unknown[] = Array.isArray(data.sessions) ? data.sessions : [];
+  const sessions = sessionRows
+    .map(toSessionSearchResult)
+    .filter((session): session is SessionSearchResult => session !== null);
+  return {
+    sessions,
+    rows: sessions.map((session) => ({
+      session_id: session.session_id,
+      session,
+      matches: [],
+    })),
+  };
+}
+
+function toSessionSearchResult(value: unknown): SessionSearchResult | null {
+  if (typeof value !== "object" || value === null) return null;
+  const row = value as Record<string, unknown>;
+  const sessionId = stringValue(
+    row.session_id ?? row.agent_session_id ?? row.agentSessionId,
+  );
+  if (sessionId === null) return null;
+  const displayName = stringValue(row.display_name ?? row.displayName);
+  const title = displayName && displayName.length > 0
+    ? displayName
+    : stringValue(row.title) ?? "";
+  return {
+    session_id: sessionId,
+    card_id: stringValue(row.card_id ?? row.cardId),
+    card_number: numberValue(row.card_number ?? row.cardNumber),
+    card_title: stringValue(row.card_title ?? row.cardTitle),
+    card_status: stringValue(row.card_status ?? row.cardStatus),
+    folder_id: stringValue(row.folder_id ?? row.folderId),
+    node_id: stringValue(row.node_id ?? row.nodeId),
+    status: stringValue(row.status),
+    created_at: stringValue(row.created_at ?? row.createdAt),
+    backend: stringValue(row.backend),
+    agent_name: stringValue(row.agent_name ?? row.agentName),
+    review_required: (row.review_required ?? row.reviewRequired) === true,
+    title,
+    excerpt: stringValue(row.excerpt) ?? stringValue(row.prompt) ?? "",
+    updated_at: stringValue(row.updated_at ?? row.updatedAt),
+    folder_name: stringValue(row.folder_name ?? row.folderName),
+    parent_session_id: stringValue(row.parent_session_id ?? row.parentSessionId),
+    best_match: {
+      event_id: null,
+      match_source: "session_metadata",
+      excerpt: "",
+      event_type: null,
+    },
+    evidence: [],
+    session_url: buildSessionSearchUrl({ sessionId }),
+  };
+}
+
+function stringValue(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function numberValue(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }

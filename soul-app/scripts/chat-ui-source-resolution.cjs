@@ -5,6 +5,7 @@ const sourceRoots = new Set([
   path.resolve(__dirname, '../../packages/chat-ui/src'),
   path.resolve(__dirname, '../node_modules/@soulstream/chat-ui/src'),
   path.resolve(__dirname, '../../packages/wire-schema/src'),
+  path.resolve(__dirname, '../../packages/search-contract/src'),
 ]);
 
 function isWithin(directory, candidate) {
@@ -27,7 +28,7 @@ function rewriteChatUiRelativeJsRequest(originPathname, moduleName, originIsDire
     originIsDirectory ? originPath : path.dirname(originPath),
     moduleName.slice(0, -3),
   );
-  if (!isWithin(sourceRoot, extensionlessPath)) return moduleName;
+  if (![...sourceRoots].some((root) => isWithin(root, extensionlessPath))) return moduleName;
   if (!fs.existsSync(`${extensionlessPath}.ts`) && !fs.existsSync(`${extensionlessPath}.tsx`)) {
     return moduleName;
   }

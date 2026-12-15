@@ -1,8 +1,7 @@
 import type {
   TurnSummaryCatchUpRepositoryPort,
 } from "./turn_summary_catch_up_repository.js";
-import { isCodexUsageLimitError } from "../llm/codex_ephemeral_executor.js";
-import { findErrorInChain } from "./error_chain.js";
+import { findUsageLimitError } from "./error_chain.js";
 import type {
   TurnSummaryConfigService,
   TurnSummaryLogger,
@@ -82,10 +81,10 @@ export class TurnSummaryCatchUpSweep {
   private async executeSweep(): Promise<void> {
     try {
       const config = this.deps.configService.read();
-      if (!config.enabled) return;
       const now = this.nowMs();
       this.pruneRemembered(now, config.catchUpWindowHours);
       const candidates = await this.deps.repository.listCatchUpCandidates({
+        ...(!config.turnEnabled ? { persistentOnly: true } : {}),
         since: new Date(now - config.catchUpWindowHours * 3_600_000),
         olderThan: new Date(now - CANDIDATE_MIN_AGE_MS),
         excludedFolderIds: config.excludedFolderIds,
@@ -126,19 +125,18 @@ export class TurnSummaryCatchUpSweep {
           }
           continue;
         }
-        if (isCodexUsageLimitError(outcome.error)) {
+        const usageLimit = findUsageLimitError(outcome.error);
+        if (usageLimit !== undefined) {
           stoppedByUsageLimit = true;
           this.deps.logger.warn(
             {
               sessionId: candidate.sessionId,
               completeEventId: candidate.completeEventId,
-              codexMessage: findErrorInChain(
-                outcome.error,
-                "CODEX_USAGE_LIMIT",
-              )?.message,
+              limitCode: usageLimit.code,
+              limitMessage: usageLimit.message,
               err: outcome.error,
             },
-            "Turn summary catch-up stopped: codex usage limit",
+            `Turn summary catch-up stopped: ${String(usageLimit.code)}`,
           );
           break;
         }

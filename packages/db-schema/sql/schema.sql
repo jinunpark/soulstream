@@ -8,7 +8,11 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     context_bundles JSONB NOT NULL DEFAULT '[]'::jsonb,
     atom_contexts JSONB NOT NULL DEFAULT '[]'::jsonb,
     default_preset TEXT,
+    reasoning_effort TEXT,
     aliases JSONB NOT NULL DEFAULT '[]'::jsonb,
+    allowed_tools JSONB,
+    disallowed_tools JSONB,
+    claude_permission_mode TEXT,
     portrait_blob BYTEA,
     portrait_mime TEXT,
     portrait_sha256 TEXT,
@@ -35,6 +39,30 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
         portrait_sha256 IS NULL OR portrait_sha256 ~ '^[0-9a-f]{64}$'
     )
 );
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS allowed_tools JSONB;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS disallowed_tools JSONB;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS claude_permission_mode TEXT;
+
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS backend TEXT;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS model TEXT;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS max_turns INTEGER;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS context_scope TEXT;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS claude_auto_memory_enabled BOOLEAN;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS requires_trusted_execution BOOLEAN;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS env JSONB;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS mcp_profile TEXT;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS agents_sdk JSONB;
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS always_load_tools JSONB;
+
+CREATE TABLE IF NOT EXISTS agent_profile_node_bindings (
+    agent_id TEXT NOT NULL REFERENCES agent_profiles(agent_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    workspace_dir TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (agent_id, node_id)
+);
+ALTER TABLE agent_profile_node_bindings ADD COLUMN IF NOT EXISTS overrides JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS agent_portraits (
     agent_id        TEXT PRIMARY KEY,
@@ -318,6 +346,8 @@ CREATE TABLE IF NOT EXISTS session_deliveries (
     queued_at                  TIMESTAMPTZ,
     delivered_at               TIMESTAMPTZ,
     consumed_at                TIMESTAMPTZ,
+    closed_at                  TIMESTAMPTZ,
+    close_outcome              VARCHAR(24),
     superseded_at              TIMESTAMPTZ,
     superseded_terminal_revision TEXT,
     CONSTRAINT session_deliveries_relation_unique
@@ -857,8 +887,8 @@ CREATE TABLE IF NOT EXISTS session_statistics_facts (
     approximate_tokens BIGINT,
     boundary_type TEXT,
     PRIMARY KEY (session_id, event_id, part_key),
-    FOREIGN KEY (session_id, event_id)
-        REFERENCES events(session_id, id) ON DELETE CASCADE
+    CONSTRAINT session_statistics_facts_session_id_fkey
+        FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_statistics_facts_usage_input
@@ -917,6 +947,9 @@ CREATE INDEX IF NOT EXISTS idx_event_ingress_receipts_event
 
 CREATE INDEX IF NOT EXISTS idx_event_ingress_receipts_created_at
     ON event_ingress_receipts (created_at);
+
+CREATE INDEX IF NOT EXISTS idx_event_ingress_receipts_prunable
+    ON event_ingress_receipts (created_at) WHERE effect_application IS NULL;
 
 CREATE TABLE IF NOT EXISTS session_feed_state (
     session_id                TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -983,10 +1016,12 @@ CREATE TABLE IF NOT EXISTS board_custom_views (
     updated_event_id   INTEGER,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    FOREIGN KEY (created_session_id, created_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
-    FOREIGN KEY (updated_session_id, updated_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL
+    CONSTRAINT board_custom_views_created_session_id_created_event_id_fkey
+        FOREIGN KEY (created_session_id, created_event_id)
+        REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id),
+    CONSTRAINT board_custom_views_updated_session_id_updated_event_id_fkey
+        FOREIGN KEY (updated_session_id, updated_event_id)
+        REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id)
 );
 
 ALTER TABLE board_custom_views ADD COLUMN IF NOT EXISTS title TEXT;
@@ -1011,11 +1046,11 @@ ALTER TABLE board_custom_views ADD CONSTRAINT board_custom_views_updated_session
 ALTER TABLE board_custom_views DROP CONSTRAINT IF EXISTS board_custom_views_created_session_id_created_event_id_fkey;
 ALTER TABLE board_custom_views ADD CONSTRAINT board_custom_views_created_session_id_created_event_id_fkey
     FOREIGN KEY (created_session_id, created_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id);
 ALTER TABLE board_custom_views DROP CONSTRAINT IF EXISTS board_custom_views_updated_session_id_updated_event_id_fkey;
 ALTER TABLE board_custom_views ADD CONSTRAINT board_custom_views_updated_session_id_updated_event_id_fkey
     FOREIGN KEY (updated_session_id, updated_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id);
 ALTER TABLE board_custom_views DROP CONSTRAINT IF EXISTS board_custom_views_created_actor_kind_check;
 ALTER TABLE board_custom_views ADD CONSTRAINT board_custom_views_created_actor_kind_check
     CHECK (created_actor_kind IN ('agent','user','system','llm'));
@@ -1089,6 +1124,14 @@ CREATE TABLE IF NOT EXISTS event_search_term_document_frequency (
     document_count BIGINT NOT NULL CHECK (document_count >= 0)
 );
 
+CREATE TABLE IF NOT EXISTS event_search_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 
 -- 뷰포트 가상화 지원: parent_event_id 컬럼 승격 (payload → 정본 컬럼)
 ALTER TABLE events ADD COLUMN IF NOT EXISTS parent_event_id INTEGER;
@@ -1117,6 +1160,9 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS subtree_height INTEGER NOT NULL DEFA
 CREATE INDEX IF NOT EXISTS idx_events_event_type_cover
     ON events USING btree (event_type)
     INCLUDE (session_id, id, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_event_type_created_at_id
+    ON events (event_type, created_at, id)
+    INCLUDE (session_id);
 CREATE INDEX IF NOT EXISTS idx_events_session_type_id
     ON events (session_id, event_type, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_session_dedupe_key
@@ -1129,6 +1175,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_persistent_report
     ON sessions (session_id) WHERE metadata @> '[{"type":"persistent_report"}]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at_session_id
     ON sessions (updated_at DESC, session_id DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_folder_updated
+    ON sessions (folder_id, updated_at DESC, session_id DESC);
 CREATE INDEX IF NOT EXISTS idx_soulstream_schedules_session
     ON soulstream_schedules (session_id, status, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_soulstream_schedules_due
@@ -1136,7 +1184,6 @@ CREATE INDEX IF NOT EXISTS idx_soulstream_schedules_due
     WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS idx_soulstream_node_heartbeats_seen
     ON soulstream_node_heartbeats (last_seen_at);
-CREATE INDEX IF NOT EXISTS idx_board_items_folder ON board_items (folder_id, y, x);
 CREATE INDEX IF NOT EXISTS idx_board_items_folder_position ON board_items (folder_id, y, x);
 CREATE INDEX IF NOT EXISTS idx_board_items_ref ON board_items (item_type, item_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_board_items_primary_membership
@@ -1184,9 +1231,47 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION event_search_is_duplicate_response(p_session_id TEXT, p_event_id INTEGER, p_text TEXT)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+ SELECT btrim(COALESCE(p_text, '')) <> '' AND COALESCE((
+  SELECT btrim(COALESCE(searchable_text, '')) = btrim(COALESCE(p_text, ''))
+  FROM events
+  WHERE session_id = p_session_id AND event_type = 'assistant_message' AND id < p_event_id
+  ORDER BY id DESC LIMIT 1
+ ), FALSE);
+$$;
+
 CREATE OR REPLACE FUNCTION refresh_event_search_terms() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
+BEGIN
+ IF current_setting('soulstream.skip_event_search_index', true) = 'on' THEN RETURN NULL; END IF;
+ IF TG_OP = 'INSERT' AND btrim(COALESCE(NEW.searchable_text, '')) = '' THEN RETURN NULL; END IF;
+ IF NEW.event_type IN ('complete', 'result') AND event_search_is_duplicate_response(NEW.session_id, NEW.id, NEW.searchable_text) THEN
+  IF TG_OP = 'UPDATE' THEN
+   INSERT INTO event_search_outbox(session_id, event_id, op) VALUES (NEW.session_id, NEW.id, 'delete');
+  END IF;
+  RETURN NULL;
+ END IF;
+ INSERT INTO event_search_outbox(session_id, event_id, op) VALUES (NEW.session_id, NEW.id, 'upsert');
+ RETURN NULL;
+END;
+$$;
+
+-- Deferred search triggers read this transaction-local setting at commit.
+CREATE OR REPLACE FUNCTION decrement_event_search_corpus_stats() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+ IF current_setting('soulstream.skip_event_search_index', true) = 'on' THEN RETURN NULL; END IF;
+ INSERT INTO event_search_outbox(session_id, event_id, op) VALUES (OLD.session_id, OLD.id, 'delete');
+ RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION process_event_search_outbox_batch(p_limit INTEGER DEFAULT 100)
+RETURNS INTEGER LANGUAGE plpgsql AS $$
 DECLARE
+ v_outbox_ids BIGINT[];
+ v_target RECORD;
  v_tokens TEXT[];
  v_doc_len INTEGER;
  v_old_doc_len INTEGER;
@@ -1194,45 +1279,65 @@ DECLARE
  v_event_type_id SMALLINT;
  v_delta RECORD;
 BEGIN
- SELECT session_key INTO v_session_key FROM event_search_session_keys WHERE session_id=NEW.session_id;
- SELECT doc_len INTO v_old_doc_len FROM event_search_documents
- WHERE session_key=v_session_key AND event_id=NEW.id;
- v_tokens := event_search_tokenize(NEW.searchable_text);
- v_doc_len := cardinality(v_tokens);
- -- Nothing to index (no old document, no term): return before the stats row, the serialization point of DF and mapping writes.
- IF v_old_doc_len IS NULL AND v_doc_len = 0 THEN RETURN NULL; END IF;
- PERFORM event_search_adjust_corpus_stats(
-  CASE WHEN v_doc_len>0 THEN 1 ELSE 0 END - CASE WHEN v_old_doc_len IS NOT NULL THEN 1 ELSE 0 END,
-  v_doc_len-COALESCE(v_old_doc_len,0));
- FOR v_delta IN
-  WITH removed AS (
-   DELETE FROM event_search_postings WHERE session_key=v_session_key AND event_id=NEW.id RETURNING term_id
-  )
-  SELECT d.term,-COUNT(*)::BIGINT AS delta FROM removed r JOIN event_search_dictionary d USING(term_id)
-  GROUP BY d.term ORDER BY d.term COLLATE "C"
+ PERFORM pg_advisory_xact_lock(hashtext('event_search_outbox_worker'));
+ SELECT array_agg(batch.id) INTO v_outbox_ids FROM (
+  SELECT id FROM event_search_outbox ORDER BY id ASC LIMIT GREATEST(1, COALESCE(p_limit, 100))
+ ) batch;
+ IF v_outbox_ids IS NULL THEN RETURN 0; END IF;
+ FOR v_target IN
+  SELECT latest.session_id, latest.event_id, e.event_type, e.created_at,
+         CASE WHEN latest.op = 'upsert' THEN e.searchable_text END AS searchable_text
+  FROM (
+   SELECT DISTINCT ON (session_id, event_id) id, session_id, event_id, op
+   FROM event_search_outbox WHERE id = ANY(v_outbox_ids)
+   ORDER BY session_id, event_id, id DESC
+  ) latest
+  LEFT JOIN events e ON e.session_id = latest.session_id AND e.id = latest.event_id
+  ORDER BY latest.id
  LOOP
-  PERFORM event_search_adjust_term_document_frequency(v_delta.term,v_delta.delta);
- END LOOP;
- DELETE FROM event_search_documents WHERE session_key=v_session_key AND event_id=NEW.id;
- IF v_doc_len>0 THEN
+  SELECT session_key INTO v_session_key FROM event_search_session_keys WHERE session_id=v_target.session_id;
+  SELECT doc_len INTO v_old_doc_len FROM event_search_documents
+  WHERE session_key=v_session_key AND event_id=v_target.event_id;
+  v_tokens := event_search_tokenize(v_target.searchable_text);
+  v_doc_len := cardinality(v_tokens);
+  CONTINUE WHEN v_old_doc_len IS NULL AND v_doc_len = 0;
+  PERFORM event_search_adjust_corpus_stats(
+   CASE WHEN v_doc_len>0 THEN 1 ELSE 0 END - CASE WHEN v_old_doc_len IS NOT NULL THEN 1 ELSE 0 END,
+   v_doc_len-COALESCE(v_old_doc_len,0));
+  FOR v_delta IN
+   WITH removed AS (
+    DELETE FROM event_search_postings WHERE session_key=v_session_key AND event_id=v_target.event_id
+    RETURNING term_id
+   )
+   SELECT d.term,-COUNT(*)::BIGINT AS delta FROM removed r JOIN event_search_dictionary d USING(term_id)
+   GROUP BY d.term ORDER BY d.term COLLATE "C"
+  LOOP
+   PERFORM event_search_adjust_term_document_frequency(v_delta.term,v_delta.delta);
+  END LOOP;
+  DELETE FROM event_search_documents WHERE session_key=v_session_key AND event_id=v_target.event_id;
+  CONTINUE WHEN v_doc_len = 0;
   IF v_session_key IS NULL THEN
-   INSERT INTO event_search_session_keys(session_id) VALUES(NEW.session_id) ON CONFLICT(session_id) DO NOTHING;
-   SELECT session_key INTO STRICT v_session_key FROM event_search_session_keys WHERE session_id=NEW.session_id;
+   INSERT INTO event_search_session_keys(session_id) VALUES(v_target.session_id)
+   ON CONFLICT(session_id) DO NOTHING;
+   SELECT session_key INTO STRICT v_session_key FROM event_search_session_keys
+   WHERE session_id=v_target.session_id;
   END IF;
   INSERT INTO event_search_dictionary(term)
   SELECT missing.term FROM (SELECT DISTINCT term FROM unnest(v_tokens) token(term)) missing
   WHERE NOT EXISTS(SELECT 1 FROM event_search_dictionary d WHERE d.term=missing.term)
   ORDER BY missing.term COLLATE "C" ON CONFLICT(term) DO NOTHING;
   INSERT INTO event_search_event_types(event_type)
-  SELECT NEW.event_type WHERE NOT EXISTS(SELECT 1 FROM event_search_event_types WHERE event_type=NEW.event_type)
+  SELECT v_target.event_type
+  WHERE NOT EXISTS(SELECT 1 FROM event_search_event_types WHERE event_type=v_target.event_type)
   ON CONFLICT(event_type) DO NOTHING;
-  SELECT event_type_id INTO STRICT v_event_type_id FROM event_search_event_types WHERE event_type=NEW.event_type;
+  SELECT event_type_id INTO STRICT v_event_type_id FROM event_search_event_types
+  WHERE event_type=v_target.event_type;
   INSERT INTO event_search_documents(session_key,event_id,doc_len,event_type_id,created_at)
-  VALUES(v_session_key,NEW.id,v_doc_len,v_event_type_id,NEW.created_at);
+  VALUES(v_session_key,v_target.event_id,v_doc_len,v_event_type_id,v_target.created_at);
   FOR v_delta IN
    WITH added AS (
     INSERT INTO event_search_postings(session_key,event_id,term_id,term_freq)
-    SELECT v_session_key,NEW.id,d.term_id,t.term_freq
+    SELECT v_session_key,v_target.event_id,d.term_id,t.term_freq
     FROM (SELECT term,COUNT(*)::INTEGER AS term_freq FROM unnest(v_tokens) token(term) GROUP BY term) t
     JOIN event_search_dictionary d ON d.term=t.term ORDER BY d.term_id
     RETURNING term_id
@@ -1242,35 +1347,9 @@ BEGIN
   LOOP
    PERFORM event_search_adjust_term_document_frequency(v_delta.term,v_delta.delta);
   END LOOP;
- END IF;
- RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION decrement_event_search_corpus_stats() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-DECLARE
- v_session_key INTEGER;
- v_doc_len INTEGER;
- v_delta RECORD;
-BEGIN
- SELECT k.session_key,m.doc_len INTO v_session_key,v_doc_len
- FROM event_search_session_keys k JOIN event_search_documents m USING(session_key)
- WHERE k.session_id=OLD.session_id AND m.event_id=OLD.id;
- IF FOUND THEN
-  PERFORM event_search_adjust_corpus_stats(-1,-v_doc_len);
-  FOR v_delta IN
-   WITH removed AS (
-    DELETE FROM event_search_postings WHERE session_key=v_session_key AND event_id=OLD.id RETURNING term_id
-   )
-   SELECT d.term,-COUNT(*)::BIGINT AS delta FROM removed r JOIN event_search_dictionary d USING(term_id)
-   GROUP BY d.term ORDER BY d.term COLLATE "C"
-  LOOP
-   PERFORM event_search_adjust_term_document_frequency(v_delta.term,v_delta.delta);
-  END LOOP;
-  DELETE FROM event_search_documents WHERE session_key=v_session_key AND event_id=OLD.id;
- END IF;
- RETURN NULL;
+ END LOOP;
+ DELETE FROM event_search_outbox WHERE id = ANY(v_outbox_ids);
+ RETURN cardinality(v_outbox_ids);
 END;
 $$;
 
@@ -1355,6 +1434,60 @@ CREATE TABLE IF NOT EXISTS event_search_documents (
 ) WITH (autovacuum_vacuum_insert_scale_factor = 0,
         autovacuum_vacuum_insert_threshold = 5000);
 
+CREATE TABLE IF NOT EXISTS event_search_prune_cursors (
+    cursor_key TEXT PRIMARY KEY,
+    last_created_at TIMESTAMPTZ NOT NULL,
+    last_event_id INTEGER NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE OR REPLACE FUNCTION prune_event_search_index_batch(
+ p_tool_retention_days INTEGER, p_scan_limit INTEGER DEFAULT 5000, p_enqueue_limit INTEGER DEFAULT 1000
+) RETURNS INTEGER LANGUAGE plpgsql AS $$
+DECLARE
+ v_type TEXT;
+ v_key TEXT;
+ v_last_created_at TIMESTAMPTZ;
+ v_last_event_id INTEGER;
+ v_event RECORD;
+ v_enqueued INTEGER := 0;
+BEGIN
+ IF NOT pg_try_advisory_xact_lock(hashtext('event_search_prune')) THEN RETURN 0; END IF;
+ IF (SELECT count(*) FROM (SELECT 1 FROM event_search_outbox LIMIT 1000) s) >= 1000 THEN RETURN 0; END IF;
+ FOR v_type IN SELECT unnest(ARRAY['complete', 'result', 'tool_result', 'tool_start', 'thinking']) LOOP
+  EXIT WHEN v_enqueued >= p_enqueue_limit;
+  IF v_type IN ('tool_result', 'tool_start', 'thinking') AND p_tool_retention_days IS NULL THEN CONTINUE; END IF;
+  v_key := CASE WHEN v_type IN ('complete', 'result') THEN 'duplicate:' ELSE 'retention:' END || v_type;
+  SELECT last_created_at, last_event_id INTO v_last_created_at, v_last_event_id
+   FROM event_search_prune_cursors WHERE cursor_key = v_key;
+  FOR v_event IN
+   SELECT e.session_id, e.id, e.searchable_text, e.created_at FROM events e
+   WHERE e.event_type = v_type AND e.created_at IS NOT NULL
+    AND (e.created_at, e.id) > (COALESCE(v_last_created_at, '-infinity'::timestamptz), COALESCE(v_last_event_id, -2147483648))
+    AND (v_type IN ('complete', 'result') OR e.created_at < NOW() - p_tool_retention_days * INTERVAL '1 day')
+   ORDER BY e.created_at, e.id LIMIT p_scan_limit
+  LOOP
+   IF (v_type NOT IN ('complete', 'result') OR event_search_is_duplicate_response(v_event.session_id, v_event.id, v_event.searchable_text))
+    AND EXISTS (SELECT 1 FROM event_search_session_keys k JOIN event_search_documents d USING (session_key)
+                WHERE k.session_id = v_event.session_id AND d.event_id = v_event.id) THEN
+    INSERT INTO event_search_outbox(session_id, event_id, op) VALUES (v_event.session_id, v_event.id, 'delete');
+    v_enqueued := v_enqueued + 1;
+   END IF;
+   v_last_created_at := v_event.created_at;
+   v_last_event_id := v_event.id;
+   EXIT WHEN v_enqueued >= p_enqueue_limit;
+  END LOOP;
+  IF v_last_created_at IS NOT NULL THEN
+   INSERT INTO event_search_prune_cursors(cursor_key, last_created_at, last_event_id, updated_at)
+    VALUES (v_key, v_last_created_at, v_last_event_id, NOW())
+    ON CONFLICT (cursor_key) DO UPDATE SET last_created_at = EXCLUDED.last_created_at,
+     last_event_id = EXCLUDED.last_event_id, updated_at = EXCLUDED.updated_at;
+  END IF;
+ END LOOP;
+ RETURN v_enqueued;
+END;
+$$;
+
 CREATE INDEX IF NOT EXISTS event_search_dictionary_korean_prefix
     ON event_search_dictionary (left(term, 3)) INCLUDE (term_id)
     WHERE term ~ '[가-힣]';
@@ -1391,74 +1524,12 @@ SET total_docs = EXCLUDED.total_docs,
 -- NOTE: 인자 시그니처 변경 시 기존 overload를 DROP하지 않으면 운영 DB에 구시그니처가 남는다.
 DROP FUNCTION IF EXISTS session_register(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TEXT);
 DROP FUNCTION IF EXISTS session_register(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TEXT, BOOLEAN);
-CREATE OR REPLACE FUNCTION session_register(
-    p_session_id        TEXT,
-    p_node_id           TEXT,
-    p_agent_id          TEXT,
-    p_claude_session_id TEXT,
-    p_session_type      TEXT,
-    p_prompt            TEXT,
-    p_client_id         TEXT,
-    p_status            TEXT,
-    p_created_at        TIMESTAMPTZ,
-    p_updated_at        TIMESTAMPTZ,
-    p_caller_session_id TEXT DEFAULT NULL,
-    p_notify_completion BOOLEAN DEFAULT TRUE
-) RETURNS void LANGUAGE sql AS $$
-    INSERT INTO sessions (
-        session_id, node_id, agent_id, claude_session_id,
-        session_type, prompt, client_id, status,
-        created_at, updated_at, caller_session_id, notify_completion
-    ) VALUES (
-        p_session_id, p_node_id, p_agent_id, p_claude_session_id,
-        p_session_type, p_prompt, p_client_id, p_status,
-        p_created_at, p_updated_at, p_caller_session_id, COALESCE(p_notify_completion, TRUE)
-    );
-$$;
 
 
--- Additive model-preset-aware registration. The trailing DEFAULT keeps older
--- 17-argument positional callers resolving against this single signature.
+
 DROP FUNCTION IF EXISTS session_register_with_model_preset(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TEXT, BOOLEAN, BOOLEAN, TEXT, TEXT, TEXT, TEXT);
 DROP FUNCTION IF EXISTS session_register_with_model_preset(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TEXT, BOOLEAN, BOOLEAN, TEXT, TEXT, TEXT, TEXT, TEXT);
-CREATE OR REPLACE FUNCTION session_register_with_model_preset(
-    p_session_id             TEXT,
-    p_node_id                TEXT,
-    p_agent_id               TEXT,
-    p_claude_session_id      TEXT,
-    p_session_type           TEXT,
-    p_prompt                 TEXT,
-    p_client_id              TEXT,
-    p_status                 TEXT,
-    p_created_at             TIMESTAMPTZ,
-    p_updated_at             TIMESTAMPTZ,
-    p_caller_session_id      TEXT,
-    p_notify_completion      BOOLEAN,
-    p_review_required        BOOLEAN,
-    p_review_state           TEXT,
-    p_predecessor_session_id TEXT,
-    p_model_preset           TEXT,
-    p_model                  TEXT,
-    -- Appended last, with a default, so pre-existing 17-argument callers keep
-    -- working during a rolling deploy.
-    p_reasoning_effort       TEXT DEFAULT NULL
-) RETURNS void LANGUAGE sql AS $$
-    INSERT INTO sessions (
-        session_id, node_id, agent_id, claude_session_id,
-        session_type, prompt, client_id, status,
-        created_at, updated_at, caller_session_id, notify_completion,
-        review_required, review_state, predecessor_session_id,
-        model_preset, model, reasoning_effort
-    ) VALUES (
-        p_session_id, p_node_id, p_agent_id, p_claude_session_id,
-        p_session_type, p_prompt, p_client_id, p_status,
-        p_created_at, p_updated_at, p_caller_session_id,
-        COALESCE(p_notify_completion, TRUE),
-        COALESCE(p_review_required, FALSE),
-        COALESCE(p_review_state, 'not_required'),
-        p_predecessor_session_id, p_model_preset, p_model, p_reasoning_effort
-    );
-$$;
+
 
 CREATE OR REPLACE FUNCTION session_acknowledge_review(
     p_session_id TEXT,
@@ -1862,6 +1933,10 @@ BEGIN
     IF p_filters IS NOT NULL AND p_filters ? 'session_type' THEN
         q := q || ' AND session_type = ' || quote_literal(p_filters->>'session_type');
     END IF;
+    IF p_filters ? 'visible_folder_ids' THEN
+        q := q || format(' AND COALESCE(s.folder_id, '''') = ANY(%L::text[])',
+          ARRAY(SELECT jsonb_array_elements_text(p_filters->'visible_folder_ids')));
+    END IF;
     IF p_filters IS NOT NULL AND p_filters ? 'folder_id' THEN
         q := q || ' AND s.folder_id = ' || quote_literal(p_filters->>'folder_id');
     END IF;
@@ -1950,6 +2025,10 @@ DECLARE
 BEGIN
     IF p_filters IS NOT NULL AND p_filters ? 'session_type' THEN
         q := q || ' AND session_type = ' || quote_literal(p_filters->>'session_type');
+    END IF;
+    IF p_filters ? 'visible_folder_ids' THEN
+        q := q || format(' AND COALESCE(s.folder_id, '''') = ANY(%L::text[])',
+          ARRAY(SELECT jsonb_array_elements_text(p_filters->'visible_folder_ids')));
     END IF;
     IF p_filters IS NOT NULL AND p_filters ? 'folder_id' THEN
         q := q || ' AND s.folder_id = ' || quote_literal(p_filters->>'folder_id');
@@ -2495,7 +2574,7 @@ CREATE OR REPLACE FUNCTION event_search(
     p_session_ids TEXT[] DEFAULT NULL,
     p_limit       INTEGER DEFAULT 50,
     p_event_types TEXT[] DEFAULT NULL,
-    p_allowed_folder_ids TEXT[] DEFAULT NULL,
+    p_visible_folder_ids TEXT[] DEFAULT NULL,
     p_per_session_limit INTEGER DEFAULT NULL,
     p_prefix_limit INTEGER DEFAULT 0,
     p_node_id TEXT DEFAULT NULL,
@@ -2556,8 +2635,8 @@ CREATE OR REPLACE FUNCTION event_search(
         JOIN sessions scoped_session ON scoped_session.session_id = e.session_id
         WHERE p_session_ids IS NOT NULL
           AND e.session_id = ANY(p_session_ids)
-          AND (p_allowed_folder_ids IS NULL
-               OR scoped_session.folder_id = ANY(p_allowed_folder_ids))
+          AND (p_visible_folder_ids IS NULL
+               OR COALESCE(scoped_session.folder_id, '') = ANY(p_visible_folder_ids))
           AND (p_node_id IS NULL OR scoped_session.node_id = p_node_id)
           AND (p_statuses IS NULL OR scoped_session.status = ANY(p_statuses))
           AND (p_updated_after IS NULL OR scoped_session.updated_at >= p_updated_after)
@@ -2691,8 +2770,8 @@ CREATE OR REPLACE FUNCTION event_search(
         FROM scored_postings posting
         JOIN sessions scoped_session ON scoped_session.session_id=posting.session_id
         WHERE TRUE
-          AND (p_allowed_folder_ids IS NULL
-               OR scoped_session.folder_id = ANY(p_allowed_folder_ids))
+          AND (p_visible_folder_ids IS NULL
+               OR COALESCE(scoped_session.folder_id, '') = ANY(p_visible_folder_ids))
           AND (p_node_id IS NULL OR scoped_session.node_id = p_node_id)
           AND (p_statuses IS NULL OR scoped_session.status = ANY(p_statuses))
           AND (p_updated_after IS NULL OR scoped_session.updated_at >= p_updated_after)
@@ -2781,8 +2860,8 @@ CREATE OR REPLACE FUNCTION event_search(
         FROM global_prefix_postings posting
         JOIN sessions scoped_session ON scoped_session.session_id=posting.session_id
         WHERE TRUE
-          AND (p_allowed_folder_ids IS NULL
-               OR scoped_session.folder_id = ANY(p_allowed_folder_ids))
+          AND (p_visible_folder_ids IS NULL
+               OR COALESCE(scoped_session.folder_id, '') = ANY(p_visible_folder_ids))
           AND (p_node_id IS NULL OR scoped_session.node_id = p_node_id)
           AND (p_statuses IS NULL OR scoped_session.status = ANY(p_statuses))
           AND (p_updated_after IS NULL OR scoped_session.updated_at >= p_updated_after)
@@ -2847,7 +2926,7 @@ CREATE OR REPLACE FUNCTION session_id_search(
     p_query       TEXT,
     p_event_types TEXT[] DEFAULT NULL,
     p_limit       INTEGER DEFAULT 50,
-    p_allowed_folder_ids TEXT[] DEFAULT NULL,
+    p_visible_folder_ids TEXT[] DEFAULT NULL,
     p_node_id TEXT DEFAULT NULL,
     p_statuses TEXT[] DEFAULT NULL,
     p_updated_after TIMESTAMPTZ DEFAULT NULL,
@@ -2866,8 +2945,8 @@ CREATE OR REPLACE FUNCTION session_id_search(
         SELECT s.session_id
         FROM sessions s
         WHERE s.session_id ILIKE '%' || p_query || '%'
-          AND (p_allowed_folder_ids IS NULL
-               OR s.folder_id = ANY(p_allowed_folder_ids))
+          AND (p_visible_folder_ids IS NULL
+               OR COALESCE(s.folder_id, '') = ANY(p_visible_folder_ids))
           AND (p_node_id IS NULL OR s.node_id = p_node_id)
           AND (p_statuses IS NULL OR s.status = ANY(p_statuses))
           AND (p_updated_after IS NULL OR s.updated_at >= p_updated_after)
@@ -2909,15 +2988,7 @@ $$;
 -- 폴더 도메인 ----------------------------------------------------
 
 -- 22. folder_create
-CREATE OR REPLACE FUNCTION folder_create(
-    p_id         TEXT,
-    p_name       TEXT,
-    p_sort_order INTEGER DEFAULT 0,
-    p_parent_folder_id TEXT DEFAULT NULL
-) RETURNS void LANGUAGE sql AS $$
-    INSERT INTO folders (id, name, sort_order, parent_folder_id)
-    VALUES (p_id, p_name, p_sort_order, p_parent_folder_id);
-$$;
+
 
 -- 23. folder_update
 CREATE OR REPLACE FUNCTION folder_update(
@@ -3187,135 +3258,7 @@ $$;
 -- 29b. board_seed_items
 DROP FUNCTION IF EXISTS board_seed_items();
 DROP FUNCTION IF EXISTS board_seed_items(TEXT, TEXT);
-CREATE OR REPLACE FUNCTION board_seed_items(p_folder_id TEXT)
-RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    IF NULLIF(BTRIM(p_folder_id), '') IS NULL THEN
-        RAISE EXCEPTION 'board container id must not be empty';
-    END IF;
 
-    PERFORM pg_advisory_xact_lock(hashtext('soulstream:board_items')::bigint);
-
-    -- Reconcile primary membership against the folder owner.
-    DELETE FROM board_items bi
-    WHERE bi.item_type = 'session'
-      AND bi.folder_id = p_folder_id
-      AND (
-          NOT EXISTS (
-              SELECT 1 FROM sessions s
-              WHERE s.session_id = bi.item_id
-          )
-          OR (
-              bi.membership_kind = 'primary'
-              AND NOT EXISTS (
-                  SELECT 1 FROM sessions s
-                  WHERE s.session_id = bi.item_id
-                    AND s.folder_id = bi.folder_id
-              )
-          )
-      );
-
-    DELETE FROM board_items bi
-    WHERE bi.item_type = 'subfolder' AND bi.membership_kind = 'primary'
-      AND bi.folder_id = p_folder_id
-      AND NOT EXISTS (
-          SELECT 1 FROM folders f
-          WHERE f.id = bi.item_id
-            AND f.parent_folder_id = bi.folder_id
-      );
-
-    DELETE FROM board_items bi
-    WHERE bi.item_type = 'markdown'
-      AND bi.folder_id = p_folder_id
-      AND NOT EXISTS (
-          SELECT 1 FROM markdown_documents d
-          WHERE d.id = bi.item_id
-      );
-
-    DELETE FROM board_items bi
-    WHERE bi.item_type = 'asset'
-      AND bi.folder_id = p_folder_id
-      AND NOT EXISTS (
-          SELECT 1 FROM file_assets fa
-          WHERE fa.id = bi.item_id
-      );
-
-    DELETE FROM board_items bi
-    WHERE bi.item_type = 'custom_view'
-      AND bi.folder_id = p_folder_id
-      AND NOT EXISTS (
-          SELECT 1 FROM board_custom_views cv
-          WHERE cv.id = bi.item_id
-      );
-
-    WITH candidates AS (
-        SELECT
-            s.folder_id AS folder_id,
-            'session'::TEXT AS item_type,
-            s.session_id AS item_id,
-            ('session:' || s.session_id)::TEXT AS board_item_id,
-            COALESCE(
-                CASE
-                    WHEN s.last_message ? 'timestamp' AND s.last_message->>'timestamp' <> ''
-                    THEN (s.last_message->>'timestamp')::TIMESTAMPTZ
-                    ELSE NULL
-                END,
-                s.updated_at,
-                s.created_at,
-                NOW()
-            ) AS activity_at,
-            s.session_id AS tie_breaker
-        FROM sessions s
-        WHERE s.folder_id = p_folder_id
-          AND NOT EXISTS (
-              SELECT 1 FROM board_items existing_primary
-              WHERE existing_primary.item_type = 'session'
-                AND existing_primary.item_id = s.session_id
-                AND existing_primary.membership_kind = 'primary'
-          )
-        UNION ALL
-        SELECT
-            f.parent_folder_id AS folder_id,
-            'subfolder'::TEXT AS item_type,
-            f.id AS item_id,
-            ('subfolder:' || f.id)::TEXT AS board_item_id,
-            COALESCE(f.created_at, NOW()) AS activity_at,
-            f.name AS tie_breaker
-        FROM folders f
-        WHERE f.parent_folder_id = p_folder_id AND f.archived = FALSE
-    ),
-    numbered AS (
-        SELECT
-            *,
-            ROW_NUMBER() OVER (
-                PARTITION BY folder_id
-                ORDER BY activity_at DESC, item_type ASC, tie_breaker ASC
-            ) - 1 AS item_index
-        FROM candidates
-    )
-    INSERT INTO board_items (
-        id,
-        folder_id,
-        membership_kind,
-        item_type,
-        item_id,
-        x,
-        y,
-        metadata
-    )
-    SELECT
-        board_item_id,
-        folder_id,
-        'primary'::TEXT,
-        item_type,
-        item_id,
-        ((item_index % 4) * 280)::DOUBLE PRECISION,
-        (FLOOR(item_index / 4) * 160)::DOUBLE PRECISION,
-        '{}'::jsonb
-    FROM numbered
-    ON CONFLICT DO NOTHING;
-END;
-$$;
 
 -- 29c. board_item_get_all
 -- RETURNS TABLE 시그니처가 바뀌면 CREATE OR REPLACE가 기존 DB에서 실패한다
@@ -3406,14 +3349,45 @@ CREATE INDEX IF NOT EXISTS idx_push_tokens_email ON push_tokens(user_email);
 -- Dashboard users and folder visibility policy (orch-server).
 CREATE TABLE IF NOT EXISTS users (
     email TEXT PRIMARY KEY,
+    id UUID NOT NULL DEFAULT gen_random_uuid() UNIQUE,
+    disabled BOOLEAN NOT NULL DEFAULT FALSE,
     display_name TEXT,
     is_admin BOOLEAN NOT NULL DEFAULT FALSE,
-    allowed_folder_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_by TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_is_admin ON users(is_admin);
+
+CREATE TABLE IF NOT EXISTS user_email_aliases (
+    email TEXT PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS user_identities (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    email_at_link TEXT,
+    email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    last_login_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (provider, issuer, subject)
+);
+
+CREATE TABLE IF NOT EXISTS oidc_providers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    issuer TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL,
+    client_secret TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 -- PostgreSQL-owned global settings. Policy writers use version as a CAS token.
 CREATE TABLE IF NOT EXISTS system_settings (
@@ -3449,7 +3423,7 @@ ON CONFLICT (setting_key) DO NOTHING;
 -- Account-scoped dashboard preferences (orch-server).
 -- prefs JSONB stores appearance, wallpaper, liquid glass, and chat font-size settings.
 CREATE TABLE IF NOT EXISTS user_preferences (
-    email TEXT PRIMARY KEY REFERENCES users(email) ON DELETE CASCADE,
+    email TEXT PRIMARY KEY REFERENCES users(email) ON UPDATE CASCADE ON DELETE CASCADE,
     prefs JSONB NOT NULL DEFAULT '{}'::JSONB,
     background_blob BYTEA,
     background_mime TEXT,
@@ -3474,9 +3448,12 @@ CREATE TABLE IF NOT EXISTS cards (
     items                JSONB NOT NULL DEFAULT '[]'::jsonb,
     now                  JSONB,
     brief                TEXT NOT NULL DEFAULT '',
+    close_when           TEXT NOT NULL DEFAULT 'review' CHECK (close_when IN ('review','machine')),
     blocked_kind         TEXT CHECK (blocked_kind IN ('limit','question','no_report')),
     blocked_detail       TEXT,
     wake_at              TIMESTAMPTZ,
+    verification_condition JSONB,
+    verification_generation TEXT,
     waiting_for          TEXT,
     limit_resume_session_id TEXT,
     limit_resume_at       TIMESTAMPTZ,
@@ -3485,9 +3462,9 @@ CREATE TABLE IF NOT EXISTS cards (
     assignee_kind        TEXT CHECK (assignee_kind IN ('agent','human','session')),
     assignee_agent_id    TEXT,
     assignee_session_id  TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
-    assignee_user_id     TEXT,
+    assignee_user_id     UUID REFERENCES users(id) ON DELETE RESTRICT,
     status               TEXT NOT NULL DEFAULT 'todo'
-                           CHECK (status IN ('todo','queued','blocked','running','awaiting_verification','review','on_hold','done','cancelled')),
+                           CHECK (status IN ('todo','queued','blocked','running','awaiting_verification','supervisor_review','review','on_hold','done','cancelled')),
     status_changed_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     archived             BOOLEAN NOT NULL DEFAULT FALSE,
     version              INTEGER NOT NULL DEFAULT 1,
@@ -3502,12 +3479,15 @@ CREATE TABLE IF NOT EXISTS cards (
     completed_at         TIMESTAMPTZ,
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    FOREIGN KEY (created_session_id, created_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
-    FOREIGN KEY (updated_session_id, updated_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
-    FOREIGN KEY (completed_session_id, completed_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
+    CONSTRAINT cards_created_session_id_created_event_id_fkey
+        FOREIGN KEY (created_session_id, created_event_id)
+        REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id),
+    CONSTRAINT cards_updated_session_id_updated_event_id_fkey
+        FOREIGN KEY (updated_session_id, updated_event_id)
+        REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id),
+    CONSTRAINT cards_completed_session_id_completed_event_id_fkey
+        FOREIGN KEY (completed_session_id, completed_event_id)
+        REFERENCES events(session_id, id) ON DELETE SET NULL (completed_event_id),
     CONSTRAINT cards_verification_wait_check CHECK (
         (status = 'awaiting_verification'
             AND wake_at IS NOT NULL AND waiting_for IS NOT NULL
@@ -3529,10 +3509,20 @@ CREATE TABLE IF NOT EXISTS cards (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cards_folder ON cards(folder_id, position_key COLLATE "C");
+ALTER TABLE cards ADD COLUMN IF NOT EXISTS close_when TEXT NOT NULL DEFAULT 'review' CHECK (close_when IN ('review','machine'));
 ALTER TABLE cards ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cards_assignee_session ON cards(assignee_session_id)
     WHERE assignee_session_id IS NOT NULL AND NOT archived;
 CREATE INDEX IF NOT EXISTS idx_cards_queue ON cards(queue_position_key COLLATE "C") WHERE status='queued' AND archived=FALSE;
+
+CREATE TABLE IF NOT EXISTS card_dependencies (
+    card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    depends_on_card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (card_id, depends_on_card_id),
+    CONSTRAINT card_dependencies_no_self CHECK (card_id <> depends_on_card_id)
+);
+CREATE INDEX IF NOT EXISTS idx_card_dependencies_on ON card_dependencies(depends_on_card_id);
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_sessions_card ON sessions(card_id) WHERE card_id IS NOT NULL;
 
@@ -3585,7 +3575,7 @@ CREATE TABLE IF NOT EXISTS card_comments (
 );
 CREATE INDEX IF NOT EXISTS idx_card_comments_card ON card_comments(card_id, created_at);
 INSERT INTO system_settings(setting_key,value,version,updated_by)
-VALUES ('card_dispatch','{"nodeConcurrency":{"default":2}}'::jsonb,1,'migration:109_cards') ON CONFLICT (setting_key) DO NOTHING;
+VALUES ('card_dispatch','{"nodeConcurrency":{"default":2},"reviewMeetsDependency":true,"startReleasedDependents":true}'::jsonb,1,'migration:109_cards') ON CONFLICT (setting_key) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS folder_operations (
     id               TEXT PRIMARY KEY,
@@ -3601,8 +3591,9 @@ CREATE TABLE IF NOT EXISTS folder_operations (
     payload_json     JSONB NOT NULL DEFAULT '{}'::JSONB,
     reason           TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    FOREIGN KEY (actor_session_id, actor_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL
+    CONSTRAINT folder_operations_actor_session_id_actor_event_id_fkey
+        FOREIGN KEY (actor_session_id, actor_event_id)
+        REFERENCES events(session_id, id) ON DELETE SET NULL (actor_event_id)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_folder_ops_idem
@@ -3617,7 +3608,6 @@ CREATE TABLE IF NOT EXISTS pages (
     id                 TEXT PRIMARY KEY,
     title              TEXT NOT NULL CHECK (btrim(title) <> ''),
     title_key          TEXT GENERATED ALWAYS AS (lower(btrim(title))) STORED,
-    daily_date         DATE,
     version            INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
     archived           BOOLEAN NOT NULL DEFAULT FALSE,
     metadata           JSONB NOT NULL DEFAULT '{}'::JSONB,
@@ -3629,15 +3619,14 @@ CREATE TABLE IF NOT EXISTS pages (
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT pages_created_event_fkey
         FOREIGN KEY (created_session_id, created_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
+        REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id),
     CONSTRAINT pages_updated_event_fkey
         FOREIGN KEY (updated_session_id, updated_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL
+        REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id)
 );
 
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS title TEXT NOT NULL CHECK (btrim(title) <> '');
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS title_key TEXT GENERATED ALWAYS AS (lower(btrim(title))) STORED;
-ALTER TABLE pages ADD COLUMN IF NOT EXISTS daily_date DATE;
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0);
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::JSONB;
@@ -3661,11 +3650,11 @@ ALTER TABLE pages ADD CONSTRAINT pages_updated_session_id_fkey
 ALTER TABLE pages DROP CONSTRAINT IF EXISTS pages_created_event_fkey;
 ALTER TABLE pages ADD CONSTRAINT pages_created_event_fkey
     FOREIGN KEY (created_session_id, created_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id);
 ALTER TABLE pages DROP CONSTRAINT IF EXISTS pages_updated_event_fkey;
 ALTER TABLE pages ADD CONSTRAINT pages_updated_event_fkey
     FOREIGN KEY (updated_session_id, updated_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id);
 
 ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_project_page_id_fkey;
 ALTER TABLE folders ADD CONSTRAINT folders_project_page_id_fkey
@@ -3674,8 +3663,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_folders_project_page_id
     ON folders(project_page_id) WHERE project_page_id IS NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_pages_title_key ON pages(title_key);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_pages_daily_date
-    ON pages(daily_date) WHERE daily_date IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pages_active_updated
     ON pages(archived, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pages_title_prefix
@@ -3704,10 +3691,10 @@ CREATE TABLE IF NOT EXISTS blocks (
         REFERENCES blocks(page_id, id) ON DELETE CASCADE,
     CONSTRAINT blocks_created_event_fkey
         FOREIGN KEY (created_session_id, created_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
+        REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id),
     CONSTRAINT blocks_updated_event_fkey
         FOREIGN KEY (updated_session_id, updated_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL
+        REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id)
 );
 
 ALTER TABLE blocks ADD COLUMN IF NOT EXISTS page_id TEXT NOT NULL;
@@ -3745,11 +3732,11 @@ ALTER TABLE blocks ADD CONSTRAINT blocks_parent_same_page_fkey
 ALTER TABLE blocks DROP CONSTRAINT IF EXISTS blocks_created_event_fkey;
 ALTER TABLE blocks ADD CONSTRAINT blocks_created_event_fkey
     FOREIGN KEY (created_session_id, created_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (created_event_id);
 ALTER TABLE blocks DROP CONSTRAINT IF EXISTS blocks_updated_event_fkey;
 ALTER TABLE blocks ADD CONSTRAINT blocks_updated_event_fkey
     FOREIGN KEY (updated_session_id, updated_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (updated_event_id);
 
 CREATE INDEX IF NOT EXISTS idx_blocks_tree
     ON blocks(page_id, parent_id, position_key, id);
@@ -3798,7 +3785,6 @@ CREATE TABLE IF NOT EXISTS session_page_bindings (
     target_page_id         TEXT,
     target_block_id        TEXT,
     target_expected_version INTEGER,
-    daily_date             DATE NOT NULL,
     session_type           TEXT NOT NULL,
     legacy_folder_id       TEXT,
     page_state             TEXT NOT NULL DEFAULT 'pending'
@@ -3841,7 +3827,7 @@ CREATE TABLE IF NOT EXISTS block_operations (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT block_operations_actor_event_fkey
         FOREIGN KEY (actor_session_id, actor_event_id)
-        REFERENCES events(session_id, id) ON DELETE SET NULL,
+        REFERENCES events(session_id, id) ON DELETE SET NULL (actor_event_id),
     CONSTRAINT block_operations_user_actor_check
         CHECK (actor_kind <> 'user' OR actor_user_id IS NOT NULL),
     CONSTRAINT block_operations_version_check
@@ -3877,7 +3863,7 @@ ALTER TABLE block_operations ADD CONSTRAINT block_operations_actor_kind_check
 ALTER TABLE block_operations DROP CONSTRAINT IF EXISTS block_operations_actor_event_fkey;
 ALTER TABLE block_operations ADD CONSTRAINT block_operations_actor_event_fkey
     FOREIGN KEY (actor_session_id, actor_event_id)
-    REFERENCES events(session_id, id) ON DELETE SET NULL;
+    REFERENCES events(session_id, id) ON DELETE SET NULL (actor_event_id);
 ALTER TABLE block_operations DROP CONSTRAINT IF EXISTS block_operations_agent_actor_check;
 ALTER TABLE block_operations DROP CONSTRAINT IF EXISTS block_operations_user_actor_check;
 ALTER TABLE block_operations ADD CONSTRAINT block_operations_user_actor_check
@@ -4006,7 +3992,7 @@ CREATE INDEX IF NOT EXISTS idx_node_release_activation_receipts_manifest
 CREATE TABLE IF NOT EXISTS ui_events (
     event_id           UUID PRIMARY KEY,
     schema_version     TEXT NOT NULL,
-    user_email         TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
+    user_email         TEXT NOT NULL REFERENCES users(email) ON UPDATE CASCADE ON DELETE CASCADE,
     client_kind        TEXT NOT NULL CHECK (client_kind IN ('browser', 'soul-app')),
     install_id         TEXT NOT NULL CHECK (length(btrim(install_id)) > 0),
     client_session_key TEXT NOT NULL CHECK (length(btrim(client_session_key)) > 0),
@@ -4324,11 +4310,11 @@ CREATE TABLE IF NOT EXISTS recurring_node_presence (
 ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_created_session_id_fkey;
 ALTER TABLE folders ADD CONSTRAINT folders_created_session_id_fkey FOREIGN KEY (created_session_id) REFERENCES sessions(session_id) ON DELETE SET NULL;
 ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_created_event_fkey;
-ALTER TABLE folders ADD CONSTRAINT folders_created_event_fkey FOREIGN KEY (created_session_id, created_event_id) REFERENCES events(session_id,id) ON DELETE SET NULL;
+ALTER TABLE folders ADD CONSTRAINT folders_created_event_fkey FOREIGN KEY (created_session_id, created_event_id) REFERENCES events(session_id,id) ON DELETE SET NULL (created_event_id);
 ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_completed_session_id_fkey;
 ALTER TABLE folders ADD CONSTRAINT folders_completed_session_id_fkey FOREIGN KEY (completed_session_id) REFERENCES sessions(session_id) ON DELETE SET NULL;
 ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_completed_event_fkey;
-ALTER TABLE folders ADD CONSTRAINT folders_completed_event_fkey FOREIGN KEY (completed_session_id, completed_event_id) REFERENCES events(session_id,id) ON DELETE SET NULL;
+ALTER TABLE folders ADD CONSTRAINT folders_completed_event_fkey FOREIGN KEY (completed_session_id, completed_event_id) REFERENCES events(session_id,id) ON DELETE SET NULL (completed_event_id);
 
 -- Independent private R2 configurations; no environment fallback.
 INSERT INTO system_settings (setting_key, value, version, updated_by)
@@ -4336,40 +4322,6 @@ VALUES
   ('board_r2', '{"endpoint":"","bucket":"","accessKeyId":"","secretAccessKey":""}'::jsonb, 1, 'migration:r2-storage'),
   ('attachment_r2', '{"endpoint":"","bucket":"","accessKeyId":"","secretAccessKey":""}'::jsonb, 1, 'migration:r2-storage')
 ON CONFLICT (setting_key) DO NOTHING;
-
--- A deployed policy is inert until an administrator explicitly enables it.
-INSERT INTO system_settings(setting_key,value,updated_by)
-VALUES('card_orchestration','{"enabled":false,"candidates":[],"usageMaxAgeMs":300000,"sessionFolderId":null,"systemFolderParentId":null}'::jsonb,'migration')
-ON CONFLICT(setting_key) DO NOTHING;
-CREATE TABLE IF NOT EXISTS card_orchestration_state (
- id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK(id),
- last_decision_input_hash TEXT,
- state TEXT NOT NULL DEFAULT 'off', reason TEXT,
- provision_id TEXT, provision_request JSONB, resolved_folder_id TEXT,
- updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-INSERT INTO card_orchestration_state(id) VALUES(TRUE) ON CONFLICT(id) DO NOTHING;
-CREATE TABLE IF NOT EXISTS card_orchestration_runs (
- id TEXT PRIMARY KEY, policy_version INTEGER NOT NULL,
- input_hash TEXT NOT NULL, snapshot JSONB NOT NULL, input_context JSONB NOT NULL DEFAULT '{}',
- target JSONB NOT NULL, session_id TEXT NOT NULL UNIQUE,
- execution_token TEXT NOT NULL, execution_claimed BOOLEAN NOT NULL DEFAULT FALSE,
- lease_token TEXT NOT NULL, lease_expires_at TIMESTAMPTZ NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('reserved','judging','decided','completed','blocked','cancelled')),
- attempt INTEGER NOT NULL DEFAULT 1, retry_after TIMESTAMPTZ NOT NULL DEFAULT NOW(),
- decision JSONB, decision_event_id BIGINT, instructions_revision TEXT, reason TEXT,
- created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE UNIQUE INDEX IF NOT EXISTS card_orchestration_one_active ON card_orchestration_runs((TRUE)) WHERE state IN ('reserved','judging','decided');
-CREATE TABLE IF NOT EXISTS card_orchestration_dispatches (
- run_id TEXT NOT NULL REFERENCES card_orchestration_runs(id),card_id TEXT NOT NULL,
- session_id TEXT NOT NULL,node_id TEXT NOT NULL, input JSONB NOT NULL,
- launch_token TEXT NOT NULL,launch_accepted BOOLEAN NOT NULL DEFAULT FALSE,launch_deadline TIMESTAMPTZ NOT NULL DEFAULT NOW()+INTERVAL '2 minutes',
- state TEXT NOT NULL CHECK(state IN ('admitted','launching','running','rejected')),
- reason TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
- PRIMARY KEY(run_id,card_id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS card_orchestration_one_pending_worker ON card_orchestration_dispatches(session_id) WHERE state IN ('admitted','launching');
 
 CREATE TABLE IF NOT EXISTS card_execution_requests (
   id TEXT PRIMARY KEY,
@@ -4394,7 +4346,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_card_execution_pending ON card_execution_re
 
 CREATE TABLE IF NOT EXISTS external_agents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    owner_email TEXT NOT NULL REFERENCES users(email),
+    owner_email TEXT NOT NULL REFERENCES users(email) ON UPDATE CASCADE,
     name TEXT NOT NULL,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -4405,7 +4357,7 @@ CREATE TABLE IF NOT EXISTS external_agent_credentials (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     agent_id UUID NOT NULL REFERENCES external_agents(id),
     token_hash TEXT NOT NULL UNIQUE CHECK (token_hash ~ '^[a-f0-9]{64}$'),
-    created_by TEXT NOT NULL REFERENCES users(email),
+    created_by TEXT NOT NULL REFERENCES users(email) ON UPDATE CASCADE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_used_at TIMESTAMPTZ,
     revoked_at TIMESTAMPTZ
@@ -4435,6 +4387,8 @@ BEGIN
             CHECK (color IN ('yellow','pink','mint','blue','lavender'));
     END IF;
 END $$;
+
+ALTER TABLE cards ADD COLUMN IF NOT EXISTS snoozed_until TIMESTAMPTZ;
 
 -- Cards that are not archived get a permanent serial number shown as #412.
 -- Archived cards have no number until they are restored. Numbers are never reused.
@@ -4607,6 +4561,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_node_credentials_active_node
 
 -- Indexes for the ON DELETE SET NULL checks that run when a session or an event is deleted
 -- (migration 160). Kept at the end of the file so the pinned definition lines above stay put.
+CREATE INDEX IF NOT EXISTS idx_blocks_created_event
+    ON blocks (created_session_id, created_event_id) WHERE created_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_blocks_updated_event
+    ON blocks (updated_session_id, updated_event_id) WHERE updated_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pages_created_event
+    ON pages (created_session_id, created_event_id) WHERE created_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pages_updated_event
+    ON pages (updated_session_id, updated_event_id) WHERE updated_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_block_operations_actor_event
+    ON block_operations (actor_session_id, actor_event_id) WHERE actor_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_board_custom_views_created_event
+    ON board_custom_views (created_session_id, created_event_id) WHERE created_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_board_custom_views_updated_event
+    ON board_custom_views (updated_session_id, updated_event_id) WHERE updated_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_folders_created_event
+    ON folders (created_session_id, created_event_id) WHERE created_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_folders_completed_event
+    ON folders (completed_session_id, completed_event_id) WHERE completed_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_folder_operations_actor_session
     ON folder_operations(actor_session_id, actor_event_id)
     WHERE actor_session_id IS NOT NULL;
@@ -4629,7 +4601,7 @@ CREATE INDEX IF NOT EXISTS idx_events_failed_result
 CREATE TABLE IF NOT EXISTS external_access_grants (
     id UUID PRIMARY KEY,
     kind TEXT NOT NULL,
-    owner_email TEXT NOT NULL REFERENCES users(email),
+    owner_email TEXT NOT NULL REFERENCES users(email) ON UPDATE CASCADE,
     label TEXT NOT NULL,
     target_session_id TEXT NOT NULL,
     permissions TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
@@ -4641,6 +4613,7 @@ CREATE TABLE IF NOT EXISTS external_access_grants (
     revoked_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_used_at TIMESTAMPTZ,
+    reaction_rules JSONB,
     CONSTRAINT external_access_grants_kind_check
         CHECK (kind IN ('link', 'inbound_webhook')),
     CONSTRAINT external_access_grants_label_nonempty
@@ -4657,6 +4630,8 @@ CREATE TABLE IF NOT EXISTS external_access_grants (
         )
 );
 
+ALTER TABLE external_access_grants ADD COLUMN IF NOT EXISTS reaction_rules JSONB;
+
 CREATE INDEX IF NOT EXISTS idx_external_access_grants_owner
     ON external_access_grants (owner_email, created_at DESC);
 
@@ -4669,8 +4644,11 @@ CREATE TABLE IF NOT EXISTS external_input_receipts (
     payload JSONB NOT NULL,
     caller_info JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    filtered BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (grant_id, request_id)
 );
+
+ALTER TABLE external_input_receipts ADD COLUMN IF NOT EXISTS filtered BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS external_replies (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -4700,7 +4678,8 @@ CREATE TABLE IF NOT EXISTS webhook_subscriptions (
             'session.reply',
             'session.question',
             'session.failed',
-            'session.ended'
+            'session.ended',
+            'delivery.failed'
         ]::TEXT[]
     ),
     url                  TEXT NOT NULL,
@@ -4740,6 +4719,56 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending_next_attempt
     ON webhook_deliveries (next_attempt_at)
     WHERE state = 'pending';
+
+-- delivery.failed: a dead-lettered session delivery becomes a webhook delivery (migration 182).
+CREATE OR REPLACE FUNCTION session_delivery_failed_webhook()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    failed_event_id INTEGER := -(NEW.enqueue_sequence::INTEGER);
+BEGIN
+    INSERT INTO webhook_deliveries (
+        id, subscription_id, session_id, event_id, event_type, payload,
+        state, attempt_count, next_attempt_at, window_started_at, created_at
+    )
+    SELECT
+        gen_random_uuid(), subscription.id, NEW.target_session_id, failed_event_id, 'delivery.failed',
+        jsonb_build_object(
+            'id', subscription.id::TEXT || ':' || NEW.target_session_id || ':' || failed_event_id::TEXT,
+            'type', 'delivery.failed',
+            'timestamp', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'data', jsonb_build_object(
+                'delivery_id', NEW.delivery_id,
+                'source_session_id', NEW.source_session_id,
+                'target_session_id', NEW.target_session_id,
+                'source', NEW.source,
+                'state', NEW.state,
+                'aggregate_state', NEW.aggregate_state,
+                'reason', COALESCE(NEW.dead_letter_reason, NEW.last_error),
+                'failed_at', to_char(COALESCE(NEW.dead_lettered_at, NOW()) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+            )
+        ),
+        'pending', 0, NOW(), NOW(), NOW()
+    FROM webhook_subscriptions subscription
+    WHERE subscription.target_session_id = NEW.target_session_id
+      AND subscription.active
+      AND 'delivery.failed' = ANY(subscription.event_types)
+    ON CONFLICT (subscription_id, session_id, event_id) DO NOTHING;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS session_delivery_failed_webhook_trigger ON session_deliveries;
+CREATE TRIGGER session_delivery_failed_webhook_trigger
+AFTER UPDATE ON session_deliveries
+FOR EACH ROW
+WHEN (
+    NEW.aggregate_state = 'dead_letter'
+    AND OLD.aggregate_state IS DISTINCT FROM 'dead_letter'
+    AND NEW.target_session_id IS NOT NULL
+)
+EXECUTE FUNCTION session_delivery_failed_webhook();
 
 -- Persist conversation history projections so a cold load only reads new events.
 CREATE TABLE IF NOT EXISTS conversation_history_snapshots (
@@ -4849,3 +4878,386 @@ CREATE TABLE IF NOT EXISTS mcp_config_revisions (
 
 CREATE INDEX IF NOT EXISTS idx_mcp_config_revisions_target
     ON mcp_config_revisions (target, target_id, id DESC);
+ALTER TABLE cards ADD COLUMN IF NOT EXISTS outcome TEXT;
+
+CREATE TABLE IF NOT EXISTS card_links (
+    id TEXT PRIMARY KEY,
+    from_card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    to_card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    on_status TEXT NOT NULL CHECK (on_status IN ('review', 'done', 'cancelled', 'blocked')),
+    on_outcome TEXT CHECK (char_length(on_outcome) <= 24),
+    created_by_session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_card_links_from ON card_links(from_card_id);
+CREATE INDEX IF NOT EXISTS idx_card_links_to ON card_links(to_card_id);
+
+CREATE TABLE IF NOT EXISTS session_event_archives (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    part_seq INTEGER NOT NULL CHECK (part_seq >= 0),
+    backend_id TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    format_version SMALLINT NOT NULL CHECK (format_version > 0),
+    first_event_id INTEGER NOT NULL,
+    last_event_id INTEGER NOT NULL,
+    event_count INTEGER NOT NULL CHECK (event_count >= 0),
+    compressed_bytes BIGINT NOT NULL CHECK (compressed_bytes >= 0),
+    sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    state TEXT NOT NULL CHECK (state IN ('uploading', 'uploaded', 'committed', 'thawed')),
+    last_accessed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (first_event_id <= last_event_id),
+    PRIMARY KEY (session_id, part_seq)
+);
+
+CREATE TABLE IF NOT EXISTS archive_deletion_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    backend_id TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    part_seq INTEGER NOT NULL,
+    delete_after TIMESTAMPTZ NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_archive_deletion_outbox_delete_after
+    ON archive_deletion_outbox (delete_after);
+
+CREATE OR REPLACE FUNCTION enqueue_archive_object_deletion() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO archive_deletion_outbox (backend_id, object_key, session_id, part_seq, delete_after)
+    VALUES (OLD.backend_id, OLD.object_key, OLD.session_id, OLD.part_seq, NOW() + INTERVAL '7 days');
+    RETURN OLD;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS session_event_archives_enqueue_deletion ON session_event_archives;
+CREATE TRIGGER session_event_archives_enqueue_deletion
+    BEFORE DELETE ON session_event_archives
+    FOR EACH ROW EXECUTE FUNCTION enqueue_archive_object_deletion();
+CREATE TABLE IF NOT EXISTS archive_runs (
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('archive', 'verify')),
+    trigger TEXT NOT NULL CHECK (trigger IN ('schedule', 'api', 'cli')),
+    status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'skipped', 'failed', 'interrupted')),
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ,
+    summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_code TEXT,
+    error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_archive_runs_kind_started_at ON archive_runs (kind, started_at DESC);
+
+-- Phase 1 permissions
+CREATE TABLE IF NOT EXISTS roles (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    system_key TEXT UNIQUE,
+    migration_owner_user_id UUID UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+
+CREATE TABLE IF NOT EXISTS role_entries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    role_id UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('folder', 'folder_root')),
+    resource_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
+    level TEXT NOT NULL CHECK (level IN ('none', 'view', 'use', 'edit', 'manage')),
+    CHECK ((resource_kind = 'folder_root' AND resource_id IS NULL) OR (resource_kind = 'folder' AND resource_id IS NOT NULL)));
+
+CREATE TABLE IF NOT EXISTS groups (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id UUID NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'directory')),
+    PRIMARY KEY (group_id, user_id));
+
+CREATE TABLE IF NOT EXISTS role_assignments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    role_id UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+    principal_id UUID NOT NULL,
+    UNIQUE (role_id, principal_kind, principal_id));
+CREATE UNIQUE INDEX IF NOT EXISTS role_root ON role_entries(role_id) WHERE resource_kind='folder_root';
+CREATE UNIQUE INDEX IF NOT EXISTS role_folder ON role_entries(role_id,resource_id) WHERE resource_kind='folder';
+
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS created_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS created_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE cards ADD COLUMN IF NOT EXISTS created_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE markdown_documents ADD COLUMN IF NOT EXISTS created_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE board_items ADD COLUMN IF NOT EXISTS created_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE recurring_jobs ADD COLUMN IF NOT EXISTS owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE webhook_subscriptions ADD COLUMN IF NOT EXISTS owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE external_agents ADD COLUMN IF NOT EXISTS owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+ALTER TABLE external_access_grants ADD COLUMN IF NOT EXISTS owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT;
+
+INSERT INTO roles(name,system_key) VALUES ('admin','admin'),('default_users','default_users')
+ON CONFLICT (system_key) DO NOTHING;
+INSERT INTO role_entries(role_id,resource_kind,level)
+SELECT id,'folder_root','manage' FROM roles WHERE system_key='default_users'
+ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS ldap_config (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    config JSONB NOT NULL);
+
+CREATE TABLE IF NOT EXISTS directory_group_mappings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('ldap','oidc')),
+    issuer TEXT NOT NULL,
+    external_group TEXT NOT NULL,
+    group_id UUID NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    UNIQUE(source_kind, issuer, external_group, group_id));
+
+CREATE TABLE IF NOT EXISTS directory_matches (
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mapping_id UUID NOT NULL REFERENCES directory_group_mappings(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, mapping_id));
+
+-- Non-interactive creation may have only a calling session or predecessor.
+CREATE OR REPLACE FUNCTION creation_owner(actor_email TEXT, caller TEXT, predecessor TEXT DEFAULT NULL)
+RETURNS UUID LANGUAGE sql STABLE AS $$
+  SELECT COALESCE(
+    (SELECT user_id FROM user_email_aliases WHERE email=lower(btrim(actor_email))),
+    (SELECT id FROM users WHERE email=lower(btrim(actor_email))),
+    (SELECT created_by_user_id FROM sessions WHERE session_id=caller),
+    (SELECT created_by_user_id FROM sessions WHERE session_id=predecessor),
+    (SELECT id FROM users WHERE is_admin ORDER BY created_at,id LIMIT 1)
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION session_register(
+    p_session_id        TEXT,
+    p_node_id           TEXT,
+    p_agent_id          TEXT,
+    p_claude_session_id TEXT,
+    p_session_type      TEXT,
+    p_prompt            TEXT,
+    p_client_id         TEXT,
+    p_status            TEXT,
+    p_created_at        TIMESTAMPTZ,
+    p_updated_at        TIMESTAMPTZ,
+    p_caller_session_id TEXT DEFAULT NULL,
+    p_notify_completion BOOLEAN DEFAULT TRUE
+) RETURNS void LANGUAGE sql AS $$
+    INSERT INTO sessions (
+        session_id, node_id, agent_id, claude_session_id,
+        session_type, prompt, client_id, status,
+        created_at, updated_at, caller_session_id, notify_completion, created_by_user_id
+    ) VALUES (
+        p_session_id, p_node_id, p_agent_id, p_claude_session_id,
+        p_session_type, p_prompt, p_client_id, p_status,
+        p_created_at, p_updated_at, p_caller_session_id, COALESCE(p_notify_completion, TRUE), creation_owner(NULL,p_caller_session_id)
+    );
+$$;
+DROP FUNCTION IF EXISTS session_register_with_model_preset(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TEXT, BOOLEAN, BOOLEAN, TEXT, TEXT, TEXT, TEXT, TEXT);
+
+CREATE OR REPLACE FUNCTION session_register_with_model_preset(
+    p_session_id             TEXT,
+    p_node_id                TEXT,
+    p_agent_id               TEXT,
+    p_claude_session_id      TEXT,
+    p_session_type           TEXT,
+    p_prompt                 TEXT,
+    p_client_id              TEXT,
+    p_status                 TEXT,
+    p_created_at             TIMESTAMPTZ,
+    p_updated_at             TIMESTAMPTZ,
+    p_caller_session_id      TEXT,
+    p_notify_completion      BOOLEAN,
+    p_review_required        BOOLEAN,
+    p_review_state           TEXT,
+    p_predecessor_session_id TEXT,
+    p_model_preset           TEXT,
+    p_model                  TEXT,
+    -- Appended last, with a default, so pre-existing 17-argument callers keep
+    -- working during a rolling deploy.
+    p_reasoning_effort       TEXT DEFAULT NULL,
+    p_actor_email            TEXT DEFAULT NULL
+) RETURNS void LANGUAGE sql AS $$
+    INSERT INTO sessions (
+        session_id, node_id, agent_id, claude_session_id,
+        session_type, prompt, client_id, status,
+        created_at, updated_at, caller_session_id, notify_completion,
+        review_required, review_state, predecessor_session_id,
+        model_preset, model, reasoning_effort, created_by_user_id
+    ) VALUES (
+        p_session_id, p_node_id, p_agent_id, p_claude_session_id,
+        p_session_type, p_prompt, p_client_id, p_status,
+        p_created_at, p_updated_at, p_caller_session_id,
+        COALESCE(p_notify_completion, TRUE),
+        COALESCE(p_review_required, FALSE),
+        COALESCE(p_review_state, 'not_required'),
+        p_predecessor_session_id, p_model_preset, p_model, p_reasoning_effort,
+        creation_owner(p_actor_email,p_caller_session_id,p_predecessor_session_id)
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION folder_create(
+    p_id         TEXT,
+    p_name       TEXT,
+    p_sort_order INTEGER DEFAULT 0,
+    p_parent_folder_id TEXT DEFAULT NULL
+) RETURNS void LANGUAGE sql AS $$
+    INSERT INTO folders (id, name, sort_order, parent_folder_id, created_by_user_id)
+    VALUES (p_id, p_name, p_sort_order, p_parent_folder_id, creation_owner(NULL,NULL));
+$$;
+
+CREATE OR REPLACE FUNCTION board_seed_items(p_folder_id TEXT)
+RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF NULLIF(BTRIM(p_folder_id), '') IS NULL THEN
+        RAISE EXCEPTION 'board container id must not be empty';
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(hashtext('soulstream:board_items')::bigint);
+
+    -- Reconcile primary membership against the folder owner.
+    DELETE FROM board_items bi
+    WHERE bi.item_type = 'session'
+      AND bi.folder_id = p_folder_id
+      AND (
+          NOT EXISTS (
+              SELECT 1 FROM sessions s
+              WHERE s.session_id = bi.item_id
+          )
+          OR (
+              bi.membership_kind = 'primary'
+              AND NOT EXISTS (
+                  SELECT 1 FROM sessions s
+                  WHERE s.session_id = bi.item_id
+                    AND s.folder_id = bi.folder_id
+              )
+          )
+      );
+
+    DELETE FROM board_items bi
+    WHERE bi.item_type = 'subfolder' AND bi.membership_kind = 'primary'
+      AND bi.folder_id = p_folder_id
+      AND NOT EXISTS (
+          SELECT 1 FROM folders f
+          WHERE f.id = bi.item_id
+            AND f.parent_folder_id = bi.folder_id
+      );
+
+    DELETE FROM board_items bi
+    WHERE bi.item_type = 'markdown'
+      AND bi.folder_id = p_folder_id
+      AND NOT EXISTS (
+          SELECT 1 FROM markdown_documents d
+          WHERE d.id = bi.item_id
+      );
+
+    DELETE FROM board_items bi
+    WHERE bi.item_type = 'asset'
+      AND bi.folder_id = p_folder_id
+      AND NOT EXISTS (
+          SELECT 1 FROM file_assets fa
+          WHERE fa.id = bi.item_id
+      );
+
+    DELETE FROM board_items bi
+    WHERE bi.item_type = 'custom_view'
+      AND bi.folder_id = p_folder_id
+      AND NOT EXISTS (
+          SELECT 1 FROM board_custom_views cv
+          WHERE cv.id = bi.item_id
+      );
+
+    WITH candidates AS (
+        SELECT
+            s.folder_id AS folder_id, s.created_by_user_id,
+            'session'::TEXT AS item_type,
+            s.session_id AS item_id,
+            ('session:' || s.session_id)::TEXT AS board_item_id,
+            COALESCE(
+                CASE
+                    WHEN s.last_message ? 'timestamp' AND s.last_message->>'timestamp' <> ''
+                    THEN (s.last_message->>'timestamp')::TIMESTAMPTZ
+                    ELSE NULL
+                END,
+                s.updated_at,
+                s.created_at,
+                NOW()
+            ) AS activity_at,
+            s.session_id AS tie_breaker
+        FROM sessions s
+        WHERE s.folder_id = p_folder_id
+          AND NOT EXISTS (
+              SELECT 1 FROM board_items existing_primary
+              WHERE existing_primary.item_type = 'session'
+                AND existing_primary.item_id = s.session_id
+                AND existing_primary.membership_kind = 'primary'
+          )
+        UNION ALL
+        SELECT
+            f.parent_folder_id AS folder_id, f.created_by_user_id,
+            'subfolder'::TEXT AS item_type,
+            f.id AS item_id,
+            ('subfolder:' || f.id)::TEXT AS board_item_id,
+            COALESCE(f.created_at, NOW()) AS activity_at,
+            f.name AS tie_breaker
+        FROM folders f
+        WHERE f.parent_folder_id = p_folder_id AND f.archived = FALSE
+    ),
+    numbered AS (
+        SELECT
+            *,
+            ROW_NUMBER() OVER (
+                PARTITION BY folder_id
+                ORDER BY activity_at DESC, item_type ASC, tie_breaker ASC
+            ) - 1 AS item_index
+        FROM candidates
+    )
+    INSERT INTO board_items (
+        id,
+        folder_id,
+        membership_kind,
+        item_type,
+        item_id,
+        x,
+        y,
+        metadata, created_by_user_id
+    )
+    SELECT
+        board_item_id,
+        folder_id,
+        'primary'::TEXT,
+        item_type,
+        item_id,
+        ((item_index % 4) * 280)::DOUBLE PRECISION,
+        (FLOOR(item_index / 4) * 160)::DOUBLE PRECISION,
+        '{}'::jsonb, created_by_user_id
+    FROM numbered
+    ON CONFLICT DO NOTHING;
+END;
+$$;
+
+-- Keep the protected Admin assignment consistent with existing admin controls
+-- and the installation owner's first login.
+CREATE OR REPLACE FUNCTION sync_admin_assignment() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.is_admin THEN
+    INSERT INTO role_assignments(role_id,principal_kind,principal_id)
+      SELECT id,'user',NEW.id FROM roles WHERE system_key='admin'
+      ON CONFLICT DO NOTHING;
+  ELSE
+    DELETE FROM role_assignments a USING roles r
+      WHERE r.id=a.role_id AND r.system_key='admin' AND a.principal_kind='user' AND a.principal_id=NEW.id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER sync_admin_assignment AFTER INSERT OR UPDATE OF is_admin ON users
+FOR EACH ROW EXECUTE FUNCTION sync_admin_assignment();

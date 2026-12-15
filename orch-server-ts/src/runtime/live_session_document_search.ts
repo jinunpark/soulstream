@@ -27,13 +27,15 @@ type SessionSummarySourceRow = SessionSummaryEvent & { readonly session_id: stri
 const DOCUMENT_INDEX_INITIALIZATION_TIMEOUT_MS = 60_000;
 
 export class LiveSessionDocumentSearch {
-  readonly index = new SessionDocumentSearchIndex();
+  readonly index: SessionDocumentSearchIndex;
   private initialized = false;
   private watermarkMs = 0;
   private refreshPromise: Promise<number> | undefined;
   private initializationPromise: Promise<void> | undefined;
 
-  constructor(private readonly connectionFactory: LiveSearchDbConnectionFactory) {}
+  constructor(private readonly connectionFactory: LiveSearchDbConnectionFactory, systemTimezone?: () => string) {
+    this.index = new SessionDocumentSearchIndex(systemTimezone);
+  }
 
   get isInitialized(): boolean {
     return this.initialized;
@@ -299,7 +301,7 @@ export async function loadSessionDocumentCandidateRows(input: {
     JOIN sessions session ON session.session_id = requested.session_id
 ${input.sql.unsafe(SESSION_LINK_JOINS_SQL)}
     WHERE COALESCE(session.session_type, '') <> 'llm'
-      AND (${allowedFolders}::text[] IS NULL OR session.folder_id = ANY(${allowedFolders}::text[]))
+      AND (${allowedFolders}::text[] IS NULL OR COALESCE(session.folder_id,'') = ANY(${allowedFolders}::text[]))
       AND (${filters?.node_id ?? null}::text IS NULL OR session.node_id = ${filters?.node_id ?? null}::text)
       AND (${statuses}::text[] IS NULL OR session.status = ANY(${statuses}::text[]))
       AND (${filters?.updated_after ?? null}::timestamptz IS NULL

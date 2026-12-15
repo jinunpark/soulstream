@@ -1,5 +1,8 @@
 import type { Logger } from "pino";
-import { readModelPresetFallbackPolicy } from "@soulstream/wire-schema/model-preset-fallbacks";
+import {
+  SESSION_MODEL_FALLBACK_REASON,
+  readModelPresetFallbackPolicy,
+} from "@soulstream/wire-schema/model-preset-fallbacks";
 import type { AgentProfile } from "@soulstream/agent-profile-contract";
 import type { ModelCatalog } from "../model_catalog.js";
 import type { EventPersistence } from "../db/event_persistence.js";
@@ -11,6 +14,7 @@ import { effectiveTaskBackend } from "./task_model_preset.js";
 import { isRuntimeFollowup, sortInterventionsByPriority } from "./task_intervention_queue.js";
 import { buildModelBackendMetadataEntry, buildPersistentGenerationMetadataEntry } from "./task_metadata.js";
 import { resolveGenerationState } from "./persistent_generation_state.js";
+import { ANTIGRAVITY_LEGACY_RESUME } from "./antigravity_default_conversation.js";
 
 import type {
   ActiveGenerationRollover,
@@ -61,8 +65,8 @@ export function beginGenerationRolloverIfPending(
   if (pending.applyingFrom === undefined) {
     const firstIntervention = sortInterventionsByPriority(task.interventionQueue)[0];
     if (
-      !(task.persistent === true || readModelPresetFallbackPolicy(task.metadata) !== null)
-      || task.runnerRetainedForDetachedWork === true
+      !(task.persistent === true || readModelPresetFallbackPolicy(task.metadata) !== null || pending.reason === ANTIGRAVITY_LEGACY_RESUME)
+      || (task.runnerRetainedForDetachedWork === true && pending.reason !== SESSION_MODEL_FALLBACK_REASON)
       || task.interventionQueue.length === 0
       || (firstIntervention !== undefined && isRuntimeFollowup(firstIntervention))
       || !task.codexThreadId
@@ -111,6 +115,11 @@ export function beginGenerationRolloverIfPending(
       active.previousModelPreset = pending.previousModelPreset;
       active.previousBackend = pending.previousBackend;
     }
+  }
+
+  if (pending.reason === ANTIGRAVITY_LEGACY_RESUME && !pending.targetModelPreset) {
+    task.modelPresetBackend = effectiveTaskBackend(task, agent);
+    return active;
   }
 
   if (!modelCatalog) {

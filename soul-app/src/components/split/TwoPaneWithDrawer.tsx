@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   Animated,
   Easing,
+  Platform,
   StyleSheet,
   TouchableWithoutFeedback,
   View,
   useWindowDimensions,
+  type ViewStyle,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useUIStore } from '../../store/uiStore';
@@ -19,6 +22,8 @@ import { SplitPanelSurface } from './SplitPanelSurface';
 import { TabletSafeAreaFrame } from './TabletSafeAreaFrame';
 import { TabletSessionFeedPane } from './TabletSessionFeedPane';
 import { TabletHomeComposerHost } from './TabletHomeComposerHost';
+import { SearchDesk } from '../search/SearchDesk';
+import { restoreSearchDeskFocus } from '../../lib/searchDeskFocus';
 import { clampTwoPaneMiddleDrag, PANE_SPECS, resolveTwoPaneMiddleWidth } from './paneWidths';
 import { DUO_RAIL_END_INSET, DUO_SIDE_BAND_WIDTH, DUO_TOP_BAND_STATUS_CENTER_Y, DUO_TOP_BAND_STATUS_RESERVE, getDuoRailTopOffset, splitDuoRailBackAction, useDuoSideBand, useDuoTopBand } from '../../navigation/duoSideBand';
 import { DuoTopBandMainContext } from '../../navigation/tabContract';
@@ -35,7 +40,7 @@ import { useOptionalPersistentSessionHost } from '../../navigation/PersistentSes
 import { ROOT_SECTION_CONFIG } from '../../navigation/rootSectionConfig';
 import { duoRailLayout } from '../../navigation/duoRailLayout';
 
-const DRAWER_WIDTH = 280;
+const DRAWER_WIDTH = PANE_SPECS.folder.default;
 const FEED_DRAWER_WIDTH = 360;
 const DRAWER_SHADOW_MARGIN = 24;
 const ANIM_MS = 240;
@@ -60,6 +65,7 @@ const ANIM_MS = 240;
  * 상단/우측 띠의 단추로 여닫는 슬라이드 오버레이가 된다.
  */
 export function TwoPaneWithDrawer() {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t), [t]);
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
@@ -95,6 +101,7 @@ export function TwoPaneWithDrawer() {
   const persistentHost = useOptionalPersistentSessionHost();
   const cardDisplay = useCardDisplay(activeSection.kind === 'project' ? activeSection.folderId : undefined);
   const searchActive = useSearchStore(state => state.tabletActive);
+  const deskActive = searchActive && !duoBand;
   // 회전·폴드 직후에는 이전 프레임의 측정값이 남아 pane 폭이 한 번 튄다.
   // 화면 폭·안전 영역이 바뀌면 무효가 되는 key와 함께 보관한다.
   const layoutKey = `${screenWidth}:${insets.left}:${insets.right}`;
@@ -139,6 +146,12 @@ export function TwoPaneWithDrawer() {
     setDrawerOpen(false);
     setFeedOpen(false);
   }, [activeSection]);
+
+  useEffect(() => {
+    if (!deskActive) return;
+    setDrawerOpen(false);
+    setFeedOpen(false);
+  }, [deskActive]);
 
   useEffect(() => {
     if (folderOverlayVisible || settingsVisible || cardBoardExpanded) {
@@ -203,34 +216,35 @@ export function TwoPaneWithDrawer() {
 
   const rootScreen: PhoneRailAction[] = showRootNavigation ? [
     ...(board ? [
-      { id: 'create', label: '드래프트 카드 추가', icon: 'add-outline' as const, onPress: () => mainRef.current?.openCreate() },
-      { id: 'completed', label: '완료·취소 숨김', menuLabel: cardDisplay.includeCompleted ? '완료 카드 숨기기' : '완료 카드 보이기',
+      { id: 'create', label: translate('app-shell:phoneCardHome.addDraftCard'), icon: 'add-outline' as const, onPress: () => mainRef.current?.openCreate() },
+      { id: 'completed', label: translate('cards:hideCompletedAndCancelled'), menuLabel: translate(cardDisplay.includeCompleted ? 'app-shell:phoneCardHome.hideCompletedCards' : 'app-shell:phoneCardHome.showCompletedCards'),
         icon: cardDisplay.includeCompleted ? 'eye-outline' as const : 'eye-off-outline' as const,
         selected: !cardDisplay.includeCompleted, onPress: () => cardDisplay.onChange(!cardDisplay.includeCompleted) },
-      { id: 'expand', label: '보드 확대', icon: 'expand-outline' as const, onPress: () => mainRef.current?.openExpanded() },
+      { id: 'expand', label: translate('cards:expandBoard'), icon: 'expand-outline' as const, onPress: () => mainRef.current?.openExpanded() },
     ] : []),
-    { id: 'search', label: searchActive ? '검색 닫기' : '세션 검색', icon: 'search-outline', selected: searchActive,
+    { id: 'search', label: translate(searchActive ? 'app-shell:tabletSearch.close' : 'sessions:sessionSearch'), icon: 'search-outline', selected: searchActive,
       onPress: () => {
         if (searchActive) {
           useSearchStore.getState().closeTabletSearch();
+          restoreSearchDeskFocus();
         } else {
           setDrawerOpen(false);
           useSearchStore.getState().openTabletSearch();
         }
       } },
-    ...(activeSection.kind === 'project' ? [{ id: 'view', kind: 'view' as const, label: board ? '기존 보기' : '카드 보드',
+    ...(activeSection.kind === 'project' ? [{ id: 'view', kind: 'view' as const, label: translate(board ? 'app-shell:tabletCardView.existing' : 'app-shell:tabletCardView.board'),
       icon: board ? 'list-outline' as const : 'grid-outline' as const,
       onPress: () => useUIStore.getState().setMainPaneView(activeSection.folderId, board ? 'existing' : 'board') }] : []),
   ] : [];
   const feedSelected = feedOpen && !searchActive;
   const rootNav: PhoneRailAction[] = showRootNavigation ? [
-    ...(persistentHost && navigation ? [{ id: 'pas', kind: 'nav' as const, label: '영구 세션 열기', icon: 'person-circle-outline' as const,
+    ...(persistentHost && navigation ? [{ id: 'pas', kind: 'nav' as const, label: translate('persistent:session.open'), icon: 'person-circle-outline' as const,
       onPress: () => { void persistentHost.requestEntry(() => navigation.navigate('PersistentSession' as never)); } }] : []),
-    { id: 'drawer', kind: 'nav', label: drawerOpen ? '폴더 닫기' : ROOT_SECTION_CONFIG.FolderTab.title,
-      menuLabel: drawerOpen ? '폴더 닫기' : '폴더 열기', icon: ROOT_SECTION_CONFIG.FolderTab.icon,
+    { id: 'drawer', kind: 'nav', label: drawerOpen ? translate('app-planner:split.closeFolders') : ROOT_SECTION_CONFIG.FolderTab.title,
+      menuLabel: translate(drawerOpen ? 'app-planner:split.closeFolders' : 'app-planner:split.openFolders'), icon: ROOT_SECTION_CONFIG.FolderTab.icon,
       selected: drawerOpen, onPress: toggleDrawer },
-    { id: 'feed', kind: 'nav', label: feedSelected ? '피드 닫기' : ROOT_SECTION_CONFIG.FeedTab.title,
-      menuLabel: feedSelected ? '피드 닫기' : '피드 열기', icon: ROOT_SECTION_CONFIG.FeedTab.icon,
+    { id: 'feed', kind: 'nav', label: feedSelected ? translate('app-planner:split.closeFeed') : ROOT_SECTION_CONFIG.FeedTab.title,
+      menuLabel: translate(feedSelected ? 'app-planner:split.closeFeed' : 'app-planner:split.openFeed'), icon: ROOT_SECTION_CONFIG.FeedTab.icon,
       selected: feedSelected, onPress: toggleFeed },
     { id: 'settings', kind: 'settings', label: ROOT_SECTION_CONFIG.SettingsTab.title, icon: ROOT_SECTION_CONFIG.SettingsTab.icon,
       onPress: () => useUIStore.getState().openSettings() },
@@ -275,32 +289,51 @@ export function TwoPaneWithDrawer() {
             key: layoutKey,
           })}
         >
-          <SplitPanelSurface testID="split-panel-main" style={[styles.pane, duoBand ? { flex: 1 } : { width: resolvedMiddleWidth }]}>
-            <MainListPane
-              ref={mainRef}
-              onMenuPress={toggleDrawer}
-              showSearch
-              paneWidth={duoBand ? rowWidth : resolvedMiddleWidth}
-            />
-          </SplitPanelSurface>
-          {!duoBand ? (
-            <>
-              <Splitter
-                initialWidth={resolvedMiddleWidth}
-                onWidthChange={(width) => setPaneMiddleWidthTwoPane(clampTwoPaneMiddleDrag(width, {
-                  rowWidth,
-                  panelGap: t.tabletShell.panelGap,
-                }))}
+          <View
+            testID="search-desk-origin"
+            pointerEvents={deskActive ? 'none' : 'auto'}
+            accessibilityElementsHidden={deskActive}
+            importantForAccessibility={deskActive ? 'no-hide-descendants' : 'auto'}
+            style={deskActive
+              ? [StyleSheet.absoluteFill, styles.content, styles.hiddenContent]
+              : styles.content}
+          >
+            <SplitPanelSurface testID="split-panel-main" style={[styles.pane, duoBand ? { flex: 1 } : { width: resolvedMiddleWidth }]}>
+              <MainListPane
+                ref={mainRef}
+                onMenuPress={toggleDrawer}
+                showSearch
+                paneWidth={duoBand ? rowWidth : resolvedMiddleWidth}
               />
-              <SplitPanelSurface testID="split-panel-session" style={[styles.pane, { flex: 1 }]}>
-                <TabletSessionFeedPane />
-              </SplitPanelSurface>
-            </>
-          ) : null}
+            </SplitPanelSurface>
+            {!duoBand ? (
+              <>
+                <Splitter
+                  initialWidth={resolvedMiddleWidth}
+                  onWidthChange={(width) => setPaneMiddleWidthTwoPane(clampTwoPaneMiddleDrag(width, {
+                    rowWidth,
+                    panelGap: t.tabletShell.panelGap,
+                  }))}
+                />
+                <SplitPanelSurface testID="split-panel-session" style={[styles.pane, { flex: 1 }]}>
+                  <TabletSessionFeedPane />
+                </SplitPanelSurface>
+              </>
+            ) : null}
+          </View>
+          {deskActive ? <SearchDesk rowWidth={rowWidth} /> : null}
         </View>
         </DuoTopBandMainContext.Provider>
 
-        <TabletHomeComposerHost />
+        <View
+          testID="search-desk-composer"
+          pointerEvents={deskActive ? 'none' : 'box-none'}
+          accessibilityElementsHidden={deskActive}
+          importantForAccessibility={deskActive ? 'no-hide-descendants' : 'auto'}
+          style={[StyleSheet.absoluteFill, deskActive ? styles.hiddenContent : null]}
+        >
+          <TabletHomeComposerHost />
+        </View>
         {/* 서랍 오버레이 — 닫힌 서랍과 그림자가 바깥 여백으로 비치지 않게 클리핑한다. */}
         <View pointerEvents="box-none" style={styles.overlayClip}>
           <Animated.View
@@ -362,7 +395,7 @@ export function TwoPaneWithDrawer() {
       </TabletSafeAreaFrame>
     </SafeAreaView>
     {screenFocused && topBandMain && showRootNavigation && !cardBoardExpanded && !settingsVisible ? <View
-      testID="duo-top-band" accessibilityRole="toolbar" accessibilityLabel="메인 도구" pointerEvents="box-none"
+      testID="duo-top-band" accessibilityRole="toolbar" accessibilityLabel={translate('app-planner:split.mainTools')} pointerEvents="box-none"
       style={{ position: 'absolute', top: DUO_TOP_BAND_STATUS_CENTER_Y - RAIL_CAPSULE_WIDTH / 2,
         left: insets.left + t.tabletShell.outerInset, flexDirection: 'row', gap: t.uiSpacing.sm }}>
       {layout.nav.length ? <RailCapsule direction="row" testID="duo-top-band-navigation-capsule">
@@ -411,6 +444,10 @@ function makeStyles(t: DesignTokens) {
       zIndex: 0,
     },
     pane: { height: '100%' },
+    content: { flex: 1, flexDirection: 'row' },
+    hiddenContent: Platform.OS === 'web'
+      ? ({ visibility: 'hidden' } as ViewStyle)
+      : ({ opacity: 0 } as ViewStyle),
     overlayClip: {
       ...StyleSheet.absoluteFill,
       overflow: 'hidden',

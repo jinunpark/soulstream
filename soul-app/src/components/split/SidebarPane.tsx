@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next';
 import {
   useCallback,
   useEffect,
@@ -7,6 +8,7 @@ import {
 } from 'react';
 import {
   FlatList,
+  RefreshControl,
   StyleSheet,
   Text,
   TextInput,
@@ -17,7 +19,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { createApiClient } from '../../api/client';
 import { StarredFolderList } from '../planner/StarredFolderList';
-import { usePlannerDailyHistory } from '../../hooks/usePlannerReads';
+import { FrameLoading } from '../FrameLoading';
 import { usePlannerStarred } from '../../hooks/usePlannerStarred';
 import { buildPlannerProjectTreeRows } from '../../lib/planner-project-tree';
 import { openStarredPageWorkspace } from '../../lib/planner-folder-workspace';
@@ -33,12 +35,15 @@ import { AppGlassPressable } from '../AppGlassCard';
 import { usePlannerActions } from '../../hooks/usePlannerActions';
 import { usePlannerContextMenus } from '../../hooks/usePlannerContextMenus';
 import {
-  promptText,
+  buildProjectManagementActions,
   reportPlannerError,
-  showProjectManagement,
 } from '../planner/projectManagement';
+import { showAppContextMenu } from '../menus/AppContextMenu';
+import { NewFolderSheet } from '../planner/NewFolderSheet';
+import { useFolderSettingsActions } from '../planner/folderSettingsActions';
 import { SettingsModal } from '../settings/SettingsModal';
 import { ProjectTreeSheet } from '../planner/ProjectTreeSheet';
+import { GroupedGlassSheet } from '../planner/GroupedGlassSheet';
 import { TabletPaneHeader } from './TabletPaneHeader';
 import { resolveTabletBottomSafeAreaPadding } from './tabletShellInsets';
 import { SessionSearchField } from '../search/SessionSearchField';
@@ -59,6 +64,7 @@ export function SidebarPane({
   active = true,
   showSearch = false,
 }: Props) {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t), [t]);
   const insets = useSafeAreaInsets();
@@ -72,15 +78,19 @@ export function SidebarPane({
   const serverUrl = useSettingsStore((state) => state.serverUrl);
   const api = useMemo(() => serverUrl ? createApiClient(serverUrl) : null, [serverUrl]);
   const starred = usePlannerStarred(api, active);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const handlePullRefresh = useCallback(async () => {
+    if (pullRefreshing) return;
+    setPullRefreshing(true);
+    try { await starred.refresh(); }
+    finally { setPullRefreshing(false); }
+  }, [pullRefreshing, starred.refresh]);
   const today = useUIStore((state) => state.todayDate);
-  const dailyHistory = usePlannerDailyHistory(api, today, active);
   const actions = usePlannerActions(api);
   const menus = usePlannerContextMenus(api);
+  const folderSettingsActions = useFolderSettingsActions(api);
+  const [newFolderParent, setNewFolderParent] = useState<string | null | undefined>(undefined);
   const [starredDragging, setStarredDragging] = useState(false);
-  const dailyDates = useMemo(
-    () => Array.from(new Set([today, ...dailyHistory.dates])),
-    [dailyHistory.dates, today],
-  );
   const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(new Set());
   const treeRows = useMemo(
     () => buildPlannerProjectTreeRows(folders, expandedFolderIds),
@@ -117,157 +127,137 @@ export function SidebarPane({
     try {
       await starred.moveFolderOrder(sourcePageId, beforePageId);
     } catch (cause) {
-      reportPlannerError('작업을 완료하지 못했습니다.')(cause);
+      reportPlannerError(translate('app-shell:starredFoldersScreen.couldntCompleteTheAction'))(cause);
     }
-  }, [starred.moveFolderOrder]);
-
-  const isActive = (section: ActiveSection) => {
-    if (section.kind !== activeSection.kind) return false;
-    if (section.kind === 'daily' && activeSection.kind === 'daily') {
-      return section.date === activeSection.date;
-    }
-    if (section.kind === 'project' && activeSection.kind === 'project') {
-      return section.projectPageId === activeSection.projectPageId;
-    }
-    return true;
-  };
+  }, [starred.moveFolderOrder, translate]);
 
   return (
     <>
     <View
       style={[styles.container, topInsetPadding && { paddingTop: insets.top }]}
     >
-      <TabletPaneHeader testID="tablet-sidebar-header">
-        <SidebarSectionTitle
-          testID="sidebar-section-daily"
-          section="DailyTab"
-          styles={styles}
-          t={t}
-        />
-      </TabletPaneHeader>
       {showSearch ? (
-        <View style={styles.searchField}>
-          <SessionSearchField
-            ref={searchInputRef}
-            value={searchQuery}
-            autoFocus={false}
-            onFocus={useSearchStore.getState().openTabletSearch}
-            onChangeText={(query) => {
-              useSearchStore.getState().openTabletSearch();
-              useSearchStore.getState().setQuery(query);
-            }}
-          />
-        </View>
+        <TabletPaneHeader testID="tablet-sidebar-header">
+          <View style={styles.searchField}>
+            <SessionSearchField
+              ref={searchInputRef}
+              compact
+              value={searchQuery}
+              autoFocus={false}
+              onFocus={useSearchStore.getState().openTabletSearch}
+              onChangeText={(query) => {
+                useSearchStore.getState().openTabletSearch();
+                useSearchStore.getState().setQuery(query);
+              }}
+            />
+          </View>
+        </TabletPaneHeader>
       ) : null}
-      <FlatList
-        testID="sidebar-main-list"
-        contentContainerStyle={{ paddingBottom: 0 }}
-        style={styles.list}
-        scrollEnabled={!starredDragging && !starred.reordering}
-        data={treeRows.length > 0 ? ['project-tree'] : []}
-        keyExtractor={(item) => item}
-        renderItem={() => (
-          <ProjectTreeSheet
-            rows={treeRows}
-            activeProjectPageId={activeSection.kind === 'project'
-              ? activeSection.projectPageId
-              : null}
-            onToggle={(folderId) => setExpandedFolderIds((current) => {
-              const next = new Set(current);
-              if (next.has(folderId)) next.delete(folderId);
-              else next.add(folderId);
-              return next;
-            })}
-            onOpen={(folder, projectPageId) => select({
-              kind: 'project',
-              folderId: folder.id,
-              projectPageId,
-            })}
-            onLongPress={(folder, projectPageId) => menus.openProjectMenu({
-              folder,
-              projectPageId,
-              onOpen: () => select({ kind: 'project', folderId: folder.id, projectPageId }),
-              onCreateFolder: () => promptText('새 폴더', '폴더 이름', (title) => {
-                void actions.createFolder({
-                  title,
-                  folderId: folder.id,
-                  projectPageId,
-                  dailyDate: today,
-                }).catch(reportPlannerError('폴더를 만들지 못했습니다.'));
-              }),
-            })}
-            onManage={(folder) => showProjectManagement(folder, actions)}
-          />
-        )}
-        ListHeaderComponent={
-          <View style={styles.headerContent}>
-            <View testID="sidebar-daily-date-list" style={styles.dateList}>
-              {dailyDates.map((date, index) => {
-                const section: ActiveSection = { kind: 'daily', date };
-                return (
-                  <SidebarRow
-                    key={date}
-                    label={index === 0 ? `오늘 · ${date}` : date}
-                    icon="calendar-outline"
-                    active={isActive(section) && activeSection.kind === 'daily' && activeSection.date === date}
-                    onPress={() => select(section)}
-                    styles={styles}
-                    t={t}
-                  />
-                );
-              })}
+      <View
+        testID="sidebar-main-list-frame"
+        style={[styles.listFrame, !showSearch && styles.listFrameWithoutHeader]}
+      >
+        <FlatList
+          testID="sidebar-main-list"
+          contentContainerStyle={{ paddingBottom: 0 }}
+          style={styles.listScroll}
+          scrollEnabled={!starredDragging && !starred.reordering}
+          refreshControl={<RefreshControl refreshing={pullRefreshing} onRefresh={handlePullRefresh} />}
+          data={treeRows.length > 0 ? ['project-tree'] : []}
+          keyExtractor={(item) => item}
+          renderItem={() => (
+            <View style={styles.projects}>
+              <GroupedGlassSheet testID="sidebar-project-sheet">
+                <ProjectTreeSheet
+                  variant="sidebar"
+                  rows={treeRows}
+                  activeProjectPageId={activeSection.kind === 'project'
+                    ? activeSection.projectPageId
+                    : null}
+                  onToggle={(folderId) => setExpandedFolderIds((current) => {
+                    const next = new Set(current);
+                    if (next.has(folderId)) next.delete(folderId);
+                    else next.add(folderId);
+                    return next;
+                  })}
+                  onOpen={(folder, projectPageId) => select({
+                    kind: 'project',
+                    folderId: folder.id,
+                    projectPageId,
+                  })}
+                  onLongPress={(folder, projectPageId) => showAppContextMenu([
+                    ...menus.projectMenuItems({
+                      folder,
+                      projectPageId,
+                      onOpen: () => select({ kind: 'project', folderId: folder.id, projectPageId }),
+                      onCreateFolder: () => setNewFolderParent(projectPageId),
+                    }),
+                    ...buildProjectManagementActions(folder, actions, { separatorBefore: true }),
+                  ], folder.name)}
+                />
+              </GroupedGlassSheet>
             </View>
-            <View testID="sidebar-starred-section" style={styles.starred}>
-              <SidebarSectionTitle
-                testID="sidebar-section-starred"
-                section="StarredTab"
-                styles={styles}
-                t={t}
-              />
-              <StarredFolderList
-                folders={starred.data.items}
-                loading={starred.loading}
-                error={starred.error}
-                hasMore={!!starred.data.nextCursor}
-                onLoadMore={starred.loadMore}
-                onRefresh={starred.refresh}
-                refreshRequired={starred.refreshRequired}
-                onSelect={(folder) => {
-                  openStarredPageWorkspace(folder.page.id, 'sidebar');
-                  onItemSelected?.();
-                }}
-                onLongPress={(folder) => {
-                  menus.openFolderMenu(folder, () => {
+          )}
+          ListHeaderComponent={
+            <View style={styles.headerContent}>
+              <View testID="sidebar-daily-row" style={styles.dailyRow}>
+                <SidebarRow label={translate('folders:sections.cards')} icon="grid-outline" active={activeSection.kind === 'daily'}
+                  onPress={() => select({ kind: 'daily', date: today })} styles={styles} t={t} />
+              </View>
+              <View testID="sidebar-starred-section" style={styles.starred}>
+                <SidebarSectionTitle
+                  testID="sidebar-section-starred"
+                  section="StarredTab"
+                  styles={styles}
+                  t={t}
+                />
+                {starred.loading && starred.data.items.length === 0 && !pullRefreshing
+                  ? <FrameLoading testID="sidebar-starred-loading" />
+                  : <StarredFolderList
+                  folders={starred.data.items}
+                  loading={starred.loading}
+                  error={starred.error}
+                  hasMore={!!starred.data.nextCursor}
+                  onLoadMore={starred.loadMore}
+                  onRefresh={starred.refresh}
+                  refreshRequired={starred.refreshRequired}
+                  onSelect={(folder) => {
                     openStarredPageWorkspace(folder.page.id, 'sidebar');
                     onItemSelected?.();
-                  });
-                }}
-                onMove={moveStarredFolder}
-                onDragStateChange={setStarredDragging}
-                reordering={starred.reordering}
-              />
+                  }}
+                  onLongPress={(folder) => {
+                    menus.openFolderMenu(folder, () => {
+                      openStarredPageWorkspace(folder.page.id, 'sidebar');
+                      onItemSelected?.();
+                    });
+                  }}
+                  onMove={moveStarredFolder}
+                  onDragStateChange={setStarredDragging}
+                  reordering={starred.reordering}
+                  rowVariant="sidebar"
+                />}
+              </View>
+              <View style={styles.sectionHeader}>
+                <SidebarSectionTitle
+                  testID="sidebar-section-project"
+                  section="ProjectTab"
+                  styles={styles}
+                  t={t}
+                />
+                <TouchableOpacity
+                  testID="sidebar-new-root-folder"
+                  accessibilityLabel={translate('app-shell:tabNavigation.newProject')}
+                  style={styles.iconAction}
+                  onPress={() => setNewFolderParent(null)}
+                >
+                  <Ionicons name="add" color={t.colors.accent} size={t.iconSize.action} />
+                </TouchableOpacity>
+              </View>
             </View>
-            <View style={styles.sectionHeader}>
-              <SidebarSectionTitle
-                testID="sidebar-section-project"
-                section="ProjectTab"
-                styles={styles}
-                t={t}
-              />
-              <TouchableOpacity
-                accessibilityLabel="새 프로젝트"
-                style={styles.iconAction}
-                onPress={() => promptText('새 프로젝트', '프로젝트 이름', (name) => {
-                  void actions.createRootFolder(name).catch(reportPlannerError('프로젝트를 만들지 못했습니다.'));
-                })}
-              >
-                <Ionicons name="add" color={t.colors.accent} size={t.iconSize.action} />
-              </TouchableOpacity>
-            </View>
-          </View>
-        }
-        ListFooterComponent={<HomeComposerSpacer enabled precedingGap={0} testID="sidebar-home-composer-spacer" />}
-      />
+          }
+          ListFooterComponent={<HomeComposerSpacer enabled precedingGap={0} testID="sidebar-home-composer-spacer" />}
+        />
+      </View>
       <View
         testID="sidebar-settings-footer"
         style={[
@@ -286,6 +276,14 @@ export function SidebarPane({
       </View>
     </View>
     <SettingsModal visible={settingsVisible} onClose={closeSettings} />
+    <NewFolderSheet
+      visible={newFolderParent !== undefined}
+      api={api}
+      folders={folders}
+      target={{ kind: 'create', parentProjectPageId: newFolderParent ?? null }}
+      onClose={() => setNewFolderParent(undefined)}
+      onSubmit={folderSettingsActions.createFolder}
+    />
     </>
   );
 }
@@ -311,10 +309,7 @@ function SidebarSectionTitle({ testID, section, styles, t }: {
         color={t.colors.textSecondary}
         size={t.iconSize.standard}
       />
-      <Text
-        testID={testID === 'sidebar-section-daily' ? 'tablet-sidebar-title' : undefined}
-        style={styles.sectionLabel}
-      >
+      <Text style={styles.sectionLabel}>
         {config.title}
       </Text>
     </View>
@@ -345,15 +340,13 @@ function makeStyles(t: DesignTokens) {
   const planner = createPlannerVisualRoles(t);
   return StyleSheet.create({
     container: { flex: 1 },
-    list: {
-      flex: 1,
-      marginTop: -planner.sidebar.firstItemPullUp,
-    },
-    searchField: {
-      paddingHorizontal: planner.sidebar.contentInset,
-      paddingBottom: t.spacing.sm,
-    },
+    listFrame: { flex: 1 },
+    listFrameWithoutHeader: { paddingTop: t.tabletShell.header.paddingVertical },
+    listScroll: { flex: 1 },
+    searchField: { flex: 1 },
+    projects: { paddingHorizontal: planner.sidebar.contentInset },
     headerContent: { gap: planner.sidebar.sectionGap },
+    dailyRow: { paddingHorizontal: planner.sidebar.contentInset },
     dateList: {
       paddingHorizontal: planner.sidebar.contentInset,
       gap: t.cardLayout.gap,

@@ -28,10 +28,11 @@ describe("live Cogito search provider", () => {
     });
 
     expect(response).not.toHaveProperty("timing");
+    expect(response.search_status?.search).toBeUndefined();
     expect(response.search_status?.query_expansion).toEqual({ status: "skipped", latency_ms: 0 });
     expect(response.search_status?.session_sources).toMatchObject({
       session_document: { status: "complete" },
-      rerank: { status: "partial", reason: "error" },
+      rerank: { status: "skipped", latency_ms: 0 },
     });
     expect(observations).toHaveLength(1);
     expect(observations[0]).toEqual(expect.objectContaining({
@@ -40,12 +41,37 @@ describe("live Cogito search provider", () => {
       semanticSqlMs: expect.any(Number),
       projectionMs: expect.any(Number),
       totalMs: expect.any(Number),
-      status: "partial",
-      partialStage: "semantic",
-      partialReason: "error",
+      status: "complete",
       documentIndexInitialized: true,
       sessionResultCount: 0,
     }));
+  });
+
+  it("reports an optional request-token lookup failure on that source only", async () => {
+    const harness = createSqlHarness((text) => {
+      if (text.includes("indexed_prompt_candidates")) throw new Error("request-token lookup failed");
+      return [];
+    });
+    const provider = createLiveCogitoSearchProvider({
+      searchDbConnectionFactory: connectionFactoryFor(harness.sql),
+    });
+
+    const response = await provider.search({
+      q: "independent",
+      top_k: 5,
+      search_session_id: true,
+      include_turn_summaries: false,
+      include_highlight: false,
+      include_story: false,
+      include_session_results: true,
+      session_search_mode: "expanded",
+    });
+
+    expect(response.search_status?.search).toBeUndefined();
+    expect(response.search_status?.session_sources).toMatchObject({
+      metadata_prompt_tokens: { status: "partial", reason: "error" },
+      session_document: { status: "complete" },
+    });
   });
 
   it("keeps A0 title results when document hydration reaches the search deadline", async () => {
@@ -211,10 +237,10 @@ describe("live Cogito search provider", () => {
           session_prompt: request,
           review_required: false,
           folder_id: "folder-a",
-          node_id: "eiaserinnys",
+          node_id: "node-m",
           status: "completed",
           backend: "claude",
-          agent_name: "roselin",
+          agent_name: "agent-q",
           parent_session_id: null,
           session_updated_at: "2026-09-23T00:00:00.000Z",
           folder_name: null,
@@ -1051,6 +1077,130 @@ describe("live Cogito search provider", () => {
       session_id: "session-a",
       title: "cold title",
       best_match: { event_id: null, match_source: "title" },
+    }]);
+  });
+
+  it("carries event_type on expanded document results while keeping existing fields", async () => {
+    const harness = createSqlHarness((text) => {
+      if (text.includes("left(prompt, 2000)")) {
+        return [{
+          session_id: "session-title",
+          display_name: "warm title",
+          prompt: "warm search target",
+          last_assistant_text: null,
+          created_at: "2026-09-23T00:00:00.000Z",
+          agent_id: "agent-a",
+        }, {
+          session_id: "session-doc",
+          display_name: "document session",
+          prompt: "warm body text",
+          last_assistant_text: null,
+          created_at: "2026-09-23T00:00:00.000Z",
+          agent_id: "agent-a",
+        }];
+      }
+      if (text.includes("SELECT session_id, display_name")) {
+        return [
+          { session_id: "session-title", display_name: "warm title" },
+          { session_id: "session-doc", display_name: "document session" },
+        ];
+      }
+      if (text.includes("'session_metadata'::text AS event_type")) {
+        return [{
+          id: null,
+          session_id: "session-title",
+          event_type: "session_metadata",
+          searchable_text: "warm title",
+          created_at: "2026-09-23T00:00:00.000Z",
+          score: 2,
+          match_source: "title",
+          display_name: "warm title",
+          session_prompt: "warm search target",
+          folder_id: "folder-a",
+          predecessor_session_id: null,
+          session_updated_at: "2026-09-23T00:00:00.000Z",
+          folder_name: null,
+        }];
+      }
+      if (text.includes("WITH requested AS")) {
+        return [{
+          session_id: "session-title",
+          display_name: "warm title",
+          session_prompt: "warm search target",
+          review_required: false,
+          folder_id: "folder-a",
+          node_id: "eiaserinnys",
+          status: "completed",
+          backend: null,
+          agent_name: null,
+          parent_session_id: null,
+          session_created_at: "2026-09-23T00:00:00.000Z",
+          session_updated_at: "2026-09-24T00:00:00.000Z",
+          folder_name: null,
+          folder_evidence_kind: null,
+          folder_evidence_title: null,
+          card_id: null,
+          card_number: null,
+          card_title: null,
+          card_status: null,
+        }, {
+          session_id: "session-doc",
+          display_name: "document session",
+          session_prompt: "warm body text",
+          review_required: false,
+          folder_id: "folder-a",
+          node_id: "eiaserinnys",
+          status: "completed",
+          backend: null,
+          agent_name: null,
+          parent_session_id: null,
+          session_created_at: "2026-09-23T00:00:00.000Z",
+          session_updated_at: "2026-09-24T00:00:00.000Z",
+          folder_name: null,
+          folder_evidence_kind: null,
+          folder_evidence_title: null,
+          card_id: null,
+          card_number: null,
+          card_title: null,
+          card_status: null,
+        }];
+      }
+      return [];
+    });
+    const provider = createLiveCogitoSearchProvider({
+      searchDbConnectionFactory: connectionFactoryFor(harness.sql),
+    });
+
+    const response = await provider.search({
+      q: "warm",
+      top_k: 5,
+      search_session_id: true,
+      include_turn_summaries: false,
+      include_highlight: false,
+      include_story: false,
+      include_session_results: true,
+      session_search_mode: "expanded",
+    });
+
+    const documentResult = response.session_results?.find(
+      (result) => result.session_id === "session-doc",
+    );
+    expect(documentResult).toMatchObject({
+      session_id: "session-doc",
+      title: "document session",
+      best_match: {
+        event_id: null,
+        match_source: "session_document",
+        excerpt: "warm body text",
+        event_type: null,
+      },
+      session_url: "/?session=session-doc",
+    });
+    expect(documentResult?.evidence).toEqual([{
+      source: "session_document",
+      event_id: null,
+      excerpt: "warm body text",
+      event_type: null,
     }]);
   });
 });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
+import { summarySettingsReader } from "./helpers/summary_settings.js";
 import { parsePersistentInstructionsApplyPayload } from
   "@soulstream/wire-schema/persistent-session-instructions";
 
@@ -10,11 +11,13 @@ import {
   createPersistentInstructionCommandSender,
 } from
   "../src/turn-summary/live_turn_summary_pipeline.js";
+import type { TurnSummaryConfig } from "../src/turn-summary/turn_summary_config.js";
 import type { PersistentInstructionExtractor } from
   "../src/turn-summary/persistent_instruction_extractor.js";
 
 const liveFactoryMocks = vi.hoisted(() => ({
   pipelineDeps: undefined as unknown,
+  storyDeps: undefined as unknown,
   generate: vi.fn(),
   summarize: vi.fn(),
   catchUpStart: vi.fn(),
@@ -41,6 +44,14 @@ vi.mock("../src/turn-summary/session_story_completion_sweep.js", () => ({
     start(): void {}
     stop(): void {}
     async drain(): Promise<void> {}
+  },
+}));
+
+vi.mock("../src/turn-summary/session_story_fold_service.js", () => ({
+  SessionStoryFoldService: class {
+    constructor(deps: unknown) {
+      liveFactoryMocks.storyDeps = deps;
+    }
   },
 }));
 
@@ -136,9 +147,10 @@ describe("live turn summary pipeline sweeps", () => {
         typesafe_api_key: undefined,
       } as never,
       configPath: "unused-turn-summary.yaml",
-      modelCatalog: repositoryModelCatalog(),
+      modelCatalog: sampleModelCatalogStore(),
+      summarySettings: summarySettingsReader(),
       sqlResolver: {} as never,
-      registry: {} as never,
+      registry: { isAntigravityEnabled: () => true } as never,
       eventHub: { publish: vi.fn() } as never,
       commands: { router: {} as never, bridge: {} as never, timeoutMs: 100 },
       sessionBroadcaster: { append: vi.fn() },
@@ -157,7 +169,7 @@ describe("live turn summary pipeline sweeps", () => {
 });
 
 describe("live persistent instruction extractor wiring", () => {
-  it("uses the existing Typesafe key and Codex generator with Sol limits", async () => {
+  it("uses the existing Typesafe key and Codex generator with Quebec limits", async () => {
     const fetchImpl = vi.fn(async (
       _url: string | URL | Request,
       _init?: RequestInit,
@@ -167,7 +179,7 @@ describe("live persistent instruction extractor wiring", () => {
     vi.stubGlobal("fetch", fetchImpl);
     liveFactoryMocks.generate.mockResolvedValue({
       content: JSON.stringify({ standing_instructions: [] }),
-      model: "gpt-6.1-sol",
+      model: "gpt-model-q",
       latencyMs: 1,
       attempts: 1,
     });
@@ -178,9 +190,10 @@ describe("live persistent instruction extractor wiring", () => {
         typesafe_api_key: "test-typesafe-key",
       } as never,
       configPath: "unused-turn-summary.yaml",
-      modelCatalog: repositoryModelCatalog(),
+      modelCatalog: sampleModelCatalogStore(),
+      summarySettings: summarySettingsReader(),
       sqlResolver: {} as never,
-      registry: {} as never,
+      registry: { isAntigravityEnabled: () => true } as never,
       eventHub: { publish: vi.fn() } as never,
       commands: { router: {} as never, bridge: {} as never, timeoutMs: 100 },
       sessionBroadcaster: { append: vi.fn() },
@@ -196,7 +209,8 @@ describe("live persistent instruction extractor wiring", () => {
       userText: "앞으로 답변 전에 근거를 확인해 줘.",
       activeInstructions: [],
     }, {
-      enabled: true,
+      turnEnabled: true,
+      sessionEnabled: true,
       instruction: "summary config",
       storyInstruction: "story config",
       storyFoldThreshold: 10,
@@ -208,15 +222,16 @@ describe("live persistent instruction extractor wiring", () => {
       storyCompletionSweepIntervalMs: 100,
       storyNarrativeMaxChars: 100,
       storyTimeoutMs: 90_000,
+      fallbackTimeoutMs: 90_000,
       storyFoldFailureCooldownMs: 900_000,
       catchUpIntervalMs: 900_000,
       catchUpWindowHours: 72,
       catchUpMaxJobsPerRound: 100,
       provider: "codex",
-      model: "gpt-5.6-luna",
-      storyModel: "gpt-5.6-luna",
+      model: "gpt-model-o",
+      turnStages: [{ backend: "codex", model: "gpt-model-q2" }],
+      sessionStages: [],
       reasoningEffort: "high",
-      instructionExtractionModel: "gpt-6.2-sol",
       instructionExtractionReasoningEffort: "high",
       timeoutMs: 1_234,
       maxAttempts: 2,
@@ -232,7 +247,7 @@ describe("live persistent instruction extractor wiring", () => {
     });
     expect(liveFactoryMocks.generate).toHaveBeenCalledTimes(1);
     expect(liveFactoryMocks.generate.mock.calls[0]?.[1]).toMatchObject({
-      model: "gpt-6.2-sol",
+      model: "gpt-model-q2",
       reasoningEffort: "high",
       timeoutMs: 1_234,
       codexConcurrencyLimit: 3,
@@ -241,5 +256,133 @@ describe("live persistent instruction extractor wiring", () => {
       maxAttempts: 1,
       outputSchema: { required: ["standing_instructions"] },
     });
+  });
+});
+
+describe("live model chain wiring", () => {
+  const limit = (code: string) => Object.assign(new Error(code), { code });
+  const stageConfig: TurnSummaryConfig = {
+    turnEnabled: true,
+    sessionEnabled: true,
+    instruction: "summary config",
+    storyInstruction: "story config",
+    storyFoldThreshold: 10,
+    storyFoldBatchSize: 5,
+    storyFoldMaxBatchesPerRun: 4,
+    storyCompletedFoldMaxSummaries: 40,
+    storyCompletionGraceMs: 100,
+    storyCompletionMinSummaries: 1,
+    storyCompletionSweepIntervalMs: 100,
+    storyNarrativeMaxChars: 100,
+    storyTimeoutMs: 90_000,
+    fallbackTimeoutMs: 90_000,
+    storyFoldFailureCooldownMs: 900_000,
+    catchUpIntervalMs: 900_000,
+    catchUpWindowHours: 72,
+    catchUpMaxJobsPerRound: 100,
+    provider: "codex",
+    model: "gpt-model-o",
+    turnStages: [
+      { backend: "claude", model: "model-tango" },
+      { backend: "antigravity", model: "gemini-4-november" },
+      { backend: "codex", model: "gpt-model-o" },
+    ],
+    sessionStages: [
+      { backend: "claude", model: "model-tango" },
+      { backend: "codex", model: "gpt-model-r" },
+    ],
+    reasoningEffort: "high",
+    instructionExtractionReasoningEffort: "xhigh",
+    timeoutMs: 1_234,
+    maxAttempts: 2,
+    codexConcurrencyLimit: 3,
+    codepointLimit: 100,
+    historyLimit: 0,
+    excludedFolderIds: [],
+  };
+  const result = (model: string, content = "요약") => ({
+    content, model, latencyMs: 1, attempts: 1, spawnDurationMs: 1, peakConcurrentSpawns: 1,
+  });
+
+  function wire(claudeGenerate: ReturnType<typeof vi.fn>, agyGenerate: ReturnType<typeof vi.fn>) {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      answers: { long_term_correction: { noul: 0.8 } },
+    }), { status: 200 })));
+    createLiveTurnSummaryPipeline({
+      config: { codex_cli_path: "codex", typesafe_api_key: "test-typesafe-key" } as never,
+      configPath: "unused-turn-summary.yaml",
+      modelCatalog: sampleModelCatalogStore(),
+      summarySettings: summarySettingsReader(),
+      sqlResolver: {} as never,
+      registry: { isAntigravityEnabled: () => true } as never,
+      eventHub: { publish: vi.fn() } as never,
+      commands: { router: {} as never, bridge: {} as never, timeoutMs: 100 },
+      sessionBroadcaster: { append: vi.fn() },
+      logger: { warn: vi.fn(), info: vi.fn() },
+      warn: vi.fn(),
+      claudeExecutor: { generate: claudeGenerate },
+      antigravityExecutor: { generate: agyGenerate },
+      overrides: { turnSummaryCodexPath: "/codex" },
+    });
+    return {
+      dependencies: liveFactoryMocks.pipelineDeps as {
+        persistentInstructionExtractor: PersistentInstructionExtractor;
+        summarizer: { summarize: (...args: unknown[]) => Promise<{ model: string }> };
+      },
+      story: liveFactoryMocks.storyDeps as {
+        generator: { generate: (...args: unknown[]) => Promise<{ model: string }> };
+      },
+    };
+  }
+
+  it("sends instruction extraction to claude with the claude preset model and the extraction effort", async () => {
+    const claudeGenerate = vi.fn(async (request: { model: string }) =>
+      result(request.model, JSON.stringify({ standing_instructions: [] })));
+    const agyGenerate = vi.fn();
+    const { dependencies } = wire(claudeGenerate, agyGenerate);
+
+    await dependencies.persistentInstructionExtractor.extract(
+      { userText: "앞으로 답변 전에 근거를 확인해 줘.", activeInstructions: [] },
+      stageConfig,
+    );
+
+    expect(claudeGenerate).toHaveBeenCalledTimes(1);
+    expect(claudeGenerate.mock.calls[0]![0]).toMatchObject({
+      model: "model-tango",
+      reasoningEffort: "xhigh",
+      timeoutMs: 1_234,
+      concurrencyLimit: 3,
+      outputSchema: expect.objectContaining({ required: ["standing_instructions"] }),
+    });
+    expect(agyGenerate).not.toHaveBeenCalled();
+    expect(liveFactoryMocks.generate).not.toHaveBeenCalled();
+  });
+
+  it("folds stories on claude then codex without ever calling antigravity", async () => {
+    const claudeGenerate = vi.fn(async () => { throw limit("CLAUDE_USAGE_LIMIT"); });
+    const agyGenerate = vi.fn();
+    liveFactoryMocks.generate.mockResolvedValue(result("gpt-model-r", "접기"));
+    const { story } = wire(claudeGenerate, agyGenerate);
+
+    const folded = await story.generator.generate(
+      "접기", stageConfig, { maxAttempts: 1 },
+    );
+
+    expect(folded).toMatchObject({ model: "gpt-model-r" });
+    expect(claudeGenerate).toHaveBeenCalledTimes(1);
+    expect(agyGenerate).not.toHaveBeenCalled();
+    expect(liveFactoryMocks.generate).toHaveBeenCalledTimes(1);
+    expect(liveFactoryMocks.generate.mock.calls[0]![1]).toMatchObject({ model: "gpt-model-r" });
+  });
+
+  it("sends summaries to antigravity when claude is out of quota", async () => {
+    const claudeGenerate = vi.fn(async () => { throw limit("CLAUDE_USAGE_LIMIT"); });
+    const agyGenerate = vi.fn(async (request: { model: string }) => result(request.model));
+    const { dependencies } = wire(claudeGenerate, agyGenerate);
+
+    await expect(dependencies.summarizer.summarize(
+      { userText: "u", assistantText: "a", previousSummaries: [] }, stageConfig,
+    )).resolves.toMatchObject({ model: "gemini-4-november" });
+    expect(liveFactoryMocks.generate).not.toHaveBeenCalled();
   });
 });

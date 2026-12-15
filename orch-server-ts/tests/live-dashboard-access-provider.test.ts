@@ -1,3 +1,4 @@
+import {evaluateFolders} from "../src/board/folder_policy.js";
 import { SERVICE_CALLER } from "../src/auth/service_caller.js";
 import type { FastifyRequest } from "fastify";
 import { describe, expect, it, vi } from "vitest";
@@ -6,7 +7,6 @@ import {
   AUTH_COOKIE_NAME,
   DashboardAccessError,
   createLiveDashboardAccessProvider,
-  createPostgresDashboardUserRepository,
   type AuthJwtHelper,
   type DashboardUserRecord,
   type DashboardUserRepository,
@@ -14,9 +14,26 @@ import {
 } from "../src/index.js";
 
 describe("live dashboard DB access provider", () => {
+  it("applies the renamed Tailscale user's access", async () => {
+    const provider = createLiveDashboardAccessProvider({ nodeCredentials: null, repository: { findUserByEmail: async email => email === "renamed@example.com" ? { email, isAdmin: true, allowedFolderIds: [] } : null }, resolveOwnerAlias: async email => email === "owner@example.com" ? "renamed@example.com" : null, jwt: { issueToken: async () => "", verifyToken: async () => null }, configProvider: configWith({ auth_bearer_token: "service-token", environment: "production", tailscale_auth_enabled: true, tailscale_allowed_login: "owner@example.com" }) });
+    await expect(provider.resolveAccess(requestWith({ "tailscale-user-login": "owner@example.com" }))).resolves.toEqual({ restricted: false, allowedFolderIds: [] });
+  });
+  it("accepts OIDC cookies and bearer tokens with Tailscale enabled", async () => {
+    const provider = createLiveDashboardAccessProvider({
+      nodeCredentials: null,
+      hasOidc: async () => true,
+      repository: { findUserByEmail: async email => ({ email, isAdmin: false, allowedFolderIds: ["folder-a"] }) },
+      jwt: { issueToken: async () => "", verifyToken: async token => token === "oidc-token" ? { email: "user@example.com" } : null },
+      configProvider: configWith({ auth_bearer_token: "service-token", environment: "production", google_client_id: "", tailscale_auth_enabled: true, tailscale_allowed_login: "owner@example.com" }),
+    });
+    const access = { restricted: true, allowedFolderIds: ["folder-a"] };
+    await expect(provider.resolveAccess(cookieRequest("oidc-token"))).resolves.toEqual(access);
+    await expect(provider.resolveAccess(requestWith({ authorization: "Bearer oidc-token" }))).resolves.toEqual(access);
+    await expect(provider.resolveAccess(requestWith({ "tailscale-user-login": "owner@example.com" }))).resolves.toEqual(access);
+  });
   it("resolves the permitted Serve user through the users repository", async () => {
     const repository = { findUserByEmail: vi.fn(async (email: string) => email === "owner@example.com" ? { email, isAdmin: true, allowedFolderIds: [] } : null) };
-    const provider = createLiveDashboardAccessProvider({ nodeCredentials: null, repository,
+    const provider = createLiveDashboardAccessProvider({ nodeCredentials: null, repository, cacheTtlMs: 0,
       jwt: { issueToken: async () => "", verifyToken: async () => null },
       configProvider: configWith({ auth_bearer_token: "service-token", environment: "production", google_client_id: "", tailscale_auth_enabled: true, tailscale_allowed_login: "owner@example.com" }),
     });
@@ -44,10 +61,8 @@ describe("live dashboard DB access provider", () => {
       restricted: false,
       allowedFolderIds: [],
     });
-    await expect(provider.resolveAccess(cookieRequest("unrestricted-token"))).resolves.toEqual({
-      restricted: false,
-      allowedFolderIds: [],
-    });
+    const defaults=await provider.resolveAccess(cookieRequest("unrestricted-token"));
+    expect(defaults).toEqual({restricted:true,allowedFolderIds:["","folder-a","folder-secret"],policy:expect.objectContaining({userId:"default"})});
     await expect(provider.resolveAccess(cookieRequest("restricted-token"))).resolves.toEqual({
       restricted: true,
       allowedFolderIds: ["folder-a"],
@@ -59,14 +74,14 @@ describe("live dashboard DB access provider", () => {
     expect(repository.findUserByEmail).toHaveBeenNthCalledWith(1, "admin@example.com");
   });
 
-  it("keeps service token requests unrestricted unless access_email is supplied", async () => {
+  it("accepts service access email only from trusted server context", async () => {
     const { provider, repository } = createProviderHarness();
 
     await expect(
       provider.resolveAccess(requestWith({
         authorization: "Bearer service-token",
       })),
-    ).resolves.toEqual({ restricted: false, allowedFolderIds: [] });
+    ).resolves.toEqual({ restricted: true, allowedFolderIds: [] });
     expect(repository.findUserByEmail).not.toHaveBeenCalled();
 
     await expect(
@@ -74,8 +89,27 @@ describe("live dashboard DB access provider", () => {
         authorization: "Bearer service-token",
         query: { access_email: " Restricted@Example.COM " },
       })),
-    ).resolves.toEqual({ restricted: true, allowedFolderIds: ["folder-a"] });
+    ).resolves.toEqual({ restricted: true, allowedFolderIds: [] });
+    await expect(provider.resolveAccess(SERVICE_CALLER, { accessEmail: " Restricted@Example.COM " }))
+      .resolves.toEqual({ restricted: true, allowedFolderIds: ["folder-a"] });
     expect(repository.findUserByEmail).toHaveBeenCalledWith("restricted@example.com");
+  });
+
+  it.each(["on", "off"] as const)("resolves system and legacy access with the switch %s", async mode => {
+    const { provider } = createProviderHarness(mode);
+    for (const url of ["/api/cards", "/api/persistent-sessions", "/api/folders"]) {
+      const read = (extra: Record<string, string | undefined>) => {
+        const req = requestWith({ authorization: "Bearer service-token" });
+        Object.assign(req.headers, extra);
+        return provider.resolveAccess(Object.assign(req, { method: "GET", routeOptions: { url } }));
+      };
+      for (const headers of [{}, { "x-soulstream-node-id": "node" }]) {
+        await expect(read({ ...headers, authorization: "Bearer system" })).resolves.toMatchObject({ restricted: false });
+        await expect(read(headers)).resolves.toMatchObject({ restricted: mode === "off" });
+      }
+      await expect(read({ authorization: "Bearer system", "x-soulstream-agent-session-id": "" })).rejects.toMatchObject({ statusCode: 403 });
+      await expect(read({ "x-soulstream-agent-session-id": "s" })).resolves.toEqual({ restricted: true, allowedFolderIds: [] });
+    }
   });
 
   it("gives an authenticated transport caller the same identity as a service bearer without email", async () => {
@@ -114,6 +148,7 @@ describe("live dashboard DB access provider", () => {
     );
     const provider = createLiveDashboardAccessProvider({
       nodeCredentials: null,
+      hasOidc: async () => true,
       configProvider: configWith({
         auth_bearer_token: "service-token",
         google_client_id: "google-client",
@@ -172,7 +207,7 @@ describe("live dashboard DB access provider", () => {
     ).rejects.toMatchObject({ statusCode: 401 });
     await expect(
       provider.resolveAccess(requestWith({ authorization: "Bearer service-token" })),
-    ).resolves.toEqual({ restricted: false, allowedFolderIds: [] });
+    ).resolves.toEqual({ restricted: true, allowedFolderIds: [] });
     await expect(provider.resolveAccess(requestWith())).rejects.toMatchObject({
       statusCode: 401,
     });
@@ -212,50 +247,9 @@ describe("live dashboard DB access provider", () => {
     });
   });
 
-  it("queries the Postgres users table through an injectable sql boundary", async () => {
-    const calls: Array<{ text: string; values: unknown[] }> = [];
-    const sql = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
-      calls.push({ text: strings.join("?"), values });
-      return [{
-        email: "restricted@example.com",
-        is_admin: false,
-        allowed_folder_ids: ["folder-a"],
-      }];
-    });
-    const repository = createPostgresDashboardUserRepository({ sql });
-
-    await expect(repository.findUserByEmail(" Restricted@Example.COM ")).resolves.toEqual({
-      email: "restricted@example.com",
-      isAdmin: false,
-      allowedFolderIds: ["folder-a"],
-    });
-    expect(calls[0]?.text).toContain("FROM users");
-    expect(calls[0]?.values).toEqual(["restricted@example.com"]);
-  });
-
-  it("owns and closes a postgres client created from databaseUrl", async () => {
-    const end = vi.fn(async () => undefined);
-    const sql = Object.assign(
-      vi.fn(async () => []),
-      { end },
-    );
-    const postgresFactory = vi.fn(() => sql);
-    const repository = createPostgresDashboardUserRepository({
-      databaseUrl: "postgres://soulstream_test@localhost/soulstream_test",
-      postgresFactory,
-    });
-
-    await expect(repository.findUserByEmail("missing@example.com")).resolves.toBeNull();
-    await repository.close();
-    expect(postgresFactory).toHaveBeenCalledWith(
-      "postgres://soulstream_test@localhost/soulstream_test",
-      { max: 5 },
-    );
-    expect(end).toHaveBeenCalledWith({ timeout: 5 });
-  });
 });
 
-function createProviderHarness() {
+function createProviderHarness(mode: "on" | "off" = "off") {
   const users = new Map<string, DashboardUserRecord>([
     ["admin@example.com", {
       email: "admin@example.com",
@@ -264,6 +258,7 @@ function createProviderHarness() {
     }],
     ["unrestricted@example.com", {
       email: "unrestricted@example.com",
+      policy:evaluateFolders("default",["folder-a","folder-secret"].map(id=>({id,parent_folder_id:null})),[{role_id:"default_users",resource_id:null,level:"manage"}]),
       isAdmin: false,
       allowedFolderIds: [],
     }],
@@ -288,9 +283,12 @@ function createProviderHarness() {
   };
   const provider = createLiveDashboardAccessProvider({
     nodeCredentials: null,
+    hasOidc: async () => true,
     configProvider: configWith({
       auth_bearer_token: "service-token",
       google_client_id: "google-client",
+      legacy_service_access: mode,
+      system_bearer_token: "system",
       environment: "production",
     }),
     jwt,

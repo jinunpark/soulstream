@@ -6,6 +6,7 @@ import type { SqlClient } from "../control_plane_types.js";
 
 type SessionSummaryQueryRow = HostSessionSummaryRow & {
   event_count: string | number;
+  history_archived: boolean;
   last_event_id: string | number | null;
   last_read_event_id: string | number | null;
   total_count: string | number;
@@ -194,6 +195,7 @@ export class SessionReadRepository {
     search?: string | null;
     limit: number;
     offset: number;
+    allowedFolderIds?: readonly string[];
     folderId?: string | null;
     nodeId?: string | null;
     period?: SessionReadPeriod;
@@ -231,6 +233,7 @@ export class SessionReadRepository {
               ${params.folderId ?? null}::text IS NULL
               OR s.folder_id = ${params.folderId ?? null}
             )
+            AND (${params.allowedFolderIds ?? null}::text[] IS NULL OR COALESCE(s.folder_id,'') = ANY(${params.allowedFolderIds ?? null}::text[]))
             AND (
               ${params.nodeId ?? null}::text IS NULL
               OR s.node_id = ${params.nodeId ?? null}
@@ -250,7 +253,21 @@ export class SessionReadRepository {
             SELECT COUNT(*)::BIGINT
             FROM events
             WHERE events.session_id = paged.session_id
-          ) AS event_count
+              AND NOT EXISTS (
+                SELECT 1 FROM session_event_archives a
+                WHERE a.session_id = paged.session_id
+                  AND a.state = 'committed'
+                  AND events.id BETWEEN a.first_event_id AND a.last_event_id
+              )
+          ) + COALESCE((
+            SELECT SUM(a.event_count)::BIGINT
+            FROM session_event_archives a
+            WHERE a.session_id = paged.session_id AND a.state = 'committed'
+          ), 0) AS event_count,
+          EXISTS (
+            SELECT 1 FROM session_event_archives a
+            WHERE a.session_id = paged.session_id AND a.state IN ('committed', 'thawed')
+          ) AS history_archived
         FROM paged
         ORDER BY paged.updated_at DESC, paged.session_id DESC
       `;
@@ -291,6 +308,7 @@ export class SessionReadRepository {
             ${params.folderId ?? null}::text IS NULL
             OR s.folder_id = ${params.folderId ?? null}
           )
+          AND (${params.allowedFolderIds ?? null}::text[] IS NULL OR COALESCE(s.folder_id,'') = ANY(${params.allowedFolderIds ?? null}::text[]))
           AND (
             ${params.nodeId ?? null}::text IS NULL
             OR s.node_id = ${params.nodeId ?? null}
@@ -304,7 +322,21 @@ export class SessionReadRepository {
           SELECT COUNT(*)::BIGINT
           FROM events
           WHERE events.session_id = paged.session_id
-        ) AS event_count
+            AND NOT EXISTS (
+              SELECT 1 FROM session_event_archives a
+              WHERE a.session_id = paged.session_id
+                AND a.state = 'committed'
+                AND events.id BETWEEN a.first_event_id AND a.last_event_id
+            )
+        ) + COALESCE((
+          SELECT SUM(a.event_count)::BIGINT
+          FROM session_event_archives a
+          WHERE a.session_id = paged.session_id AND a.state = 'committed'
+        ), 0) AS event_count,
+        EXISTS (
+          SELECT 1 FROM session_event_archives a
+          WHERE a.session_id = paged.session_id AND a.state IN ('committed', 'thawed')
+        ) AS history_archived
       FROM paged
       ORDER BY paged.updated_at DESC, paged.session_id DESC
       `;
@@ -334,7 +366,19 @@ export class SessionReadRepository {
         s.session_type,
         s.created_at,
         s.updated_at,
-        (SELECT COUNT(*)::int FROM events e WHERE e.session_id = s.session_id) AS event_count,
+        (
+          SELECT COUNT(*)::int FROM events e
+          WHERE e.session_id = s.session_id
+            AND NOT EXISTS (
+              SELECT 1 FROM session_event_archives a
+              WHERE a.session_id = s.session_id
+                AND a.state = 'committed'
+                AND e.id BETWEEN a.first_event_id AND a.last_event_id
+            )
+        ) + COALESCE((
+          SELECT SUM(a.event_count)::int FROM session_event_archives a
+          WHERE a.session_id = s.session_id AND a.state = 'committed'
+        ), 0) AS event_count,
         s.away_summary,
         s.caller_session_id,
         s.predecessor_session_id,
@@ -370,6 +414,7 @@ export class SessionReadRepository {
   }
 
   async listRunningSessionsSummary(params: {
+    allowedFolderIds?: readonly string[];
     limit: number;
     excludeSessionId?: string | null;
   }): Promise<{ sessions: Array<Record<string, unknown>>; total: number }> {
@@ -391,6 +436,7 @@ export class SessionReadRepository {
         FROM sessions s
         LEFT JOIN folders f ON f.id = s.folder_id
         WHERE s.status = 'running'
+          AND (${params.allowedFolderIds ?? null}::text[] IS NULL OR COALESCE(s.folder_id,'') = ANY(${params.allowedFolderIds ?? null}::text[]))
           AND (
             ${params.excludeSessionId ?? null}::text IS NULL
             OR s.session_id <> ${params.excludeSessionId ?? null}

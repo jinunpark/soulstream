@@ -6,6 +6,10 @@ import { serializeCardRow } from "../folders/folder_contracts.js";
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 200;
+const TOOL_TYPES = ["tool_start", "tool_result"];
+const TURN_TYPES = TYPES.filter(type => !TOOL_TYPES.includes(type));
+const TURN_ROWS_PER_ITEM = 10;
+const TOOL_ACTIVITY_ROWS = 50;
 
 type Row = { id: number; event_type: string; payload: Record<string, unknown> | null; created_at: Date };
 
@@ -28,6 +32,7 @@ export type CardSessionMessage = {
   at: string;
   attachments?: Item["attachments"];
   sender?: Item["sender"];
+  display?: Item["display"];
 };
 
 export type CardSessionMessages = {
@@ -42,8 +47,17 @@ export async function readSessionConversation(
   sql: SqlClient, targetSessionId: string, sessionRow: Record<string, unknown> | null,
   fallbackAgentId: string | null, limit?: number | string | null,
 ): Promise<CardSessionMessages> {
-  const rows = await sql<Row[]>`SELECT id,event_type,${sql.unsafe(HISTORY_PAYLOAD)},created_at FROM events
-    WHERE session_id=${targetSessionId} AND event_type = ANY(${TYPES}) ORDER BY id`;
+  const itemLimit = limitOf(limit);
+  const payloadColumn = sql.unsafe(HISTORY_PAYLOAD);
+  const rows = await sql<Row[]>`SELECT * FROM (
+    (SELECT id,event_type,${payloadColumn},created_at FROM events
+      WHERE session_id=${targetSessionId} AND event_type = ANY(${TURN_TYPES})
+      ORDER BY id DESC LIMIT ${itemLimit * TURN_ROWS_PER_ITEM})
+    UNION ALL
+    (SELECT id,event_type,${payloadColumn},created_at FROM events
+      WHERE session_id=${targetSessionId} AND event_type = ANY(${TOOL_TYPES})
+      ORDER BY id DESC LIMIT ${TOOL_ACTIVITY_ROWS})
+  ) recent ORDER BY id`;
   const agentLabel = labelOf(sessionRow, fallbackAgentId);
   const projection = new ConversationProjection(false);
   const items: CardSessionMessage[] = [];
@@ -62,6 +76,7 @@ export async function readSessionConversation(
       at: result.item.at,
       ...(attachments.length ? { attachments } : {}),
       ...(result.item.sender ? { sender: result.item.sender } : {}),
+      ...(result.item.display ? { display: result.item.display } : {}),
     });
   }
   const activity = projection.activity();
@@ -70,7 +85,7 @@ export async function readSessionConversation(
     session: sessionRow ? serializeCardRow(sessionRow) : null,
     busy: activity.busy,
     tool: activity.tool,
-    items: items.slice(-limitOf(limit)),
+    items: items.slice(-itemLimit),
   };
 }
 async function loadAttachmentContext(

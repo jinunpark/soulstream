@@ -1,13 +1,35 @@
 import type { ModelCatalogSource } from "../model/model_catalog_source.js";
+import type { UsageStatsOverview } from "@soulstream/wire-schema/session-statistics";
 import { buildDailyDay, buildDailyOverview } from "./session_statistics_daily_merge.js";
 import { createSessionStatisticsDailyState, SESSION_STATISTICS_DAILY_AGGREGATION_VERSION,
   type SessionStatisticsDailyState } from "./session_statistics_daily_state.js";
-import { calculateSessionStatisticsDay, statisticsLiveDays, statisticsShiftDay } from "./session_statistics_daily_calculator.js";
+import { calculateSessionStatisticsDay, statisticsLiveDays, statisticsShiftDay, type QuietTickMemory } from "./session_statistics_daily_calculator.js";
 import { resolveSessionStatisticsDay } from "./session_statistics_period.js";
 import { SessionStatisticsService } from "./session_statistics_service.js";
+import { clearSessionStatisticsDateCache } from "./session_statistics_scope.js";
 import type { SessionStatisticsReadRequest, SessionStatisticsReadResult, SessionStatisticsRepositoryPort } from "./session_statistics_types.js";
 
+/** Same shape as the event ingress warn sink: structured fields first, a sentence second. */
+export type SessionStatisticsWarnSink = (fields: Record<string, unknown>, message: string) => void;
+
+const MAX_FAILURE_MESSAGE_CHARS = 200;
+
 type LiveEntry = { value?: SessionStatisticsDailyState; refreshing?: Promise<SessionStatisticsDailyState> };
+
+export async function resetSessionStatisticsTimezone(
+  service: SessionStatisticsDailyService | undefined,
+  deleteBatches: () => Promise<void>,
+  inputProvider?: () => Promise<SessionStatisticsReadRequest>,
+): Promise<void> {
+  await service?.stopBackground();
+  await deleteBatches();
+  service?.clearCache();
+  clearSessionStatisticsDateCache();
+  if (service && inputProvider) {
+    service.resume();
+    await service.startBackground(inputProvider);
+  }
+}
 
 /** Persistence + a 60-second stale-while-revalidate live tail; public DTOs stay unchanged. */
 export class SessionStatisticsDailyService extends SessionStatisticsService {
@@ -20,19 +42,21 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
 
   constructor(private readonly dailyRepositoryProvider: () => Promise<SessionStatisticsRepositoryPort>,
     modelCatalog: ModelCatalogSource,
-    private readonly now: () => Date = () => new Date()) {
+    private readonly now: () => Date = () => new Date(),
+    private readonly warn: SessionStatisticsWarnSink = (fields) => console.warn(fields)) {
     super(dailyRepositoryProvider, modelCatalog);
   }
 
-  override async getOverview(input: SessionStatisticsReadRequest) {
+  protected override async loadOverview(input: SessionStatisticsReadRequest) {
     const prepared = await this.prepare(input, "overview");
-    return prepared === null ? super.getOverview(input)
-      : buildDailyOverview(prepared.read, prepared.days, this.modelCatalog.snapshot());
+    return prepared === null ? super.loadOverview(input)
+      : { ...buildDailyOverview(prepared.read, prepared.days, this.modelCatalog.snapshot()),
+        ...(prepared.unpreparedDays ? { unprepared_days: prepared.unpreparedDays } : {}) };
   }
 
-  override async getDay(input: SessionStatisticsReadRequest & { day: string }) {
+  protected override async loadDay(input: SessionStatisticsReadRequest & { day: string }) {
     const prepared = await this.prepare(input, "day");
-    return prepared === null ? super.getDay(input)
+    return prepared === null ? super.loadDay(input)
       : buildDailyDay(prepared.read, prepared.days, input.day, this.modelCatalog.snapshot());
   }
 
@@ -45,6 +69,7 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
 
   resume(): void { this.closed = false; }
   async stopBackground(): Promise<void> { this.close(); await this.calculation; }
+  override clearCache(): void { super.clearCache(); this.live.clear(); this.liveOverview.clear(); }
 
   async startBackground(inputProvider?: () => Promise<SessionStatisticsReadRequest>): Promise<void> {
     if (inputProvider === undefined || this.closed) return;
@@ -53,22 +78,23 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
       if (this.closed) return;
       this.startCalculator(input);
       const repository = await this.dailyRepositoryProvider();
-      const today = statisticsLiveDays(this.now().toISOString()).at(-1)!;
-      void this.liveOverviewDay(repository, input, today).catch(() => this.reportFailure());
-    } catch {
-      this.reportFailure();
+      const today = statisticsLiveDays(this.now().toISOString(), input.timezone).at(-1)!;
+      void this.liveOverviewDay(repository, input, today).catch(error => this.reportFailure("start_overview", error));
+    } catch (error) {
+      this.reportFailure("start", error);
     }
   }
 
   private async prepare(input: SessionStatisticsReadRequest, mode: "overview" | "day" = "day"): Promise<{
     read: SessionStatisticsReadResult; days: SessionStatisticsDailyState[];
+    unpreparedDays?: UsageStatsOverview["unprepared_days"];
   } | null> {
     const repository = await this.dailyRepositoryProvider();
     if (!repository.daily || !repository.readMetadata || !repository.readSlice) return null;
     const read = await repository.readMetadata(input);
     if (input.day !== null) resolveSessionStatisticsDay(input.day, read.range, input.asOf);
     this.startCalculator(input);
-    const liveDays = statisticsLiveDays(input.asOf);
+    const liveDays = statisticsLiveDays(input.asOf, input.timezone);
     const storedBefore = liveDays[0]! < read.range.effective_until ? liveDays[0]! : read.range.effective_until;
     const sessionIds = read.sessions.map(session => session.sessionId);
     const stored = read.range.since >= storedBefore ? [] : input.day === null && repository.daily.loadOverview
@@ -80,8 +106,10 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
       if (!available.has(date)) missingDays.push(date);
     }
     const days: SessionStatisticsDailyState[] = [...stored];
-    if (missingDays.length > 0) {
-      if (available.size === 0 || missingDays.length > 7) return null;
+    const unpreparedDays = missingDays.length > 7
+      ? { count: missingDays.length, from: missingDays[0]!, to: missingDays[missingDays.length - 1]! }
+      : undefined;
+    if (!unpreparedDays) {
       for (const date of missingDays) {
         days.push(await (mode === "overview" ? this.liveOverviewDay(repository, input, date)
           : this.liveDay(repository, input, date)));
@@ -92,12 +120,11 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
       days.push(await (mode === "overview" ? this.liveOverviewDay(repository, input, day)
         : this.liveDay(repository, input, day)));
     }
-    // Prune yesterday's transient entries after the KST live boundary moves.
     for (const day of this.live.keys()) if (!liveDays.includes(day)) this.live.delete(day);
     const overviewDays = new Set([...liveDays, ...missingDays]);
     for (const day of this.liveOverview.keys()) if (!overviewDays.has(day)) this.liveOverview.delete(day);
     const liveAsOf = days.filter(day => liveDays.includes(day.day)).map(day => day.asOf).sort()[0];
-    return { read: liveAsOf === undefined ? read : { ...read, asOf: liveAsOf }, days };
+    return { read: liveAsOf === undefined ? read : { ...read, asOf: liveAsOf }, days, unpreparedDays };
   }
 
   private liveOverviewDay(repository: SessionStatisticsRepositoryPort, input: SessionStatisticsReadRequest,
@@ -121,7 +148,7 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
         target.value = value;
         return value;
       }).finally(() => { target.refreshing = undefined; });
-      if (target.value) void target.refreshing.catch(() => this.reportFailure());
+      if (target.value) void target.refreshing.catch(error => this.reportFailure("overview_live", error));
     }
     return target.value ? Promise.resolve(target.value) : target.refreshing!;
   }
@@ -142,7 +169,7 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
         .then(read => { const value = createSessionStatisticsDailyState(read, day, this.modelCatalog.snapshot());
           target.value = value; return value; })
         .finally(() => { target.refreshing = undefined; });
-      if (target.value) void target.refreshing.catch(() => this.reportFailure());
+      if (target.value) void target.refreshing.catch(error => this.reportFailure("day_live", error));
     }
     return target.value ? Promise.resolve(target.value) : target.refreshing!;
   }
@@ -150,14 +177,15 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
   private startCalculator(input: SessionStatisticsReadRequest): void {
     if (this.started || this.closed) return;
     this.started = true;
+    const quiet: { memory: QuietTickMemory } = { memory: undefined };
     const tick = async () => {
       if (this.closed) return;
       let computed = false;
       try {
         computed = await calculateSessionStatisticsDay(await this.dailyRepositoryProvider(), {
           ...input, day: null, asOf: this.now().toISOString(),
-        }, this.modelCatalog.snapshot());
-      } catch { this.reportFailure(); }
+        }, this.modelCatalog.snapshot(), quiet, error => this.reportFailure("probe", error));
+      } catch (error) { this.reportFailure("tick", error); }
       if (!this.closed) {
         this.timer = setTimeout(run, computed ? 0 : 60_000);
         this.timer.unref();
@@ -168,7 +196,17 @@ export class SessionStatisticsDailyService extends SessionStatisticsService {
     this.timer.unref();
   }
 
-  private reportFailure(): void {
-    console.warn({ cause_code: "SESSION_STATISTICS_DAILY_REFRESH_FAILED" });
+  /** One warning per failure; never the query text, bound values, or the stack. */
+  private reportFailure(site: string, error: unknown): void {
+    const code = error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
+      ? error.code.slice(0, 32) : undefined;
+    const message = error instanceof Error ? error.message : String(error);
+    this.warn({
+      cause_code: "SESSION_STATISTICS_DAILY_REFRESH_FAILED",
+      site,
+      error_name: error instanceof Error ? error.name : typeof error,
+      error_code: code,
+      message: message.slice(0, MAX_FAILURE_MESSAGE_CHARS),
+    }, "session statistics daily refresh failed");
   }
 }

@@ -22,6 +22,11 @@ import type {
 import { resolveCodexCliPath } from "@soulstream/executable-path";
 import { CodexExecTurnSummarizer } from
   "./codex_exec_turn_summarizer.js";
+import {
+  ModelChainTurnSummarizer,
+  type ChainAntigravityExecutor,
+  type ChainClaudeExecutor,
+} from "./turn_summary_model_chain.js";
 import { createPersistentInstructionExtractor } from
   "./persistent_instruction_extractor.js";
 import {
@@ -31,6 +36,7 @@ import {
 import { TurnSummaryPipeline } from "./turn_summary_pipeline.js";
 import { createTurnSummaryProviderRouter } from
   "./turn_summary_provider_router.js";
+import type { SummarySettingsReader } from "../settings/summary_settings.js";
 import { TurnSummaryRepository } from "./turn_summary_repository.js";
 import { SessionStoryCompletionSweep } from
   "./session_story_completion_sweep.js";
@@ -74,6 +80,7 @@ export function createLiveTurnSummaryPipeline(options: {
   readonly config: OrchServerEnvironmentConfig;
   readonly configPath: string;
   readonly modelCatalog: ModelCatalogSource;
+  readonly summarySettings: SummarySettingsReader;
   readonly sqlResolver: LiveDbSqlResolver;
   readonly registry: InMemoryNodeRegistry;
   readonly agentProfiles?: () => readonly AgentProfileIdentityOverlay[];
@@ -85,6 +92,8 @@ export function createLiveTurnSummaryPipeline(options: {
   >;
   readonly logger: TurnSummaryLogger;
   readonly warn: (message: string) => void;
+  readonly claudeExecutor?: ChainClaudeExecutor;
+  readonly antigravityExecutor?: ChainAntigravityExecutor;
   readonly overrides?: LiveTurnSummaryProductionOverrides;
 }): LiveTurnSummaryPipeline {
   if (options.overrides?.turnSummaryPipeline !== undefined) {
@@ -96,6 +105,7 @@ export function createLiveTurnSummaryPipeline(options: {
     options.configPath,
     options.logger,
     options.modelCatalog,
+    options.summarySettings,
   );
   const codexPath =
     options.overrides?.turnSummaryCodexPath ??
@@ -105,10 +115,21 @@ export function createLiveTurnSummaryPipeline(options: {
       "Codex turn-summary provider disabled: CLI path was not resolved from CODEX_CLI_PATH, PATH, or HOME",
     );
   }
-  const codexSummarizer = new CodexExecTurnSummarizer({
+  const codexExec = new CodexExecTurnSummarizer({
     ...(codexPath === undefined ? {} : { codexPath }),
     processEnv,
   });
+  const chainDeps = {
+    codex: codexExec,
+    ...(options.claudeExecutor === undefined ? {} : { claude: options.claudeExecutor }),
+    ...(options.antigravityExecutor === undefined
+      ? {}
+      : { antigravity: options.antigravityExecutor }),
+    info: (message: string) => options.logger.info?.(message),
+    antigravityEnabled: () => options.registry.isAntigravityEnabled(),
+  };
+  const codexSummarizer = new ModelChainTurnSummarizer({ ...chainDeps, purpose: "turn" });
+  const storyChain = new ModelChainTurnSummarizer({ ...chainDeps, purpose: "session" });
   const summarizer = createTurnSummaryProviderRouter({
     codex: codexSummarizer,
     ...(options.config.turn_summary_openai_key
@@ -120,7 +141,7 @@ export function createLiveTurnSummaryPipeline(options: {
   const storyFolder = new SessionStoryFoldService({
     repository: storyRepository,
     configService,
-    generator: codexSummarizer,
+    generator: storyChain,
     logger: options.logger,
   });
   const persistentInstructionExtractor = createPersistentInstructionExtractor({
@@ -144,6 +165,7 @@ export function createLiveTurnSummaryPipeline(options: {
   });
   const pipeline = new TurnSummaryPipeline({
     repository: turnSummaryRepository,
+    modelCatalog: options.modelCatalog,
     configService,
     summarizer,
     persistentInstructionExtractor,

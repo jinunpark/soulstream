@@ -1,43 +1,20 @@
+import { resolveLanguage } from "@soulstream/i18n";
+import { formatWorkspaceTime as workspaceTime } from "@seosoyoung/soul-ui/lib/format-workspace-time";
+import type { useTranslation } from "react-i18next";
 import type { CatalogFolder, SessionSummary } from "@seosoyoung/soul-ui";
 
 import type { MobilePlannerFolderOption } from "./mobile-planner-state";
 import { buildRunTree, type RunTreeNode } from "./folder-workspace-run-model";
-import type { PlannerDateNavItem } from "./V3Navigation";
 
-export function recentDates(today: string): PlannerDateNavItem[] {
-  const base = new Date(`${today}T12:00:00`);
-  return [0, 1, 2].map((offset) => {
-    const value = new Date(base);
-    value.setDate(base.getDate() - offset);
-    return {
-      date: dateKey(value),
-      label: `${new Intl.DateTimeFormat("ko-KR", {
-        month: "long",
-        day: "numeric",
-        weekday: "long",
-      }).format(value)}${offset === 0 ? " (오늘)" : ""}`,
-    };
-  });
-}
-
-export function dateKey(value: Date): string {
-  return [
-    value.getFullYear(),
-    String(value.getMonth() + 1).padStart(2, "0"),
-    String(value.getDate()).padStart(2, "0"),
-  ].join("-");
-}
-
+type Translate = ReturnType<typeof useTranslation>["t"];
 export function errorText(error: unknown): string {
   return error instanceof Error && error.message ? error.message : String(error);
 }
 
-export const AUTH_EXPIRED_MESSAGE = "로그인이 만료되었습니다. 다시 로그인해 주세요";
-
-export function writeFailureText(action: string, error: unknown): string {
+export function writeFailureText(action: string, error: unknown, t: Translate): string {
   return errorStatus(error) === 401
-    ? AUTH_EXPIRED_MESSAGE
-    : `${action} 실패 · ${errorText(error)}`;
+    ? t("sessions.authExpired")
+    : t("sessions.writeFailure", { action, detail: errorText(error) });
 }
 
 export function reportV3WriteFailure({
@@ -45,13 +22,15 @@ export function reportV3WriteFailure({
   error,
   notify,
   refreshAuthStatus,
+  t,
 }: {
   action: string;
   error: unknown;
   notify(message: string): void;
   refreshAuthStatus(): void;
+  t: Translate;
 }): string {
-  const message = writeFailureText(action, error);
+  const message = writeFailureText(action, error, t);
   notify(message);
   if (errorStatus(error) === 401) refreshAuthStatus();
   return message;
@@ -93,4 +72,8 @@ function errorStatus(error: unknown, seen = new Set<object>()): number | null {
   }
   const match = /\b([45]\d{2})\b/.exec(errorText(error));
   return match ? Number(match[1]) : null;
+}
+
+export function formatWorkspaceTime(value: string | null | undefined, language: string): string {
+  return workspaceTime(value, resolveLanguage(language, []));
 }

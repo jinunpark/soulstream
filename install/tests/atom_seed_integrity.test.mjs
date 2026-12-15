@@ -1,6 +1,6 @@
 // Integrity checks for the public atom seed.
 //
-// The seed and the two portraits are published byte-for-byte as reviewed; the
+// The seed and the portraits are published byte-for-byte as reviewed; the
 // sha256 comparison in the unit's verify step owns the byte-identity check.
 // This file checks the seed's internal contract:
 // shape, ordering, placeholders, link blocks, forbidden patterns, profile
@@ -18,38 +18,52 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildCreatePayload, placeholderKeys, validateSeed } from '../seed/load_atom_seed.mjs';
 
+import { readInstallerText } from '../seed/locales/installer-text.mjs';
+import { completeLanguages } from '../seed/locales/languages.mjs';
+import { readLocalizedSeed } from '../seed/locales/seed.mjs';
+import { forbiddenSeedText } from '../seed/locales/text.mjs';
+import { compareLinkBlocks, extractLinkBlocks, parseLinkBlockBody } from './support/seed_link_blocks.mjs';
+import { DEFINITION, DEFINITION_SEED_NAMES, LEAD, REVIEWER } from './support/default_agents.mjs';
+
 const SEED_PATH = fileURLToPath(new URL('../seed/atom-seed.json', import.meta.url));
-const PORTRAIT_PATHS = {
-  seosoyoung: fileURLToPath(new URL('../assets/portraits/seosoyoung.png', import.meta.url)),
-  'seosoyoung-pas': fileURLToPath(new URL('../assets/portraits/seosoyoung-pas.png', import.meta.url)),
-};
+const PORTRAIT_PATHS = Object.fromEntries(DEFINITION.agents.filter((agent) => agent.portrait)
+  .map((agent) => [agent.agent_id, fileURLToPath(new URL(`../${agent.portrait}`, import.meta.url))]));
 
 const SEED = JSON.parse(fs.readFileSync(SEED_PATH, 'utf8'));
 const CARDS = SEED.entries.filter((entry) => entry.entry_kind === 'card');
 const SYMLINKS = SEED.entries.filter((entry) => entry.entry_kind === 'symlink');
-const REPLACEMENTS = CARDS.filter((entry) => placeholderKeys(entry.content ?? '').length > 0);
 const UUID_RE = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
 
-function seedTexts() {
+function seedTexts(seed) {
   const rows = [];
-  for (const entry of SEED.entries) {
+  for (const entry of seed.entries) {
     rows.push([`title:${entry.key}`, entry.title ?? '']);
     rows.push([`content:${entry.key}`, entry.content ?? '']);
   }
-  for (const [name, key] of Object.entries(SEED.exported_keys)) {
+  for (const [name, key] of Object.entries(seed.exported_keys)) {
     rows.push([`exported:${name}`, String(key)]);
   }
   return rows;
 }
 
-test('seed shape: schema, entry counts, exported keys, roots', () => {
+test('seed shape: schema and roots', () => {
   assert.equal(SEED.schema_version, 1);
-  assert.equal(SEED.entries.length, 189);
-  assert.equal(CARDS.length, 159);
-  assert.equal(SYMLINKS.length, 30);
-  assert.equal(Object.keys(SEED.exported_keys).length, 20);
+  assert.equal(SEED.entries.length, 223);
+  assert.equal(CARDS.length, 185);
+  assert.equal(SYMLINKS.length, 38);
+  assert.equal(Object.keys(SEED.exported_keys).length, 24);
   const roots = SEED.entries.filter((entry) => (entry.parent ?? null) === null).map((entry) => entry.title);
   assert.deepEqual(roots, ['에이전트', '프로젝트', '실수 사례']);
+});
+
+test('the seed exports every name the default agent definition and the installer call', () => {
+  assert.ok(DEFINITION_SEED_NAMES.length > 0);
+  const installerPath = new URL('../install.sh', import.meta.url);
+  const installer = fs.readFileSync(installerPath, 'utf8');
+  const [, names] = /^ATOM_SEED_NAMES='([^']+)'$/m.exec(installer);
+  for (const name of new Set([...DEFINITION_SEED_NAMES, ...names.split(/\s+/)])) {
+    assert.ok(Object.hasOwn(SEED.exported_keys, name), `missing seed export: ${name}`);
+  }
 });
 
 test('validateSeed accepts the approved seed and rejects contract violations', () => {
@@ -81,38 +95,10 @@ test('validateSeed accepts the approved seed and rejects contract violations', (
   assert.throws(() => validateSeed(badExport), /does not exist/);
 });
 
-test('titles are non-empty and at most 50 code points', () => {
-  for (const entry of SEED.entries) {
-    assert.equal(typeof entry.title, 'string');
-    assert.ok(entry.title.length > 0, `empty title for ${entry.key}`);
-    assert.ok([...entry.title].length <= 50, `title over 50 code points: ${entry.key}`);
-  }
-});
-
-test('placeholders: 42 cards, 71 references, 62 distinct card keys, no card_id form', () => {
-  const cardKeys = new Set(CARDS.map((entry) => entry.key));
-  const distinct = new Set();
-  let references = 0;
-  for (const entry of REPLACEMENTS) {
-    for (const key of placeholderKeys(entry.content ?? '')) {
-      references += 1;
-      distinct.add(key);
-      assert.ok(cardKeys.has(key), `placeholder points at a non-card key: ${key}`);
-    }
-  }
-  assert.equal(REPLACEMENTS.length, 42);
-  assert.equal(references, 71);
-  assert.equal(distinct.size, 62);
-  for (const [, text] of seedTexts()) {
-    assert.equal(text.includes('{{card_id:'), false, 'seed must not use the {{card_id: placeholder form');
-  }
-  assert.equal(SYMLINKS.some((entry) => entry.content !== undefined), false, 'symlink entries must not carry content');
-});
-
-test('buildCreatePayload: 159 creates, seed order, positions, body under the Fastify limit', () => {
+test('buildCreatePayload: 185 creates, seed order, positions, body under the Fastify limit', () => {
   const installId = '00000000-0000-4000-8000-000000000000';
   const payload = buildCreatePayload(SEED, installId);
-  assert.equal(payload.creates.length, 159);
+  assert.equal(payload.creates.length, 185);
   assert.deepEqual(payload.creates.map((item) => item.temp_id), CARDS.map((entry) => entry.key));
   const size = Buffer.byteLength(JSON.stringify(payload));
   assert.ok(size < 1_048_576, `batch body is ${size} bytes`);
@@ -134,140 +120,26 @@ test('buildCreatePayload: 159 creates, seed order, positions, body under the Fas
 
 // --- link blocks -----------------------------------------------------------
 
-const ALLOWED_LINK_KEYS = new Set(['call', 'include', 'section', 'when', 'note', 'pick', 'axis', 'top', 'optional']);
-
-function extractLinkBlocks(markdown) {
-  const lines = String(markdown).split('\n');
-  const blocks = [];
-  let open = null;
-  for (const line of lines) {
-    if (open) {
-      const close = /^ {0,3}(`+|~+)\s*$/.exec(line);
-      if (close && close[1][0] === open.char && close[1].length >= open.length) {
-        blocks.push(open.body.join('\n'));
-        open = null;
-      } else {
-        let indent = 0;
-        while (indent < open.indent && line[indent] === ' ') indent += 1;
-        open.body.push(line.slice(indent));
-      }
-      continue;
-    }
-    const fence = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence && fence[3].trim() === 'link') open = { char: fence[2][0], length: fence[2].length, indent: fence[1].length, body: [] };
-  }
-  if (open) throw new Error('unclosed link code fence');
-  return blocks;
-}
-
-function parseScalar(raw) {
-  const value = raw.trim();
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  if (/^-?\d+$/.test(value)) return Number(value);
-  if (value.startsWith('"') && value.endsWith('"')) return value.slice(1, -1);
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'");
-  if (value.startsWith('[') && value.endsWith(']')) {
-    return value.slice(1, -1).split(',').map((part) => parseScalar(part));
-  }
-  return value;
-}
-
-function parseLinkBlockBody(body) {
-  const fields = {};
-  for (const line of body.split('\n')) {
-    if (line.trim() === '' || line.trim().startsWith('#')) continue;
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(line);
-    if (!match) throw new Error(`unreadable link block line: ${line}`);
-    const [, key, raw] = match;
-    if (!ALLOWED_LINK_KEYS.has(key)) throw new Error(`unknown link block key: ${key}`);
-    if (key in fields) throw new Error(`duplicate link block key: ${key}`);
-    fields[key] = parseScalar(raw);
-  }
-  const kinds = ['call', 'include', 'pick'].filter((key) => key in fields);
-  if (kinds.length !== 1) throw new Error('link block must contain exactly one of call, include, or pick');
-  const kind = kinds[0];
-  const isString = (value) => typeof value === 'string' && value.trim().length > 0;
-  if (kind === 'call') {
-    if (!isString(fields.call)) throw new Error('call must be a non-empty skill name');
-    for (const key of ['include', 'section', 'pick', 'axis', 'top', 'optional']) {
-      if (key in fields) throw new Error(`call has keys belonging to another link kind: ${key}`);
-    }
-  } else if (kind === 'include') {
-    if (!isString(fields.include)) throw new Error('include must be a non-empty document name');
-    for (const key of ['call', 'pick', 'axis', 'top', 'optional', 'when']) {
-      if (key in fields) throw new Error(`include has keys belonging to another link kind: ${key}`);
-    }
-    if ('section' in fields && typeof fields.section !== 'string') throw new Error('section must be a string');
-  } else {
-    if (fields.pick !== 'catalog') throw new Error('pick must be catalog');
-    if (!Array.isArray(fields.axis) || fields.axis.length === 0 || fields.axis.some((axis) => !isString(axis))) {
-      throw new Error('pick needs a non-empty string axis list');
-    }
-    for (const key of ['call', 'include', 'section', 'when']) {
-      if (key in fields) throw new Error(`pick has keys belonging to another link kind: ${key}`);
-    }
-    const top = 'top' in fields ? fields.top : 1;
-    const optional = 'optional' in fields ? fields.optional : false;
-    if (!Number.isInteger(top) || top < 1 || typeof optional !== 'boolean') throw new Error('bad pick top/optional');
-  }
-  for (const key of ['note', 'when']) {
-    if (key in fields && typeof fields[key] !== 'string') throw new Error(`${key} must be a string`);
-  }
-  return { kind, fields };
-}
-
-test('link blocks follow the load_skill rules and contain only placeholder node references', () => {
-  let blockCount = 0;
-  for (const entry of CARDS) {
-    for (const body of extractLinkBlocks(entry.content ?? '')) {
-      blockCount += 1;
-      assert.doesNotThrow(() => parseLinkBlockBody(body), `invalid link block in ${entry.key}`);
-      assert.equal(UUID_RE.test(body), false, `raw node id inside a link block of ${entry.key}`);
-      UUID_RE.lastIndex = 0;
-      for (const line of body.split('\n')) {
-        const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(line);
-        if (!match) continue;
-        if (!/node_?id/i.test(match[1])) continue;
-        assert.match(match[2].trim(), /^\{\{node_id:[^}]+\}\}$/, `node reference must be a placeholder in ${entry.key}`);
-      }
-    }
-  }
-  assert.ok(blockCount > 0, 'the seed is expected to contain link blocks');
+test('ja link block fixture resolves a translated include section outside example fences', () => {
+  const entry = { key: 'skill.fixture', title: 'fixture', content: "body_node_id: '{{node_id:skill.fixture.body}}'" };
+  const body = { key: 'skill.fixture.body', title: 'body', content: '## 원문' };
+  const caller = { key: 'caller', content: '```link\ninclude: fixture\nsection: 원문\n```' };
+  const original = [entry, body, caller];
+  const translatedCaller = {
+    ...caller,
+    content: '~~~~markdown\n```link\ninclude: example\n```\n~~~~\n' + caller.content.replace('원문', '見出し'),
+  };
+  const compare = (content) => compareLinkBlocks('ja', original, [entry, { ...body, content }, translatedCaller]);
+  assert.throws(() => compare('```markdown\n## 見出し\n```'), /ja caller link block #1 section "見出し" must match one heading in skill\.fixture\.body/);
+  compare('### `見出し` <!-- comment -->');
 });
 
 // --- forbidden patterns ----------------------------------------------------
 
-test('forbidden patterns: no UUID, email, non-loopback IPv4, private home path or .ts.net', () => {
-  const emailRe = /[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
-  const ipv4Re = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-  const homeRe = /\/home\/([^/\s"'`)\]}]+)/g;
-  const tsNetRe = /\.ts\.net\b/g;
-  for (const [where, text] of seedTexts()) {
-    assert.equal(UUID_RE.test(text), false, `UUID at ${where}`);
-    UUID_RE.lastIndex = 0;
-    for (const match of text.matchAll(emailRe)) {
-      const domain = match[1].toLowerCase();
-      assert.ok(domain === 'example.com' || domain === 'example.org', `email at ${where}: ${match[0]}`);
-    }
-    for (const match of text.matchAll(ipv4Re)) {
-      const [a] = match[0].split('.').map(Number);
-      const loopback = a === 127;
-      assert.ok(loopback, `non-loopback IPv4 at ${where}: ${match[0]}`);
-    }
-    for (const match of text.matchAll(homeRe)) {
-      if (['soulstream', 'user', '...'].includes(match[1])) continue;
-      assert.fail(`private home path at ${where}: ${match[0]}`);
-    }
-    tsNetRe.lastIndex = 0;
-    assert.equal(tsNetRe.test(text), false, `.ts.net at ${where}`);
-  }
-});
-
 // Every string in the seed, wherever it sits: object keys and values at any depth (entry key, title,
 // content, tags, parent, symlink target, exported keys and the rest). Locations name the entry key and
 // the field path only.
-function seedStringFields() {
+function seedStringFields(seed) {
   const rows = [];
   const walk = (value, where) => {
     if (typeof value === 'string') rows.push([where, value]);
@@ -279,44 +151,21 @@ function seedStringFields() {
       }
     }
   };
-  for (const [name, value] of Object.entries(SEED)) {
+  for (const [name, value] of Object.entries(seed)) {
     if (name === 'entries') continue;
     walk(value, `seed.${name}`);
   }
-  for (const entry of SEED.entries) walk(entry, `entry:${entry.key}`);
+  for (const entry of seed.entries) walk(entry, `entry:${entry.key}`);
   return rows;
 }
-
-test('forbidden patterns: no card, PR or issue numbers, date tags, private names or internal names', () => {
-  // The messages carry only the location and the pattern label, never the matched text.
-  const forbidden = [
-    ['card, PR or issue number', /(?:카드|PR|이슈|card|issue)\s*#\s*\d+/i],
-    ['number sign followed by three or more digits', /#\d{3,}/],
-    ['dated operating-standard tag', /\d{6}\s*운영\s*기준/i],
-    ['operating-standard tag', /운영\s*기준/i],
-    ['dated case tag', /사례\s*\d{6}/i],
-    ['private node, host or person name', /eiaserinnys|eias-linegames|linegames|silent-manari|netcup/i],
-    ['internal agent name', /utonium|roselin|bubbles|buttercup|blossom|astra/i],
-    ['internal agent name (carbon outside a model name such as gemini-4-carbon or Gemini Carbon)', /(?<!-)(?<!gemini )carbon/i],
-    ['internal deployment tool name', /haniel|하니엘/i],
-    ['private tool or project name', /\barbor\b|\/EB\/|E&B|kal 지침/i],
-    // Built from two pieces: the source guard bans the literal name in tracked files.
-    ['removed client name', new RegExp('kaleido' + 'scope', 'i')],
-    ['director address or quotation', /디렉터님|디렉터의 말|디렉터(?!리)/i],
-  ];
-  for (const [where, text] of seedStringFields()) {
-    for (const [label, pattern] of forbidden) {
-      assert.equal(pattern.test(text), false, `${where}: ${label}`);
-    }
-  }
-});
 
 // --- install profile arguments ---------------------------------------------
 
 test('agent_id / profile / mcp_profile arguments match the install profile set', () => {
+  const agentIds = new Set([...DEFINITION.agents.map((agent) => agent.agent_id), 'claude-default', 'codex-default', 'antigravity-default']);
   const allowed = {
-    agent_id: new Set(['seosoyoung', 'seosoyoung-pas', 'card-orchestrator', 'claude-default', 'codex-default', 'antigravity-default']),
-    agentId: new Set(['seosoyoung', 'seosoyoung-pas', 'card-orchestrator', 'claude-default', 'codex-default', 'antigravity-default']),
+    agent_id: agentIds,
+    agentId: agentIds,
     profile: new Set(['default', 'pas']),
     mcp_profile: new Set(['default', 'pas']),
   };
@@ -336,6 +185,21 @@ test('agent_id / profile / mcp_profile arguments match the install profile set',
     }
   }
   assert.ok(seen >= 4, `expected the seed profile arguments, found ${seen}`);
+});
+
+// --- first request path -----------------------------------------------------
+
+test('first request path: the PAS prefers the card lead for code cards and card-work links documents by relative url', () => {
+  const content = (key) => SEED.entries.find((entry) => entry.key === key)?.content ?? '';
+  const pasRole = content('seosoyoung.rules_pas.pas_role');
+  assert.ok(pasRole.includes('run=true'), 'pas_role must tell the PAS to run the card it creates');
+  const lead = LEAD.agent_id;
+  assert.match(pasRole, new RegExp(`코드를 고치는 카드[^\\n]*\`list_local_agents\`[^\\n]*\`${lead}\`[^\\n]*agent_id: "${lead}"`));
+  assert.match(pasRole, new RegExp(`코드 카드[^\\n]*\`${lead}\`[^\\n]*없거나[^\\n]*코드를 고치지 않는 카드[^\\n]*agent_id: "${REVIEWER.agent_id}"`));
+  assert.match(pasRole, new RegExp(`\`available: true\`[^\\n]*\`${lead}\`의 \`model_preset\`은 Claude의 가용 프리셋`));
+  const cardWork = content('skill.card_work.body');
+  assert.ok(cardWork.includes('/?document='), 'card-work must show the relative document link form');
+  assert.ok(cardWork.includes('document.id'), 'card-work must name the document id to use');
 });
 
 // --- portraits -------------------------------------------------------------
@@ -360,3 +224,227 @@ test('portraits: PNG signature, no text chunks, under 1 MiB', () => {
     for (const type of types) assert.equal(FORBIDDEN.has(type), false, `${name} portrait contains ${type}`);
   }
 });
+
+// --- self-growing install: new skills, catalog and guidance --------------------
+
+const entryByKey = (key) => SEED.entries.find((entry) => entry.key === key);
+const contentOf = (key) => entryByKey(key)?.content ?? '';
+const NEW_SKILLS = {
+  'skill.daily_review': 'daily-review',
+  'skill.skill_creator': 'skill-creator',
+  'skill.git_setup': 'git-setup',
+  'skill.html_make': 'html-make',
+};
+const HTML_PRESET = 'catalog.html_design_preset';
+const SHARD_KEYS = ['index_preset', 'apple_preset', 'astryx_preset'].map((name) => `${HTML_PRESET}.shard.${name}`);
+const NEWLY_WRITTEN_KEYS = [
+  ...Object.keys(NEW_SKILLS).flatMap((key) => [key, `${key}.body`]),
+  HTML_PRESET,
+  `${HTML_PRESET}.body`,
+  ...SHARD_KEYS,
+  'projects.root',
+  'common.soulstream_guide.settings',
+];
+
+test('new skills: structure card names the body card, body cards exist, skill-creator stays under 4,000 chars', () => {
+  for (const [key, name] of Object.entries(NEW_SKILLS)) {
+    const structure = entryByKey(key);
+    assert.equal(structure.title, name);
+    assert.equal(structure.parent, 'common.skills');
+    assert.ok(structure.content.includes(`body_node_id: '{{node_id:${key}.body}}'`), `${key} must point at its body card`);
+    assert.equal(entryByKey(`${key}.body`)?.parent, key, `${key}.body must sit under the skill`);
+    assert.ok(contentOf(`${key}.body`).length > 500, `${key} body is too short`);
+  }
+  assert.ok(contentOf('skill.skill_creator.body').length <= 4000);
+});
+
+test('agent skill symlinks: the main agent gets the seven restored and new skills, the PAS gets recurring-jobs', () => {
+  const linked = (parent) => SYMLINKS.filter((entry) => entry.parent === parent).map((entry) => entry.title);
+  for (const name of ['recurring-jobs', 'skill-link-blocks', 'atom-tree-cleanup', 'daily-review', 'skill-creator', 'git-setup', 'html-make']) {
+    assert.ok(linked('seosoyoung.skills').includes(name), `seosoyoung.skills is missing ${name}`);
+  }
+  assert.ok(linked('seosoyoung.skills_pas').includes('recurring-jobs'));
+});
+
+test('html-design-preset catalog: three shards of 2,000 to 3,500 chars and an html-make that includes it', () => {
+  const structure = contentOf(HTML_PRESET);
+  assert.match(structure, /composition: bundle/);
+  assert.equal(entryByKey(HTML_PRESET).parent, 'common.catalogs');
+  assert.equal(entryByKey(`${HTML_PRESET}.body`).parent, HTML_PRESET);
+  for (const key of SHARD_KEYS) {
+    assert.ok(structure.includes(`node_id: {{node_id:${key}}}`), `catalog must list shard ${key}`);
+    assert.equal(entryByKey(key).parent, `${HTML_PRESET}.body`);
+    const size = [...contentOf(key)].length;
+    assert.ok(size >= 2000 && size <= 3500, `${key} has ${size} chars`);
+  }
+  const htmlMake = contentOf('skill.html_make.body');
+  assert.ok(htmlMake.includes('include: html-design-preset'));
+  assert.ok(htmlMake.includes('node "$AGENT_COMMON_FILES_DIR/skills/html-make/scripts/check-ui-css.mjs"'));
+  assert.ok(htmlMake.includes('register_attachment'));
+  assert.ok(htmlMake.includes('.local/artifacts/'));
+  assert.ok(htmlMake.includes('파일 저장소'));
+});
+
+test('new skill bodies only link to skills and catalogs that the seed carries', () => {
+  const skillNames = new Set(SEED.entries.filter((entry) => entry.parent === 'common.skills').map((entry) => entry.title));
+  const catalogNames = new Set(SEED.entries.filter((entry) => entry.parent === 'common.catalogs').map((entry) => entry.title));
+  for (const key of Object.keys(NEW_SKILLS)) {
+    for (const body of extractLinkBlocks(contentOf(`${key}.body`))) {
+      const { kind, fields } = parseLinkBlockBody(body);
+      if (kind === 'call') assert.ok(skillNames.has(fields.call), `${key} calls an unknown skill: ${fields.call}`);
+      if (kind === 'include') assert.ok(skillNames.has(fields.include) || catalogNames.has(fields.include), `${key} includes an unknown document: ${fields.include}`);
+    }
+  }
+});
+
+test('guidance cards carry the first-conversation, daily-review, repository and project-memory rules', () => {
+  const pasRole = contentOf('seosoyoung.rules_pas.pas_role');
+  for (const text of ['첫 대화 안내', '카드가 0장', '일간 정리', '`publish_chat_ui`', '「켜기」', 'Asia/Seoul', '저장소 연결 확인', '`git-setup`', '`list_worktrees`']) {
+    assert.ok(pasRole.includes(text), `pas_role is missing: ${text}`);
+  }
+  const projects = contentOf('projects.root');
+  for (const text of ['개요와 경로', '아키텍처와 결정', '개발 주의사항', '4,000자', '1,500자', '`initial_context`', '`atomReferences`', '`batch_page_operations`', '`expected_version`']) {
+    assert.ok(projects.includes(text), `projects.root is missing: ${text}`);
+  }
+  assert.ok(contentOf('skill.card_work.body').includes('프로젝트 지식 게이트'));
+  assert.ok(contentOf('skill.card_work.body').includes('저장소 미설정 오류'));
+  assert.ok(contentOf('skill.worktree_manager.body').includes('`git-setup`'));
+  assert.ok(contentOf('common.rules.skill_dispatch').includes('스크립트와 자산은 `$AGENT_COMMON_FILES_DIR/skills/<스킬명>/`에서 읽는다.'));
+  const settings = contentOf('common.soulstream_guide.settings');
+  for (const heading of ['## 개인 환경', '## 세션과 작업', '## 에이전트', '## 노드와 연결', '## 기록과 관리']) assert.ok(settings.includes(heading), `settings is missing ${heading}`);
+  for (const tab of ['Git과 저장소', '스킬과 카탈로그', 'AI 연결과 사용량', '파일 저장소']) assert.ok(settings.includes(tab), `settings is missing ${tab}`);
+  assert.ok(contentOf('common.soulstream_guide.config_files').includes('`AGENT_COMMON_FILES_DIR`'));
+});
+
+test('newly written seed text avoids the long hyphen, the middle dot and the em dash', () => {
+  for (const key of NEWLY_WRITTEN_KEYS) {
+    assert.equal(/[―·—]/.test(contentOf(key)), false, `forbidden dash or middle dot in ${key}`);
+  }
+});
+
+test('seed guidance names the settings tabs the way the dashboard does', () => {
+  const unified = SEED.entries.filter((entry) => /작업과 실행/.test(`${entry.title ?? ''}\n${entry.content ?? ''}`)).map((entry) => entry.key);
+  assert.deepEqual(unified, [], 'the dashboard has no 작업과 실행 group');
+  const codingLogin = contentOf('common.soulstream_guide.coding_login');
+  assert.ok(codingLogin.includes('AI 연결과 사용량') && codingLogin.includes('노드와 연결'));
+  assert.ok(contentOf('common.soulstream_guide.first_window').includes('AI 연결과 사용량'));
+  const staleTab = /설정 → 코딩 에이전트|설정 → 에이전트 프로필|에이전트와 노드/;
+  const stale = SEED.entries.filter((entry) => staleTab.test(entry.content ?? '')).map((entry) => entry.key);
+  assert.deepEqual(stale, [], 'settings tabs must use the dashboard labels');
+});
+
+const adminMark = { ko: '(관리자)', en: ' (Admin)', ja: '（管理者）', 'zh-Hans': '（管理员）' };
+const buttonQuotes = { ko: ['「', '」'], en: ['“', '”'], ja: ['「', '」'], 'zh-Hans': ['“', '”'] };
+
+for (const lang of completeLanguages) {
+  const { seed } = readLocalizedSeed(SEED_PATH, lang);
+  const cards = seed.entries.filter((entry) => entry.entry_kind === 'card');
+  const file = new URL(`../../packages/i18n/src/locales/${lang}/settings.json`, import.meta.url);
+  const dictionary = JSON.parse(fs.readFileSync(file, 'utf8'));
+
+  test(`${lang} titles are non-empty and at most 50 code points`, () => {
+    for (const entry of seed.entries) {
+      assert.equal(typeof entry.title, 'string');
+      assert.ok(entry.title.length > 0, `empty title for ${entry.key}`);
+      assert.ok([...entry.title].length <= 50, `title over 50 code points: ${entry.key}`);
+    }
+  });
+
+  test(`${lang} placeholders: 52 cards, 85 references, 73 distinct card keys, no card_id form`, () => {
+    const replacements = cards.filter((entry) => placeholderKeys(entry.content ?? '').length > 0);
+    const symlinks = seed.entries.filter((entry) => entry.entry_kind === 'symlink');
+    const cardKeys = new Set(cards.map((entry) => entry.key));
+    const distinct = new Set();
+    let references = 0;
+    for (const entry of replacements) {
+      for (const key of placeholderKeys(entry.content ?? '')) {
+        references += 1;
+        distinct.add(key);
+        assert.ok(cardKeys.has(key), `placeholder points at a non-card key: ${key}`);
+      }
+    }
+    assert.equal(replacements.length, 52);
+    assert.equal(references, 85);
+    assert.equal(distinct.size, 73);
+    for (const [, text] of seedTexts(seed)) {
+      assert.equal(text.includes('{{card_id:'), false, 'seed must not use the {{card_id: placeholder form');
+    }
+    assert.equal(symlinks.some((entry) => entry.content !== undefined), false, 'symlink entries must not carry content');
+  });
+
+  test(`${lang} link blocks follow the load_skill rules and contain only placeholder node references`, () => {
+    let blockCount = 0;
+    for (const entry of cards) {
+      for (const body of extractLinkBlocks(entry.content ?? '')) {
+        blockCount += 1;
+        assert.doesNotThrow(() => parseLinkBlockBody(body), `invalid link block in ${entry.key}`);
+        assert.equal(UUID_RE.test(body), false, `raw node id inside a link block of ${entry.key}`);
+        UUID_RE.lastIndex = 0;
+        for (const line of body.split('\n')) {
+          const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(line);
+          if (!match) continue;
+          if (!/node_?id/i.test(match[1])) continue;
+          assert.match(match[2].trim(), /^\{\{node_id:[^}]+\}\}$/, `node reference must be a placeholder in ${entry.key}`);
+        }
+      }
+    }
+    assert.ok(blockCount > 0, 'the seed is expected to contain link blocks');
+  });
+
+  if (lang !== 'ko') {
+    test(`${lang} link blocks match the Korean seed and resolve include sections`, () => {
+      compareLinkBlocks(lang, CARDS, cards);
+    });
+  }
+
+  test(`${lang} forbidden patterns: seed titles, content and exports contain only public text`, () => {
+    for (const [where, text] of seedTexts(seed)) {
+      const violation = forbiddenSeedText(text);
+      assert.equal(violation, undefined, `${where}: ${violation}`);
+    }
+  });
+
+  test(`${lang} all seed strings follow the public seed text rules`, () => {
+    for (const [where, text] of seedStringFields(seed)) {
+      const violation = forbiddenSeedText(text);
+      assert.equal(violation, undefined, `${where}: ${violation}`);
+    }
+  });
+
+  test(`${lang} installer text uses the dashboard coding agent login path`, () => {
+    const expected = `${dictionary.title} → ${dictionary.tabs.coding_agents.label}`;
+    assert.equal(readInstallerText(lang).codingAgentsPath, expected);
+  });
+
+  test(`${lang} card question guidance names the ask-back button the way the dashboard does`, () => {
+    const cardsFile = new URL(`../../packages/i18n/src/locales/${lang}/cards.json`, import.meta.url);
+    const [open, close] = buttonQuotes[lang];
+    const button = `${open}${JSON.parse(fs.readFileSync(cardsFile, 'utf8')).askBack}${close}`;
+    for (const key of ['seosoyoung.rules_pas.persistent_report', 'skill.card_work.body']) {
+      const content = seed.entries.find((entry) => entry.key === key).content;
+      assert.ok(content.includes(button), `${key} does not name the ask-back button ${button}`);
+      assert.ok(!content.includes('質問を返す'), `${key} still uses an old ask-back button name`);
+    }
+  });
+
+  test(`${lang} settings card lists every dashboard group and tab with the same admin marks`, () => {
+    const source = fs.readFileSync(new URL('../../unified-dashboard/client/components/config/configTabs.ts', import.meta.url), 'utf8');
+    const tabs = [...source.matchAll(/\{ id: "(\w+)", label: "([^"]+)",[^\n]*?group: "(\w+)", adminOnly: (true|false)/g)]
+      .map(([, id, , group, admin]) => ({ label: dictionary.tabs[id].label, group, adminOnly: admin === 'true' }));
+    const groups = [...source.matchAll(/\{ id: "(\w+)", label: "([^"]+)" \}/g)].map(([, id]) => dictionary.groups[id]);
+    assert.equal(tabs.length, 25, 'expected 25 CONFIG_TABS labels');
+    assert.equal(groups.length, 5, 'expected 5 CONFIG_TAB_GROUPS labels');
+    const settings = seed.entries.find((entry) => entry.key === 'common.soulstream_guide.settings').content;
+    for (const group of groups) assert.ok(settings.includes(`## ${group}\n`), `settings is missing the group heading ${group}`);
+    for (const tab of tabs) {
+      const marked = `- ${tab.label}${adminMark[lang]}:`;
+      const line = settings.split('\n').find((text) => text.startsWith(`- ${tab.label}:`) || text.startsWith(marked));
+      assert.ok(line, `settings is missing a line for the tab ${tab.label}`);
+      assert.equal(line.startsWith(marked), tab.adminOnly, `admin mark of ${tab.label} differs from configTabs.ts`);
+    }
+    if (lang === 'ko') {
+      const guide = contentOf('skill.soulstream_guide.body');
+      assert.ok(!guide.includes('세 묶음') && guide.includes('네 묶음'), 'the guide skill must say four groups');
+    }
+  });
+}

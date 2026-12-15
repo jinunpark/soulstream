@@ -7,6 +7,7 @@ import { registerCardRoutes } from "../src/cards/card_routes.js";
 import { executeMcpTool } from "../src/mcp/tool_executor.js";
 import type { McpCallContext, McpHostOptions } from "../src/mcp/types.js";
 import { appendCardEventTx } from "./card-work-postgres-fixture.js";
+import { prepareCardDeliverySchema } from "./card-reminder-postgres-fixture.js";
 
 let h: PagePostgresHarness, cards: CardControlPlaneService;
 const human = { actorKind: "user" as const, actorSessionId: null, actorUserId: "director" };
@@ -19,7 +20,7 @@ const wakeIn = (ms: number) => new Date(Date.now() + ms).toISOString();
 const HOUR = 60 * 60 * 1000;
 
 beforeAll(async () => {
-  h = await createPagePostgresHarness();
+  h = await createPagePostgresHarness(); await prepareCardDeliverySchema(h);
   await h.sql`INSERT INTO folders(id,name) VALUES('wait','검증 대기')`;
   await h.sql`INSERT INTO sessions(session_id,status) VALUES('owner','running')`;
   cards = new CardControlPlaneService(createFolderContentSqlAdapter(h.liveSql), { appendEventTx: appendCardEventTx });
@@ -191,7 +192,7 @@ it("keeps status_changed_at when resetting the wait and preserves the fields on 
 it("clears the wait through the other status-writing entrypoints", async () => {
   const reviewId = await makeCard();
   await enterWait(reviewId);
-  await cards.requestCardReview({ actorKind: "agent", actorSessionId: cardSession.get(reviewId)!, cardId: reviewId, idempotencyKey: key() });
+  await cards.requestCardReview({ actorKind: "agent", actorSessionId: cardSession.get(reviewId)!, cardId: reviewId, report: "결과 보고", idempotencyKey: key() });
   expect(await stored(reviewId)).toMatchObject({ status: "review", wake_at: null, waiting_for: null });
 
   const questionId = await makeCard();

@@ -7,13 +7,25 @@ export const dialoguesInventory = [
   {
     section: "folders",
     id: "project-create",
-    name: "새 폴더 · 프로젝트",
+    name: "새 폴더",
+    component: "ProjectDialog",
+  },
+  {
+    section: "folders",
+    id: "project-create-child",
+    name: "새 하위 폴더",
     component: "ProjectDialog",
   },
   {
     section: "folders",
     id: "project-edit",
-    name: "폴더 편집 · 프로젝트",
+    name: "폴더 설정",
+    component: "ProjectDialog",
+  },
+  {
+    section: "folders",
+    id: "project-edit-child",
+    name: "폴더 설정 · 하위 폴더",
     component: "ProjectDialog",
   },
   {
@@ -42,14 +54,8 @@ export const dialoguesInventory = [
   },
   {
     section: "folders",
-    id: "folder-settings",
-    name: "폴더 설정",
-    component: "FolderSettingsDialog",
-  },
-  {
-    section: "folders",
     id: "parent-move",
-    name: "다른 프로젝트로 이동",
+    name: "다른 폴더로 이동",
     component: "FolderParentMoveDialog",
   },
   {
@@ -97,8 +103,8 @@ export const dialoguesInventory = [
   {
     section: "sessions",
     id: "search",
-    name: "세션·폴더 검색",
-    component: "SearchModal",
+    name: "세션 검색",
+    component: "V3SearchModal",
   },
   {
     section: "cards",
@@ -121,7 +127,7 @@ export const dialoguesInventory = [
   {
     section: "settings",
     id: "settings",
-    name: "서버 설정 · 모든 탭",
+    name: "설정 · 모든 탭",
     component: "ConfigModal",
   },
   {
@@ -155,34 +161,16 @@ export const dialoguesInventory = [
     component: "confirmPersistentSessionRelease",
   },
   {
-    section: "settings",
-    id: "ritual",
-    name: "아침 정리",
-    component: "RitualModal",
+    section: "overlays",
+    id: "reference-add",
+    name: "참고 자료 추가",
+    component: "ProjectDialog",
   },
   {
     section: "overlays",
-    id: "atom-add",
-    name: "atom 컨텍스트 추가",
-    component: "ProjectContextEditor",
-  },
-  {
-    section: "overlays",
-    id: "atom-edit",
-    name: "atom 컨텍스트 편집",
-    component: "ProjectContextEditor",
-  },
-  {
-    section: "overlays",
-    id: "defaults-add",
-    name: "기본 에이전트 추가",
-    component: "ProjectContextEditor",
-  },
-  {
-    section: "overlays",
-    id: "defaults-edit",
-    name: "기본 에이전트 편집",
-    component: "ProjectContextEditor",
+    id: "reference-edit",
+    name: "참고 자료 고치기",
+    component: "ProjectDialog",
   },
   {
     section: "overlays",
@@ -216,12 +204,6 @@ export const dialoguesInventory = [
   },
   {
     section: "overlays",
-    id: "document-overlay",
-    name: "보드 문서 편집기 확대",
-    component: "FolderDocumentOverlay / MarkdownDocumentPanel",
-  },
-  {
-    section: "overlays",
     id: "document-reader",
     name: "링크 문서 읽기",
     component: "DocumentReaderDialog",
@@ -231,12 +213,6 @@ export const dialoguesInventory = [
     id: "v3-sheet",
     name: "모바일 작업 액션 시트",
     component: "V3ContextMenu",
-  },
-  {
-    section: "overlays",
-    id: "folder-sheet",
-    name: "모바일 폴더 액션 시트",
-    component: "FolderContextMenu",
   },
   {
     section: "overlays",
@@ -253,11 +229,3 @@ export const dialoguesInventory = [
   { section: "overlays", id: "card-attachments", name: "카드 첨부 미리보기", component: "CardCheckItems / CardTimeline" },
 ] as const;
 export type DialogueId = (typeof dialoguesInventory)[number]["id"];
-export const dialoguesSections = [
-  { id: "folders", title: "폴더" },
-  { id: "sessions", title: "세션" },
-  { id: "cards", title: "카드와 첨부" },
-  { id: "documents", title: "문서와 보드" },
-  { id: "settings", title: "설정" },
-  { id: "overlays", title: "팝오버와 확대" },
-] as const;

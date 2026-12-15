@@ -13,6 +13,10 @@ import {
   type OrchServerTsConfig,
 } from "../config.js";
 import {
+  hostRequestLogLevel,
+  isHostRequestPath,
+} from "../control_plane/host_request_log_level.js";
+import {
   externalAccessLogPath,
   isExternalAccessRequestPath,
 } from "../external_access/external_access_paths.js";
@@ -33,7 +37,9 @@ const REDACTED_LOG_PATHS = [
   "cookie",
   "token",
   "authBearerToken",
+  "systemBearerToken", "SYSTEM_BEARER_TOKEN",
   "auth_bearer_token",
+  "system_bearer_token",
   "MCP_EXTERNAL_INGRESS_BEARER_TOKEN", "mcp_external_ingress_bearer_token",
   "jwtSecret",
   "jwt_secret",
@@ -47,7 +53,9 @@ const REDACTED_LOG_PATHS = [
   "*.cookie",
   "*.token",
   "*.authBearerToken",
+  "*.systemBearerToken", "*.SYSTEM_BEARER_TOKEN",
   "*.auth_bearer_token",
+  "*.system_bearer_token",
   "*.MCP_EXTERNAL_INGRESS_BEARER_TOKEN", "*.mcp_external_ingress_bearer_token",
   "*.jwtSecret",
   "*.jwt_secret",
@@ -148,7 +156,10 @@ export function registerProductionLogging(
       request.log.warn(fields, "HTTP request completed");
       return;
     }
-    request.log.info(fields, "HTTP request completed");
+    const level = isHostRequestPath(fields.path)
+      ? hostRequestLogLevel(fields.statusCode, fields.durationMs)
+      : "info";
+    request.log[level](fields, "HTTP request completed");
   });
 }
 

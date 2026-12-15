@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { inputControlClassName, inputFieldClassName } from "@seosoyoung/soul-ui/components/ui/input";
 
 /**
@@ -55,17 +56,18 @@ export function SettingsListHeader({ title, description, actions }: {
   );
 }
 
-export function SettingsListSection({ title, isEmpty, emptyText = "없음", children }: {
+export function SettingsListSection({ title, isEmpty, emptyText, children }: {
   title?: string;
   isEmpty: boolean;
   emptyText?: string;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   return (
     <div className="mb-4">
       {title ? <p className="mb-1 text-xs font-medium text-muted-foreground">{title}</p> : null}
       <div className="space-y-1">
-        {isEmpty ? <p className="px-2 py-1 text-xs text-muted-foreground">{emptyText}</p> : children}
+        {isEmpty ? <p className="px-2 py-1 text-xs text-muted-foreground">{emptyText ?? t("admin.config.empty")}</p> : children}
       </div>
     </div>
   );
@@ -90,6 +92,7 @@ export function SettingsListRow({ title, meta, selected, onSelect, portrait, bad
     <button
       type="button"
       data-settings-list-row
+      aria-current={selected ? "true" : undefined}
       className={`block w-full rounded-floor px-2 py-2 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${selected ? "bg-accent-blue/15 text-foreground" : "hover:bg-muted"}`}
       onClick={onSelect}
     >
@@ -101,6 +104,7 @@ export function SettingsListRow({ title, meta, selected, onSelect, portrait, bad
 
 /** 좁은 폭(640px 미만)에서 긴 부제를 세 줄로 접고 「더 보기」로 펼친다. 넘치지 않으면 단추가 없다. */
 function ClampedSubtitle({ text }: { text: string }) {
+  const { t } = useTranslation();
   const ref = useRef<HTMLParagraphElement>(null);
   const [open, setOpen] = useState(false);
   const [overflow, setOverflow] = useState(false);
@@ -118,7 +122,7 @@ function ClampedSubtitle({ text }: { text: string }) {
     <>
       <p ref={ref} data-v3-selectable-content="true" className={`text-xs text-muted-foreground ${open ? "" : "max-sm:line-clamp-3"}`}>{text}</p>
       {(overflow || open) && (
-        <button type="button" aria-expanded={open} className="mt-1 rounded-floor text-xs font-medium text-muted-foreground underline outline-none focus-visible:ring-2 focus-visible:ring-ring sm:hidden" onClick={() => setOpen(!open)}>{open ? "접기" : "더 보기"}</button>
+        <button type="button" aria-expanded={open} className="mt-1 rounded-floor text-xs font-medium text-muted-foreground underline outline-none focus-visible:ring-2 focus-visible:ring-ring sm:hidden" onClick={() => setOpen(!open)}>{open ? t("admin.config.collapse") : t("admin.config.expand")}</button>
       )}
     </>
   );
@@ -173,7 +177,7 @@ export function SettingsAlert({ children, scrollIntoView = false }: { children: 
     if (scrollIntoView) ref.current?.scrollIntoView?.({ block: "nearest", behavior: "instant" });
   }, [scrollIntoView]);
   return (
-    <div ref={ref} role="alert" data-v3-selectable-content="true" className="rounded-floor border border-accent-red/30 bg-accent-red/10 px-3 py-2 text-sm text-destructive-foreground" style={{ scrollMarginBottom: 'var(--v3-space-6)', wordBreak: 'keep-all', overflowWrap: 'anywhere' }}>
+    <div ref={ref} role="alert" data-v3-selectable-content="true" className="break-keep rounded-floor border border-accent-red/30 bg-accent-red/10 px-3 py-2 text-sm text-destructive-foreground" style={{ scrollMarginBottom: 'var(--v3-space-6)', overflowWrap: 'anywhere' }}>
       {children}
     </div>
   );
@@ -196,19 +200,27 @@ export function SettingsField({ label, hideLabel = false, children }: { label: s
 }
 
 /** 여러 줄 입력. 한 줄 입력(soul-ui Input)과 같은 표면과 포커스 모양을 쓰고 크기 조절은 끈다. */
-export function SettingsMultilineField({ label, labelHidden = false, value, rows = 5, placeholder, maxLength, onChange }: {
+export function SettingsMultilineField({ label, labelHidden = false, value, rows = 5, placeholder, maxLength, textareaRef, disabled, ariaInvalid, ariaDescribedBy, onChange }: {
   label: string;
   labelHidden?: boolean;
   value: string;
   rows?: number;
   placeholder?: string;
   maxLength?: number;
+  textareaRef?: Ref<HTMLTextAreaElement>;
+  disabled?: boolean;
+  ariaInvalid?: boolean;
+  ariaDescribedBy?: string;
   onChange(value: string): void;
 }) {
   return (
     <SettingsField label={label} hideLabel={labelHidden}>
       <span className={inputControlClassName} data-slot="input-control">
         <textarea
+          ref={textareaRef}
+          disabled={disabled}
+          aria-invalid={ariaInvalid}
+          aria-describedby={ariaDescribedBy}
           aria-label={label}
           rows={rows}
           value={value}

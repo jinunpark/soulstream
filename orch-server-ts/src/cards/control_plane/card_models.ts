@@ -1,42 +1,64 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { FolderOperationActorKind } from "@soulstream/mcp-contract";
 import { asRecord } from "@soulstream/wire-schema/json-record";
 import type {
   CardAssigneeFields,
+  FolderActorParams,
   FolderOperationRow,
   FolderOperationTargetKind,
 } from "./card_types.js";
 
+export type CardChangeScope = "summary" | "detail" | "deleted";
+
+export type CardUpdatedMeta = {
+  version?: number;
+  clientMutationId?: string;
+  actorKind?: "user" | "agent" | "system";
+  changeScopes?: readonly CardChangeScope[];
+  sourceFolderId?: string;
+  card?: Record<string, unknown>;
+  removedFromScope?: boolean;
+};
+
+export type CardActorParams = FolderActorParams & { clientMutationId?: string };
+
+const cardMutationContext = new AsyncLocalStorage<{ cardId: string; meta: CardUpdatedMeta }>();
+
+export function runCardMutation<T>(
+  cardId: string,
+  { actorKind, clientMutationId }: CardActorParams,
+  run: () => Promise<T>,
+  sourceFolderId?: string,
+): Promise<T> {
+  return cardMutationContext.run({ cardId, meta: {
+    actorKind: actorKind === "user" || actorKind === "system" ? actorKind : "agent",
+    ...(clientMutationId === undefined ? {} : { clientMutationId }),
+    ...(sourceFolderId === undefined ? {} : { sourceFolderId }),
+  } }, run);
+}
+
+export function currentCardMutationMeta(cardId: string): CardUpdatedMeta {
+  const context = cardMutationContext.getStore();
+  return context?.cardId === cardId ? context.meta : {};
+}
+
 export class CardVersionConflict extends Error {
   readonly statusCode = 409;
+  currentCard?: unknown;
 
   constructor(
     public readonly targetKind: FolderOperationTargetKind,
     public readonly targetId: string,
     public readonly expectedVersion: number,
     public readonly actualVersion: number,
+    cardNumber?: number | null,
   ) {
     super(
-      `folder ${targetKind} version conflict: ${targetId} expected version ${expectedVersion}, actual version ${actualVersion}`,
+      targetKind === "card"
+        ? `카드 ${cardNumber == null ? targetId : `#${cardNumber}`}의 판이 바뀌었습니다(읽은 판 ${expectedVersion}, 지금 판 ${actualVersion}). get_card로 다시 읽고 새 version으로 다시 부르세요.`
+        : `folder ${targetKind} version conflict: ${targetId} expected version ${expectedVersion}, actual version ${actualVersion}`,
     );
     this.name = "CardVersionConflict";
-  }
-}
-
-export class EmptyFolderPatchError extends Error {
-  readonly statusCode = 422;
-
-  constructor(public readonly targetKind: FolderOperationTargetKind) {
-    super(`folder ${targetKind} patch requires at least one field to update`);
-    this.name = "EmptyFolderPatchError";
-  }
-}
-
-export function assertFolderPatchHasFields(
-  targetKind: FolderOperationTargetKind,
-  fields: Record<string, unknown>,
-): void {
-  if (Object.values(fields).every((value) => value === undefined)) {
-    throw new EmptyFolderPatchError(targetKind);
   }
 }
 

@@ -1,3 +1,5 @@
+import {registerRoleRoutes,roleCatalog,roleRequirements} from "./role_routes.js";
+import type {LivePostgresSql} from "../runtime/live_db_sql.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   adminSettingsRouteAuthRequirements,
@@ -8,6 +10,7 @@ import {
   requireAdmin,
   type AdminAccessProvider,
 } from "./admin_access.js";
+import { LOCAL_OWNER_EMAIL } from "../auth/first_login_access.js";
 import {
   badRequest,
   hasOwn,
@@ -19,10 +22,11 @@ import {
 export { requireAdmin, type AdminAccessProvider } from "./admin_access.js";
 
 export type AdminDashboardUser = {
+  id?: string;
+  disabled?: boolean;
   email: string;
   displayName: string | null;
   isAdmin: boolean;
-  allowedFolderIds: string[];
   createdAt: string;
   createdBy: string | null;
 };
@@ -31,17 +35,18 @@ export type AdminUserCreateInput = {
   email: string;
   displayName?: string | null;
   isAdmin: boolean;
-  allowedFolderIds: string[];
   createdBy: string;
 };
 
 export type AdminUserUpdateInput = {
+  disabled?: boolean;
   displayName?: string | null;
   isAdmin?: boolean | null;
-  allowedFolderIds?: string[] | null;
 };
 
 export type AdminUsersRouteProvider = {
+  roleSql?: () => Promise<LivePostgresSql>;
+  agentActor?: AdminAccessProvider["agentActor"];
   currentEmail: AdminAccessProvider["currentEmail"];
   isAdminEmail: AdminAccessProvider["isAdminEmail"];
   listUsers: () => Promise<readonly AdminDashboardUser[]> | readonly AdminDashboardUser[];
@@ -80,7 +85,7 @@ const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const LAST_ADMIN_DETAIL = "At least one admin user is required";
 
 export const adminUsersRouteAuthRequirements = {
-  ...adminSettingsRouteAuthRequirements,
+  ...adminSettingsRouteAuthRequirements, ...roleRequirements,
   "GET /api/admin/users": true,
   "POST /api/admin/users": true,
   "PATCH /api/admin/users/:email": true,
@@ -92,6 +97,7 @@ export function registerAdminUsersRoutes(
   options: AdminUsersRouteOptions,
 ): void {
   registerAdminSettingsRoutes(app, options.provider);
+  registerRoleRoutes(app,options.provider);
   app.get("/api/admin/users", async (request, reply) => {
     const adminEmail = await requireAdmin(request, reply, options.provider);
     if (adminEmail === undefined) return reply;
@@ -100,7 +106,9 @@ export function registerAdminUsersRoutes(
       options.provider.listUsers(),
       options.provider.listFolders(),
     ]);
-    return reply.send({ users, folders });
+    if (!options.provider.roleSql) return reply.send({users,folders});
+    const catalog=await roleCatalog(await options.provider.roleSql());
+    return reply.send({...catalog,folders,users:users.map(u=>({...u,roleIds:catalog.assignments.filter(a=>a.principalKind==="user" && a.principalId===u.id).map(a=>a.roleId)}))});
   });
 
   app.post("/api/admin/users", async (request, reply) => {
@@ -134,6 +142,13 @@ export function registerAdminUsersRoutes(
       if (!body.ok) return badRequest(reply, body.message);
       const update = parsePatchBody(body.value);
       if (!update.ok) return badRequest(reply, update.message);
+
+      if (update.value.disabled === true || (update.value.isAdmin === false && targetEmail.value !== adminEmail)) {
+        const target = (await options.provider.listUsers()).find(user => user.email === targetEmail.value);
+        if (target?.isAdmin && !target.disabled && !(await options.provider.canRemoveAdmin(targetEmail.value))) {
+          return reply.code(400).send({ detail: LAST_ADMIN_DETAIL });
+        }
+      }
 
       if (
         targetEmail.value === adminEmail &&
@@ -195,11 +210,6 @@ function parseCreateBody(
   if (isAdmin.value === null) {
     return { ok: false, message: "isAdmin must be a boolean" };
   }
-  const allowedFolderIds = optionalFolderIds(body, "allowedFolderIds", []);
-  if (!allowedFolderIds.ok) return allowedFolderIds;
-  if (allowedFolderIds.value === null) {
-    return { ok: false, message: "allowedFolderIds must be an array" };
-  }
 
   return {
     ok: true,
@@ -207,7 +217,6 @@ function parseCreateBody(
       email: email.value,
       ...(displayName.value !== undefined ? { displayName: displayName.value } : {}),
       isAdmin: isAdmin.value ?? false,
-      allowedFolderIds: allowedFolderIds.value,
       createdBy: adminEmail,
     },
   };
@@ -227,10 +236,9 @@ function parsePatchBody(
     if (!isAdmin.ok) return isAdmin;
     update.isAdmin = isAdmin.value ?? null;
   }
-  if (hasOwn(body, "allowedFolderIds")) {
-    const allowedFolderIds = optionalFolderIds(body, "allowedFolderIds", undefined);
-    if (!allowedFolderIds.ok) return allowedFolderIds;
-    update.allowedFolderIds = allowedFolderIds.value ?? null;
+  if (hasOwn(body, "disabled")) {
+    if (typeof body.disabled !== "boolean") return { ok: false, message: "disabled must be a boolean" };
+    update.disabled = body.disabled;
   }
   return { ok: true, value: update };
 }
@@ -245,42 +253,16 @@ function optionalBooleanOrNull(
   return { ok: false, message: `${key} must be a boolean or null` };
 }
 
-function optionalFolderIds(
-  body: Record<string, unknown>,
-  key: string,
-  defaultValue: string[] | undefined,
-): Validation<string[] | null> {
-  if (!hasOwn(body, key)) {
-    return { ok: true, value: defaultValue ?? null };
-  }
-  const value = body[key];
-  if (value === null) return { ok: true, value: null };
-  if (!Array.isArray(value)) {
-    return { ok: false, message: `${key} must be an array` };
-  }
-  return { ok: true, value: normalizeFolderIds(value) };
-}
 
 function normalizeEmail(value: unknown): Validation<string> {
   if (typeof value !== "string") return { ok: false, message: "Invalid email" };
   const email = value.trim().toLowerCase();
-  if (!email || !EMAIL_RE.test(email)) {
+  if (email !== LOCAL_OWNER_EMAIL && (!email || !EMAIL_RE.test(email))) {
     return { ok: false, message: "Invalid email" };
   }
   return { ok: true, value: email };
 }
 
-function normalizeFolderIds(values: readonly unknown[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const value of values) {
-    const folderId = String(value).trim();
-    if (!folderId || seen.has(folderId)) continue;
-    seen.add(folderId);
-    result.push(folderId);
-  }
-  return result;
-}
 
 function sendProviderError(
   reply: FastifyReply,

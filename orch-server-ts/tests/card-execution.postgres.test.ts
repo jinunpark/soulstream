@@ -1,7 +1,6 @@
-import { readFile } from "node:fs/promises";
 import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
 import { createPagePostgresHarness, type PagePostgresHarness } from "./page/page_postgres_harness.js";
-import { prepareCardWorkSchema, appendCardEventTx, recordWorkReceipt } from "./card-work-postgres-fixture.js";
+import { appendCardEventTx, recordWorkReceipt } from "./card-work-postgres-fixture.js";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
 import { CardControlPlaneService } from "../src/cards/card_control_plane_service.js";
 import { CardDispatchRepository } from "../src/cards/card_dispatch_repository.js";
@@ -16,13 +15,10 @@ import { NodeCommandTransportError } from "../src/session/session_command_transp
 describe("user card execution transport",()=>{
   let h:PagePostgresHarness,cards:CardControlPlaneService;
   beforeAll(async()=>{
-    h=await createPagePostgresHarness(); await prepareCardWorkSchema(h);
-    await h.sql.unsafe(await readFile(new URL('../../packages/db-schema/sql/migrations/116_card_execution_requests.sql',import.meta.url),'utf8'));
-    await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
-    await h.sql.unsafe(await readFile(new URL('../../packages/db-schema/sql/migrations/113_card_orchestration.sql',import.meta.url),'utf8'));
+    h=await createPagePostgresHarness({ currentSchema: true });
     await h.sql`INSERT INTO folders(id,name) VALUES('work','작업'),('target','대상')`;
     cards=new CardControlPlaneService(createFolderContentSqlAdapter(h.liveSql),{appendEventTx:appendCardEventTx},
-      undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,{defaultExecutionNodeId:"eiaserinnys"});
+      undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined);
   },60000);
   afterAll(async()=>h?.cleanup());
   type FailureHooks=Pick<CardExecutionOptions,"onConfirmedFailureTx"|"onConfirmedFailureCommitted">;
@@ -126,14 +122,14 @@ describe("user card execution transport",()=>{
       }
       return {type:"ack",status:"ok"};
     }};
-    const runtime=await createCardDispatchRuntime({ defaultExecutionNodeId:"eiaserinnys",
+    const runtime=await createCardDispatchRuntime({ resolveAccountLanguage: async () => "en", defaultExecutionNodeId:()=>"node-a",
       sqlResolver:{resolveSql:async()=>h.liveSql,close:async()=>undefined},
       router:{selectNodeForCreate:({nodeId,profileId,modelPresetId}:{nodeId:string;profileId:string;modelPresetId?:string})=>({nodeId,profileId,modelPresetId:modelPresetId??"model"}),
         createSession,routeExistingSessionPendingCommand:routeExisting,waitForCreatedSession:async()=>true} as any,
       bridge:bridge as any,
       availability:{resolveForNode:()=>({available:true}),requireAvailable:()=>undefined} as any,
       notifier:{} as any,admin:{} as any,broadcaster:{append:()=>undefined} as any,warn:vi.fn(),
-      onFolderHeaderUpdated:async()=>undefined,usageSnapshot:()=>({}) as any,ensureSystemFolder:async()=>undefined,validateFolder:async()=>true,
+      onFolderHeaderUpdated:async()=>undefined,
       resolveSessionOwner,findUserByEmail,
     });
     try{
@@ -146,7 +142,7 @@ describe("user card execution transport",()=>{
         assignee:{kind:"agent",agentId:"profile"},nodeId:"node",modelPreset:"model"})).operation.target_id;
       const ownedCurrent=(await cards.getCard(ownedCard))!.card;
       await execution.execute({actorKind:"agent",actorSessionId:"owned-caller",actorUserId:null,cardId:ownedCard,expectedVersion:ownedCurrent.version,idempotencyKey:"owned-execution"});
-      expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({caller_info:{source:"system",email:ownerEmail,card_launch:true}}),expect.anything());
+      expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({caller_info:{source:"system",email:ownerEmail,language:"en",card_launch:true}}),expect.anything());
 
       const ownerlessCard=(await cards.createCard({actorKind:"user",actorSessionId:null,actorUserId:ownerEmail,folderId:"work",title:"주인 없는 실행",request:"수행",
         assignee:{kind:"agent",agentId:"profile"},nodeId:"node",modelPreset:"model"})).operation.target_id;
@@ -162,7 +158,7 @@ describe("user card execution transport",()=>{
       await h.sql`UPDATE cards SET assignee_kind='session',assignee_agent_id=NULL,assignee_session_id='existing-card-owner' WHERE id=${resumeCard}`;
       const resumeCurrent=(await cards.getCard(resumeCard))!.card;
       await execution.execute({actorKind:"agent",actorSessionId:"owned-caller",actorUserId:null,cardId:resumeCard,expectedVersion:resumeCurrent.version,idempotencyKey:"owned-resume"});
-      expect(routeExisting).toHaveBeenCalledWith(expect.objectContaining({caller_info:{source:"system",email:ownerEmail}}));
+      expect(routeExisting).toHaveBeenCalledWith(expect.objectContaining({caller_info:{source:"system",email:ownerEmail,language:"en"}}));
 
       const browserCard=(await cards.createCard({actorKind:"user",actorSessionId:null,actorUserId:ownerEmail,folderId:"work",title:"사람 실행",request:"수행",
         assignee:{kind:"agent",agentId:"profile"},nodeId:"node",modelPreset:"model"})).operation.target_id;
@@ -170,7 +166,7 @@ describe("user card execution transport",()=>{
       const browserExecution=await execution.execute({actorKind:"user",actorSessionId:null,actorUserId:ownerEmail,cardId:browserCard,
         expectedVersion:browserCurrent.version,idempotencyKey:"browser-execution"});
       const browserPayload=createSession.mock.calls.at(-1)![0];
-      expect(browserPayload.caller_info).toEqual({source:"browser",card_launch:true});
+      expect(browserPayload.caller_info).toEqual({source:"browser",language:"en",card_launch:true});
       expect(await h.sql`SELECT actor_user_id FROM card_execution_requests WHERE id=${browserExecution.execution.requestId}`)
         .toEqual([{actor_user_id:ownerEmail}]);
       expect(await resolveSessionOwner(browserExecution.execution.sessionId)).toEqual({
@@ -403,18 +399,12 @@ describe("user card execution transport",()=>{
     expect(await h.sql`SELECT state FROM card_execution_requests WHERE id=${result.execution.requestId}`).toEqual([{state:"succeeded"}]);
     expect(warn).not.toHaveBeenCalled();
   });
-  it("keeps evidence-free and automatic observe-mode requests pending",async()=>{
+  it("keeps evidence-free observe-mode requests pending",async()=>{
     const f=await fixture("pending");const planned=await f.service.execute(input(f.cardId,"scan-no-proof"));
     const warn=vi.fn();
     await f.service.observePendingForNode("node",warn);
     expect(await h.sql`SELECT state FROM card_execution_requests WHERE id=${planned.execution.requestId}`).toEqual([{state:"pending"}]);
     expect(f.launch).toHaveBeenCalledTimes(1);expect(f.ensure).not.toHaveBeenCalled();
-
-    const automatic=await automaticFixture();const observed=await automatic.service.execute(input(automatic.cardId,"scan-observe"));
-    expect(observed.execution.state).toBe("pending");
-    await automatic.service.observePendingForNode("node",warn);
-    expect(await h.sql`SELECT state FROM card_execution_requests WHERE id=${observed.execution.requestId}`).toEqual([{state:"pending"}]);
-    expect(automatic.launch).not.toHaveBeenCalled();expect(automatic.ensure).not.toHaveBeenCalled();
   });
   it("fails a pending request whose registration-less initializing owner exceeded the start timeout",async()=>{
     const f=await fixture("pending");
@@ -505,35 +495,6 @@ describe("user card execution transport",()=>{
     expect(await h.sql`SELECT state FROM card_execution_requests WHERE id=${ok.execution.requestId}`).toEqual([{state:"succeeded"}]);
     expect(await h.sql`SELECT state FROM card_execution_requests WHERE id=${broken.execution.requestId}`).toEqual([{state:"failed"}]);
   });
-  async function automaticFixture(){
-    const f=await fixture();
-    const runId=`run-${f.cardId}`,sessionId=`automatic-${f.cardId}`;
-    await h.sql`UPDATE cards SET status='queued' WHERE id=${f.cardId}`;
-    await h.sql`INSERT INTO card_orchestration_runs(id,policy_version,input_hash,snapshot,target,session_id,execution_token,lease_token,lease_expires_at,state)
-      VALUES(${runId},1,'hash','{}','{}',${sessionId},'execution-token','lease-token',NOW()+INTERVAL '1 hour','completed')`;
-    await h.sql`INSERT INTO card_orchestration_dispatches(run_id,card_id,session_id,node_id,input,launch_token,state)
-      VALUES(${runId},${f.cardId},${sessionId},'node','{}','worker-token','launching')`;
-    return {...f,sessionId};
-  }
-  it('automatic acceptance followed by review closes observation without changing card or token',async()=>{
-    const f=await automaticFixture();const first=await f.service.execute(input(f.cardId,'auto-accepted'));
-    expect(first.execution.state).toBe('pending');expect(f.launch).not.toHaveBeenCalled();
-    await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,card_id,model_preset) VALUES(${f.sessionId},'node','profile','running',${f.cardId},'model')`;
-    await recordWorkReceipt(h,f.sessionId,'running',f.proof);
-    await h.sql`UPDATE card_orchestration_dispatches SET state='running',input=${h.sql.json({execution:f.proof})} WHERE session_id=${f.sessionId}`;
-    await h.sql`UPDATE cards SET assignee_kind='session',assignee_session_id=${f.sessionId},assignee_agent_id=NULL,status='review' WHERE id=${f.cardId}`;
-    const result=await f.service.observe(f.cardId,first.execution.requestId,actor);
-    expect(result.execution.state).toBe('started');expect(result.card.status).toBe('review');
-    expect((await h.sql`SELECT launch_token FROM card_orchestration_dispatches WHERE session_id=${f.sessionId}`)[0]!.launch_token).toBe('worker-token');
-    expect(f.ensure).not.toHaveBeenCalled();
-  });
-  it('automatic rejection before acceptance closes the request without sending',async()=>{
-    const f=await automaticFixture();const first=await f.service.execute(input(f.cardId,'auto-rejected'));
-    await h.sql`UPDATE card_orchestration_dispatches SET state='rejected',reason='명백한 노드 거부' WHERE session_id=${f.sessionId}`;
-    await expect(f.service.observe(f.cardId,first.execution.requestId,actor)).rejects.toThrow('명백한 노드 거부');
-    expect((await h.sql`SELECT state FROM card_execution_requests WHERE id=${first.execution.requestId}`)[0]!.state).toBe('failed');
-    expect((await cards.getCard(f.cardId))!.card.status).toBe('queued');expect(f.launch).not.toHaveBeenCalled();expect(f.ensure).not.toHaveBeenCalled();
-  });
   it("settings save is atomic and refuses an assigned card",async()=>{
     const f=await fixture();const params={...input(f.cardId,"settings"),folderId:"target",nodeId:"next",agentId:"profile",modelPreset:"new"};
     await cards.saveExecutionSettings(params);
@@ -547,5 +508,51 @@ describe("user card execution transport",()=>{
     await h.sql`UPDATE cards SET status='queued' WHERE id=${f.cardId}`;
     await expect(cards.recordDispatch({cardId:f.cardId,sessionId:'automatic-competing',nodeId:'node',expectedVersion:(await cards.getCard(f.cardId))!.card.version})).rejects.toThrow('확인');
     await expect(cards.saveExecutionSettings({...input(f.cardId,"pending-write"),expectedVersion:(await cards.getCard(f.cardId))!.card.version,folderId:"target",nodeId:"next",agentId:"profile",modelPreset:"new"})).rejects.toThrow("확인");
+  });
+  it("keeps a running owner's card row and version on a late execution confirmation",async()=>{
+    const f=await fixture("pending");
+    const started=await f.service.execute(input(f.cardId,"late-confirmation"));
+    await recordWorkReceipt(h,started.execution.sessionId,"running",f.proof);
+    await cards.startCardWork({actorKind:"agent",actorSessionId:started.execution.sessionId,cardId:f.cardId,
+      expectedVersion:(await cards.getCard(f.cardId))!.card.version,idempotencyKey:"late-start",execution:f.proof});
+    await cards.setCardItems({actorKind:"agent",actorSessionId:started.execution.sessionId,cardId:f.cardId,
+      expectedVersion:(await cards.getCard(f.cardId))!.card.version,idempotencyKey:"late-items",items:["항목 하나"]});
+    const before=(await cards.getCard(f.cardId))!.card;
+    expect(before).toMatchObject({status:"running",assignee_kind:"session",assignee_session_id:started.execution.sessionId});
+    const checked=await f.service.observe(f.cardId,started.execution.requestId,actor);
+    expect(checked.execution.state).toBe("started");
+    const after=(await cards.getCard(f.cardId))!.card;
+    expect(after.version).toBe(before.version);
+    expect(after.status).toBe(before.status);
+    expect(after.assignee_kind).toBe(before.assignee_kind);
+    expect(after.assignee_session_id).toBe(before.assignee_session_id);
+  });
+  it("still starts a todo card and bumps its version on execution confirmation",async()=>{
+    const f=await fixture("pending");
+    const started=await f.service.execute(input(f.cardId,"early-confirmation"));
+    await recordWorkReceipt(h,started.execution.sessionId,"running",f.proof);
+    const before=(await cards.getCard(f.cardId))!.card;
+    expect(before.status).toBe("todo");
+    const checked=await f.service.observe(f.cardId,started.execution.requestId,actor);
+    expect(checked.execution.state).toBe("started");
+    const after=(await cards.getCard(f.cardId))!.card;
+    expect(after.status).toBe("running");
+    expect(after.version).toBe(before.version+1);
+  });
+  it("assigns the requesting session when execution confirmation changes the assignee",async()=>{
+    const made=await cards.createCard({actorKind:"user",actorSessionId:null,folderId:"work",title:"담당 교체",request:"요청",
+      assignee:{kind:"agent",agentId:"profile"},nodeId:"node",modelPreset:"model"});
+    const cardId=made.operation.target_id;
+    const sessionId=`confirm-${cardId}`;
+    await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,card_id,model_preset) VALUES(${sessionId},'node','profile','running',${cardId},'model')`;
+    const before=(await cards.getCard(cardId))!.card;
+    expect(before.assignee_kind).toBe("agent");
+    await cards.recordExecution({actorKind:"system",actorSessionId:null,cardId,sessionId,requestId:"confirm-request",
+      execution:{registrationId:"confirm-registration",executionCommandId:"confirm-command"},idempotencyKey:"confirm-assignee"});
+    const after=(await cards.getCard(cardId))!.card;
+    expect(after.assignee_kind).toBe("session");
+    expect(after.assignee_session_id).toBe(sessionId);
+    expect(after.status).toBe("running");
+    expect(after.version).toBe(before.version+1);
   });
 });

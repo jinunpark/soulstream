@@ -1,5 +1,6 @@
+import {folderPolicy} from "../board/board_access.js";
 import { isRecord } from "@soulstream/wire-schema/json-record";
-import type { ServiceCaller } from "../auth/service_caller.js";
+import { isServiceCaller, type ServiceCaller } from "../auth/service_caller.js";
 import type { FastifyRequest } from "fastify";
 
 import type {
@@ -10,6 +11,7 @@ import {
   firstAllowedSessionFolderId,
   type SessionResourceAccessProvider,
 } from "./session_resource_access.js";
+import { nonEmptyStringOrNull } from "../http/input_helpers.js";
 
 export type SessionCallerInfoResolver = (
   request: FastifyRequest | ServiceCaller,
@@ -79,26 +81,27 @@ async function prepareSessionCreate(
   optionalString(body, "folderId");
 
   delete payload.sourceSessionId;
-  if (sourceSessionId && !stringOrNull(payload.folderId)) {
+  if (sourceSessionId && !nonEmptyStringOrNull(payload.folderId)) {
     const sourceItem = await options.boardItems.getPrimarySessionBoardItem(sourceSessionId);
-    const inherited = stringOrNull(sourceItem?.folderId);
+    const inherited = nonEmptyStringOrNull(sourceItem?.folderId);
     if (inherited !== null) payload.folderId = inherited;
   }
 
-  const accessEmail = callerInfoEmail(bodyCallerInfo);
+  const accessEmail = isServiceCaller(input.request) ? callerInfoEmail(bodyCallerInfo) : null;
   const access = await options.access.resolveAccess({
     request: input.request,
     accessEmail,
   });
   if (access.restricted) {
-    let folderId = stringOrNull(payload.folderId);
-    if (folderId === null) {
+    let folderId = nonEmptyStringOrNull(payload.folderId);
+    if (folderId === null && !folderPolicy(access)) {
       folderId = firstAllowedSessionFolderId(access, await options.boardItems.listFolders());
       if (folderId !== null) payload.folderId = folderId;
     }
     await options.access.requireFolderAccess({
       request: input.request,
       accessEmail,
+      action:"use",
       folderId,
     });
   }
@@ -137,11 +140,7 @@ function optionalString(object: JsonObject, key: string): string | undefined {
 }
 
 function callerInfoEmail(callerInfo: JsonObject | null | undefined): string | null {
-  return stringOrNull(callerInfo?.email);
-}
-
-function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
+  return nonEmptyStringOrNull(callerInfo?.email);
 }
 
 function normalizeLifecycleError(error: unknown): SessionCreateLifecycleError {

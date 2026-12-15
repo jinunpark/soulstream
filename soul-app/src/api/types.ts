@@ -1,4 +1,4 @@
-import type { PersistentReportEntry } from '../../../packages/wire-schema/src/persistent_report';
+import type { PersistentReportEntry, PersistentReportMachineClosed } from '../../../packages/wire-schema/src/persistent_report';
 import type { CatalogSessionAssignment } from '../../../packages/wire-schema/src/catalog';
 import type { EventTruncation } from '../../../packages/wire-schema/generated/typescript/index';
 import type { ReviewState } from '../../../packages/wire-schema/src/session_review';
@@ -29,15 +29,6 @@ export interface PendingAttention {
   requiresDetail: boolean;
 }
 
-export interface PendingAttentionDeltaEntry {
-  revision: number;
-  value: PendingAttention | null;
-}
-
-export type PendingAttentionsDelta = Readonly<
-  Record<string, PendingAttentionDeltaEntry>
->;
-
 export interface LiveTextSnapshotStream {
   streamIdentity: string;
   text: string | null;
@@ -62,8 +53,12 @@ export interface LiveTextEventMetadata {
 
 export interface Session {
   /** REST/summary snapshot; live report projection is owned by sessionStore. */
+  lastActivity?: { kind: 'text' | 'thinking' | 'tool'; text: string; at: string } | null;
   persistentReport?: PersistentReportEntry[];
+  persistentReportMachineClosed?: PersistentReportMachineClosed[];
   cardId?: string | null;
+  /** /api/sessions가 카드 이름을 함께 보내는 서버에서만 채워진다. */
+  cardTitle?: string | null;
   /** server: agent_session_id. 세션의 정본 식별자. */
   agentSessionId: string;
   /** 표시명. null/미지정 시 last_message.preview 또는 "제목 없는 세션" fallback. */
@@ -86,6 +81,8 @@ export interface Session {
   reviewRequired?: boolean;
   /** 실행 상태와 독립된 검수 상태. old server 응답은 not_required로 정규화. */
   reviewState?: ReviewState;
+  /** 오래된 도구 기록이 보관 저장소로 옮겨진 세션. 없으면 false로 본다. */
+  historyArchived?: boolean;
   createdAt: string; // ISO 8601
   updatedAt: string; // ISO 8601
   eventCount?: number;
@@ -240,12 +237,8 @@ export type SessionEventType =
   | 'input_request'
   | 'input_request_expired'
   | 'input_request_responded'
-  | 'agent_updated'
-  | 'handoff_requested'
-  | 'handoff_occurred'
   | 'tool_approval_requested'
   | 'tool_approval_resolved'
-  | 'guardrail_tripwire'
   | 'realtime_status'
   | 'realtime_transcript'
   | 'claude_runtime_session_state'
@@ -332,15 +325,6 @@ export interface ToolApprovalResolvedPayload {
   source?: 'tap' | 'voice';
   call_id?: string;
   callId?: string;
-}
-
-export interface RealtimeStatusPayload {
-  status: string;
-  call_id?: string;
-  callId?: string;
-  message?: string;
-  raw_event_type?: string;
-  timestamp?: number;
 }
 
 export interface RealtimeTranscriptPayload {

@@ -1,3 +1,4 @@
+import { translate } from '../i18n/appI18n';
 import { plannerContextCount } from '../lib/planner-context-chips';
 import type { CatalogFolder } from './types';
 import type { CardDto } from './cardTypes';
@@ -6,7 +7,6 @@ import type { PlannerFolderStatus } from '../../../packages/soul-ui/src/lib/plan
 export interface PlannerPageWire {
   id: string;
   title: string;
-  daily_date: string | null;
   version: number;
   archived: boolean;
   metadata: Record<string, unknown>;
@@ -57,20 +57,6 @@ export interface PlannerPageSliceWire<T> {
   nextCursor: string | null;
 }
 
-export interface PlannerTodayWire {
-  attention: CardDto[];
-  running: CardDto[];
-  queued: CardDto[];
-  daily: {
-    page: PlannerPageWire;
-    blocks: PlannerBlockWire[];
-    state_vector: string;
-  };
-  memoBlocks: PlannerBlockWire[];
-  folders: PlannerFolderWire[];
-  reviewSessionIds: string[];
-}
-
 export interface PlannerFolderDetailWire {
   folder: CatalogFolder;
   page: PlannerPageWire;
@@ -92,7 +78,6 @@ export interface PlannerFolderDetail {
 export interface PlannerPage {
   id: string;
   title: string;
-  dailyDate: string | null;
   version: number;
   archived: boolean;
   metadata: Record<string, unknown>;
@@ -150,7 +135,8 @@ export interface PlannerFolder {
   folderId: string;
   folderSummary: PlannerFolderSummary | null;
   status: PlannerFolderStatus;
-  assignee: string;
+  /** null when the server reports no assignee. */
+  assignee: string | null;
   contextCount: number;
   progress: number | null;
   projectPageId: string | null;
@@ -164,17 +150,6 @@ export interface PlannerPageSlice<T> {
   nextCursor: string | null;
 }
 
-export interface PlannerToday {
-  attention: CardDto[];
-  running: CardDto[];
-  queued: CardDto[];
-  daily: { page: PlannerPage; blocks: PlannerBlock[]; stateVector: string };
-  projects: PlannerPage[];
-  memoBlocks: PlannerBlock[];
-  folders: PlannerFolder[];
-  reviewSessionIds: string[];
-}
-
 export interface PlannerFolderCollection {
   project: PlannerPage;
   folders: PlannerPageSlice<PlannerFolder>;
@@ -186,13 +161,12 @@ export interface PlannerFolderSession {
 
 export type PlannerFolderSessionPage = PlannerPageSlice<PlannerFolderSession>;
 
-type PlannerFolderParseSource = 'daily' | 'project' | 'project-page' | 'starred';
+type PlannerFolderParseSource = 'project' | 'project-page' | 'starred';
 
 export function parsePlannerPage(raw: PlannerPageWire): PlannerPage {
   return {
     id: raw.id,
     title: raw.title,
-    dailyDate: raw.daily_date,
     version: raw.version,
     archived: raw.archived,
     metadata: raw.metadata,
@@ -258,7 +232,7 @@ export function parsePlannerFolder(raw: PlannerFolderWire): PlannerFolder {
     folderId,
     folderSummary: folder,
     status: plannerFolderStatus(folder),
-    assignee: folder.assignee ?? '담당 미지정',
+    assignee: folder.assignee,
     contextCount: 0,
     progress: folder.itemTotal > 0
       ? Math.round((folder.completedItemCount / folder.itemTotal) * 100)
@@ -277,23 +251,6 @@ export function parsePlannerFolderPageSlice(
   return {
     items: parsePlannerFolders(raw.items, source),
     nextCursor: raw.nextCursor,
-  };
-}
-
-export function parsePlannerToday(raw: PlannerTodayWire): PlannerToday {
-  return {
-    attention: raw.attention,
-    running: raw.running,
-    queued: raw.queued,
-    daily: {
-      page: parsePlannerPage(raw.daily.page),
-      blocks: raw.daily.blocks.map(parsePlannerBlock),
-      stateVector: raw.daily.state_vector,
-    },
-    projects: [],
-    memoBlocks: raw.memoBlocks.map(parsePlannerBlock),
-    folders: parsePlannerFolders(raw.folders, 'daily'),
-    reviewSessionIds: raw.reviewSessionIds,
   };
 }
 
@@ -335,7 +292,7 @@ export function plannerFolderDetailToSummary(detail: PlannerFolderDetail): Plann
     folderId: detail.folder.id,
     folderSummary: summary,
     status: plannerFolderStatus(summary),
-    assignee: '담당 미지정',
+    assignee: null,
     contextCount: plannerContextCount(detail.blocks),
     progress: itemTotal ? Math.round(completedItemCount / itemTotal * 100) : null,
     projectPageId: null,
@@ -364,7 +321,7 @@ function plannerFolderStatus(
 
 function requiredFolderId(value: unknown): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error('폴더 응답에 folderId가 없습니다.');
+    throw new Error(translate('app-planner:error.folderResponseWithoutId'));
   }
   return value.trim();
 }

@@ -1,8 +1,9 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   ActivityIndicator,
-  Animated,
   FlatList,
+  Text,
   View,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -28,16 +29,20 @@ import { ManuscriptActivitySegment } from './ManuscriptActivitySegment';
 import { HistoryFetchError } from './HistoryFetchError';
 import { useTokens } from '../../theme';
 import { ChatNewMessageButton } from './ChatNewMessageButton';
+import { ChatJumpToMatchButton } from './ChatJumpToMatchButton';
 import { CollapsibleCaption, CollapsibleCaptionLine } from './CollapsibleCaption';
 import { LabeledDivider } from './LabeledDivider';
 import { ChatUiEventContextMenu } from '../chat-ui/ChatUiEventContextMenu';
 import { readChatUiPublication } from '../chat-ui/chatUiPublication';
+import { SearchArrivalSegment, type ArrivalRefs } from './searchArrivalSegment';
+import { SearchMarkedText } from './searchHighlight';
 
 // FlatList onEndReachedThreshold 시맨틱: remainingLength / viewportLength.
 // 1.0 = 끝까지 한 화면 분량이 남았을 때 미리 페치 트리거. inverted 모드에서는 위쪽(과거)
 // 으로 한 화면 더 가기 전에 다음 페이지가 도착하도록 하여 사용자 스크롤 시 보충 로딩이
 // 시각적으로 노출되지 않게 한다. (사용자 의도: "여유 있게 미리 요청")
 const PREFETCH_THRESHOLD = 1.0;
+const INITIAL_NUM_TO_RENDER = 15;
 
 export function isManuscriptNarration(
   item: ChatRenderItem,
@@ -74,9 +79,26 @@ interface Props {
   historyLoading: boolean;
   reachedTop: boolean;
   hasFetchError: boolean;
+  archiveThawing: boolean;
+  archiveUnavailable: boolean;
   retryFromError: () => void;
+  retryArchiveFromStart: () => void;
   mvcpEnabled: boolean;
+  /** 검색 표적 앞뒤 창을 읽는 동안. 아래(새 쪽) 받기 표시와 「최신으로」 단추를 켠다. */
+  anchorMode?: boolean;
+  /** 앵커 첫 창의 행 수. 앵커 모드 동안 이만큼은 가상화하지 않고 그려 잰다. */
+  anchorWindowSize?: number;
+  newerLoading?: boolean;
+  newerError?: boolean;
+  onRetryNewer?: () => void;
+  onPressLatest?: () => void;
+  arrivalRef?: ArrivalRefs;
   highlightedItemKey?: string | null;
+  /** 포커스된 행의 일치 단어 강조 검색어. */
+  highlightQuery?: string;
+  /** 포커스가 도구 행이면 그 행의 tool_start id. */
+  focusedToolEventId?: number | null;
+  onViewableItemsChanged?: (keys: string[]) => void;
   onContentSizeChange: (height: number) => void;
   onLayout?: (height: number) => void;
   onScrollToIndexFailed?: (info: {
@@ -87,6 +109,8 @@ interface Props {
   presentation?: 'default' | 'manuscript';
   showNewMessage?: boolean;
   onPressNewMessage?: () => void;
+  showJumpToMatch?: boolean;
+  onJumpToMatch?: () => void;
   onOpenReportCard?: (cardId: string) => void;
 }
 
@@ -108,18 +132,34 @@ export const ChatEventList = memo(function ChatEventList({
   historyLoading,
   reachedTop,
   hasFetchError,
+  archiveThawing,
+  archiveUnavailable,
   retryFromError,
+  retryArchiveFromStart,
   mvcpEnabled,
+  anchorMode = false,
+  anchorWindowSize = 0,
+  newerLoading = false,
+  newerError = false,
+  onRetryNewer,
+  onPressLatest,
+  arrivalRef,
   highlightedItemKey = null,
+  highlightQuery,
+  focusedToolEventId = null,
+  onViewableItemsChanged,
   onContentSizeChange,
   onLayout,
   onScrollToIndexFailed,
   presentation = 'default',
   showNewMessage = false,
   onPressNewMessage,
+  showJumpToMatch = false,
+  onJumpToMatch,
   onOpenReportCard,
 }: Props) {
   const t = useTokens();
+  const { t: translate } = useTranslation();
   const [activeSelection, setActiveSelection] = useState<{
     eventKey: string;
     model: MessageSelectionModel;
@@ -127,6 +167,16 @@ export const ChatEventList = memo(function ChatEventList({
   // 스트리밍 delta가 이어져도 선택 진입 시점의 본문을 고정한다. 그렇지 않으면 매 delta마다
   // 전체 선택이 다시 적용되어 사용자가 조절한 핸들 범위가 초기화된다.
   const closeSelection = useCallback(() => setActiveSelection(null), []);
+  const viewableHandlerRef = useRef(onViewableItemsChanged);
+  viewableHandlerRef.current = onViewableItemsChanged;
+  const handleViewableItemsChanged = useRef(({ viewableItems }: {
+    viewableItems: Array<{ key?: string | null }>;
+  }) => {
+    viewableHandlerRef.current?.(viewableItems
+      .map((entry) => entry.key)
+      .filter((key): key is string => typeof key === 'string'));
+  }).current;
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
 
   const selectText = useCallback((eventKey: string, model: MessageSelectionModel) => {
     setActiveSelection({ eventKey, model });
@@ -137,20 +187,53 @@ export const ChatEventList = memo(function ChatEventList({
       && isManuscriptNarration(item, items[index - 1]);
     const highlighted = item.key === highlightedItemKey
       || (item.kind === 'agent-message-group' && item.events.some((event) => event.key === highlightedItemKey));
-    return (
+    const row = (
       <ChatEventRow item={item} session={item.kind === 'event' || item.kind === 'typing' || item.kind === 'agent-message-group' || item.kind === 'activity' ? session : undefined} sessionId={sessionId} api={api}
         onRetryPending={onRetryPending} onRestorePending={onRestorePending}
         onRetryFailedDelivery={onRetryFailedDelivery} onRestoreFailedDelivery={onRestoreFailedDelivery}
         onOpenReportCard={onOpenReportCard}
         selection={activeSelection?.eventKey === item.key ? activeSelection.model : null}
         activeSelection={activeSelection}
-        highlighted={highlighted} highlightedItemKey={highlightedItemKey} selectText={selectText} closeSelection={closeSelection}
+        highlighted={highlighted} highlightedItemKey={highlightedItemKey}
+        highlightQuery={highlightQuery} focusedToolEventId={focusedToolEventId}
+        selectText={selectText} closeSelection={closeSelection}
         presentation={presentation} narration={narration} />
     );
-  }, [items, session, sessionId, api, onRetryPending, onRestorePending, onRetryFailedDelivery, onRestoreFailedDelivery, onOpenReportCard, activeSelection, highlightedItemKey, selectText, closeSelection, presentation]);
+    if (!highlighted) return row;
+    const target = arrivalRef && highlightQuery && item.kind === 'event' && item.event.type === 'assistant_message'
+      ? { query: highlightQuery, segment: arrivalRef.segment }
+      : null;
+    return (
+      <View collapsable={false} ref={arrivalRef?.cell}>
+        <SearchArrivalSegment.Provider value={target}>{row}</SearchArrivalSegment.Provider>
+      </View>
+    );
+  }, [arrivalRef, items, session, sessionId, api, onRetryPending, onRestorePending, onRetryFailedDelivery, onRestoreFailedDelivery, onOpenReportCard, activeSelection, highlightedItemKey, highlightQuery, focusedToolEventId, selectText, closeSelection, presentation]);
+
+  // 앵커 모드의 「최신으로」와 검색 일치의 「일치 위치로」는 목록 아래에 떠 있다. 떠 있는 동안
+  // 목록 끝 행(받기 표시, 실패 행, 생각 중)이 단추에 가리지 않도록 단추 줄 자리를 비운다.
+  // 일치 단추는 스크롤마다 켜지고 꺼지므로 일치가 잡혀 있는 동안 자리를 유지해 목록이 튀지 않게 한다.
+  const reserveFloating = (anchorMode && !!onPressLatest)
+    || (!!onJumpToMatch && (highlightedItemKey !== null || showJumpToMatch));
+  const newerRow = anchorMode && newerLoading ? (
+    <View testID="chat-newer-loading" style={styles.footerLoader}>
+      <ActivityIndicator color={accentColor} />
+    </View>
+  ) : anchorMode && newerError && onRetryNewer ? (
+    <HistoryFetchError testID="chat-newer-error" onRetry={onRetryNewer} />
+  ) : null;
+  const listHeader = newerRow || reserveFloating ? (
+    <>
+      {newerRow}
+      {reserveFloating ? (
+        <View testID="chat-floating-reserve" style={{ height: t.hitTarget.min + t.spacing.sm }} />
+      ) : null}
+    </>
+  ) : null;
 
   const list = (
     <FlatList
+      key={sessionId}
       ref={flatListRef}
       data={items}
       inverted
@@ -162,19 +245,21 @@ export const ChatEventList = memo(function ChatEventList({
       }}
       contentContainerStyle={styles.listContent}
       style={styles.list}
-      onEndReached={requestOlder}
+      onEndReached={anchorMode ? undefined : requestOlder}
       onEndReachedThreshold={PREFETCH_THRESHOLD}
       // F-H-1: onScroll 핸들러는 useChatHistoryPagination 훅이 제공 — frontier 너머 진입 시
       // 동기적 scrollToOffset(frontier, animated=false) clamp. scrollEventThrottle=16
       // (iOS 최대 60fps).
       onScroll={onScroll}
       onScrollBeginDrag={onScrollBeginDrag}
+      onViewableItemsChanged={handleViewableItemsChanged}
+      viewabilityConfig={viewabilityConfig}
       scrollEventThrottle={16}
-      // F-D: 빠른 위로 스크롤 시 prepend된 cell이 가상화 윈도우 밖이라 mount + measure
-      // 사이클 첫 프레임 동안 빈 박스로 노출되는 회귀를 완화한다.
-      initialNumToRender={40}
+      initialNumToRender={anchorMode
+        ? Math.max(INITIAL_NUM_TO_RENDER, anchorWindowSize)
+        : INITIAL_NUM_TO_RENDER}
       maxToRenderPerBatch={20}
-      windowSize={31}
+      windowSize={11}
       removeClippedSubviews={false}
       // F-A: over-bounce 영역 진입 시 native MVCP `_firstVisibleView` 측정 race가
       // contentOffset jump을 일으키는 회귀를 양쪽 끝 항상 차단으로 구조적으로 제거한다.
@@ -182,36 +267,59 @@ export const ChatEventList = memo(function ChatEventList({
       overScrollMode="never"
       maintainVisibleContentPosition={
         mvcpEnabled
-          ? { minIndexForVisible: 0, autoscrollToTopThreshold: 10 }
+          ? anchorMode
+            ? { minIndexForVisible: 0 }
+            : { minIndexForVisible: 0, autoscrollToTopThreshold: 10 }
           : undefined
       }
       onContentSizeChange={(_w, h) => onContentSizeChange(h)}
       onLayout={event => onLayout?.(event.nativeEvent.layout.height)}
       onScrollToIndexFailed={onScrollToIndexFailed}
+      ListHeaderComponent={listHeader}
       ListFooterComponent={
         historyLoading && !reachedTop ? (
           <View style={styles.footerLoader}>
             <ActivityIndicator color={accentColor} />
+            {archiveThawing ? (
+              <Text style={styles.footerLoaderText}>
+                {translate('app-chat:history.archiveThawing')}
+              </Text>
+            ) : null}
           </View>
         ) : hasFetchError && !reachedTop ? (
           <HistoryFetchError onRetry={retryFromError} />
+        ) : archiveUnavailable ? (
+          <HistoryFetchError
+            message={translate('app-chat:history.archiveUnavailable')}
+            onRetry={retryArchiveFromStart}
+          />
         ) : null
       }
     />
   );
-  if (presentation !== 'manuscript') return list;
+  const showFloatingActions =
+    (anchorMode && !!onPressLatest)
+    || (presentation === 'manuscript' && showNewMessage && !!onPressNewMessage && !anchorMode)
+    || (showJumpToMatch && !!onJumpToMatch);
   return (
     <View style={{ flex: 1 }}>
       {list}
-      {showNewMessage && onPressNewMessage ? (
+      {showFloatingActions ? (
         <View pointerEvents="box-none" style={{
           position: 'absolute',
           left: 0,
           right: 0,
           bottom: t.spacing.sm,
+          flexDirection: 'row',
+          justifyContent: 'center',
           alignItems: 'center',
+          gap: t.spacing.sm,
         }}>
-          <ChatNewMessageButton onPress={onPressNewMessage} />
+          {showJumpToMatch && onJumpToMatch ? <ChatJumpToMatchButton onPress={onJumpToMatch} /> : null}
+          {anchorMode && onPressLatest ? <ChatNewMessageButton onPress={onPressLatest} /> : null}
+          {!anchorMode && presentation === 'manuscript' && showNewMessage && onPressNewMessage ? (
+            <ChatNewMessageButton onPress={onPressNewMessage} />
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -232,6 +340,8 @@ interface RowProps {
   activeSelection: { eventKey: string; model: MessageSelectionModel } | null;
   highlighted: boolean;
   highlightedItemKey: string | null;
+  highlightQuery?: string;
+  focusedToolEventId?: number | null;
   selectText(eventKey: string, model: MessageSelectionModel): void;
   closeSelection(): void;
   presentation: 'default' | 'manuscript';
@@ -241,45 +351,59 @@ interface RowProps {
 const ChatEventRow = memo(function ChatEventRow({
   item, session, sessionId, api, onRetryPending, onRestorePending,
   onRetryFailedDelivery, onRestoreFailedDelivery, onOpenReportCard,
-  selection, activeSelection, highlighted, highlightedItemKey, selectText, closeSelection, presentation, narration,
+  selection, activeSelection, highlighted, highlightedItemKey,
+  highlightQuery, focusedToolEventId = null,
+  selectText, closeSelection, presentation, narration,
 }: RowProps) {
   const t = useTokens();
+  const { t: translate } = useTranslation();
+  const markedResultStyle = useMemo(() => highlighted && highlightQuery ? {
+    color: t.colors.codeText,
+    fontFamily: 'Courier',
+    fontSize: t.chatFontSize.meta,
+    lineHeight: t.chatFontSize.meta * t.lineHeightRatio,
+  } : undefined, [highlighted, highlightQuery, t]);
   if (item.kind === 'typing') return <TypingIndicator session={session}
     {...(presentation === 'manuscript' ? { presentation } : {})} />;
   if (item.kind === 'agent-message-group') {
     return (
-      <SearchFocusHighlight active={highlighted}>
-        <AgentMessageGroup count={item.events.length}>
-          {item.events.map((eventItem) => (
-            <ChatEventRow
-              key={eventItem.key}
-              item={eventItem}
-              session={session}
-              sessionId={sessionId}
-              api={api}
-              onRetryPending={onRetryPending}
-              onRestorePending={onRestorePending}
-              onRetryFailedDelivery={onRetryFailedDelivery}
-              onRestoreFailedDelivery={onRestoreFailedDelivery}
-              onOpenReportCard={onOpenReportCard}
-              selection={activeSelection?.eventKey === eventItem.key ? activeSelection.model : null}
-              activeSelection={activeSelection}
-              highlighted={eventItem.key === highlightedItemKey}
-              highlightedItemKey={highlightedItemKey}
-              selectText={selectText}
-              closeSelection={closeSelection}
-              presentation={presentation}
-              narration={false}
-            />
-          ))}
-        </AgentMessageGroup>
-      </SearchFocusHighlight>
+      <AgentMessageGroup count={item.events.length}>
+        {item.events.map((eventItem) => (
+          <ChatEventRow
+            key={eventItem.key}
+            item={eventItem}
+            session={session}
+            sessionId={sessionId}
+            api={api}
+            onRetryPending={onRetryPending}
+            onRestorePending={onRestorePending}
+            onRetryFailedDelivery={onRetryFailedDelivery}
+            onRestoreFailedDelivery={onRestoreFailedDelivery}
+            onOpenReportCard={onOpenReportCard}
+            selection={activeSelection?.eventKey === eventItem.key ? activeSelection.model : null}
+            activeSelection={activeSelection}
+            highlighted={eventItem.key === highlightedItemKey}
+            highlightedItemKey={highlightedItemKey}
+            highlightQuery={highlightQuery}
+            focusedToolEventId={focusedToolEventId}
+            selectText={selectText}
+            closeSelection={closeSelection}
+            presentation={presentation}
+            narration={false}
+          />
+        ))}
+      </AgentMessageGroup>
     );
   }
   if (item.kind === 'activity') return (
-    <SearchFocusHighlight active={highlighted}>
-      <ManuscriptActivitySegment item={item} sessionId={sessionId} api={api} />
-    </SearchFocusHighlight>
+    <ManuscriptActivitySegment
+      item={item}
+      sessionId={sessionId}
+      api={api}
+      highlighted={highlighted}
+      focusedToolEventId={highlighted ? focusedToolEventId : null}
+      highlightQuery={highlighted ? highlightQuery : undefined}
+    />
   );
   if (item.kind === 'turn-summary') {
     return (
@@ -336,7 +460,7 @@ const ChatEventRow = memo(function ChatEventRow({
     );
   }
   if (item.kind === 'event' && item.event.type === 'generation_started') {
-    const label = item.event.data.context_reset === true ? '새 세대 · 문맥 초기화' : '새 세대';
+    const label = translate(item.event.data.context_reset === true ? 'ui:chat.newGenerationReset' : 'ui:chat.newGeneration');
     return <SearchFocusHighlight active={highlighted}><LabeledDivider label={label} alignmentInset={presentation === 'manuscript' ? 'content' : 'avatar'}
       {...(presentation === 'manuscript' ? { lineColor: t.persistentSession.line } : {})} /></SearchFocusHighlight>;
   }
@@ -349,76 +473,25 @@ const ChatEventRow = memo(function ChatEventRow({
   }
   if (item.kind === 'tool') {
     return (
-      <SearchFocusHighlight active={highlighted}>
-        <>
-          <EventContextMenu
-            sessionId={sessionId}
-            event={item.start}
-            resultEvent={item.result}
-          >
-            <ToolEvent
-              start={item.start}
-              result={item.result}
-              sessionId={sessionId}
-              api={api}
-              presentation={presentation}
-            />
-          </EventContextMenu>
-          {item.summaries?.map((summary) => (
-            <TurnSummaryCaption
-              key={summary.key}
-              content={summary.content}
-              presentation={presentation}
-            />
-          ))}
-        </>
-      </SearchFocusHighlight>
-    );
-  }
-  const publication = item.event.type === 'assistant_message' ? readChatUiPublication(item.event.data) : null;
-  const hasChatUiText = publication?.kind === 'rich' || publication?.kind === 'unsupported';
-  const MessageMenu = hasChatUiText ? ChatUiEventContextMenu : EventContextMenu;
-  const selectionModel = createMessageSelectionModel(item.event);
-  const selectionActive =
-    selection !== null;
-  return (
-    <SearchFocusHighlight active={highlighted}>
       <>
-        <MessageMenu
+        <EventContextMenu
           sessionId={sessionId}
-          event={item.event}
-          onSelectText={hasChatUiText || selectionModel
-            ? (model) => selectText(item.key, model)
-            : undefined}
-          selectionActive={selectionActive}
+          event={item.start}
+          resultEvent={item.result}
         >
-          <EventRenderer
-            event={item.event}
+          <ToolEvent
+            start={item.start}
+            result={item.result}
             sessionId={sessionId}
-            session={session}
-            onRetryPending={onRetryPending}
-            onRestorePending={onRestorePending}
-            onRetryFailedDelivery={onRetryFailedDelivery}
-            onRestoreFailedDelivery={onRestoreFailedDelivery}
+            api={api}
             presentation={presentation}
-            narration={narration}
-            selectionModel={
-              selectionActive && selection
-                ? selection
-                : null
-            }
-            onSelectionDone={closeSelection}
+            highlighted={highlighted}
+            defaultExpanded={highlighted}
+            renderResult={highlighted && highlightQuery ? (text) => (
+              <SearchMarkedText text={text} query={highlightQuery} style={markedResultStyle} />
+            ) : undefined}
           />
-        </MessageMenu>
-        {item.turnUsageCaption
-          ? <TurnUsageCaptionRow
-            title={item.turnUsageCaption.title}
-            expandedTitle={item.turnUsageCaption.expandedTitle}
-            lines={item.turnUsageCaption.lines}
-            turnUsageMode={item.turnUsageMode}
-            presentation={presentation}
-          />
-          : null}
+        </EventContextMenu>
         {item.summaries?.map((summary) => (
           <TurnSummaryCaption
             key={summary.key}
@@ -427,8 +500,66 @@ const ChatEventRow = memo(function ChatEventRow({
           />
         ))}
       </>
-    </SearchFocusHighlight>
+    );
+  }
+  const publication = item.event.type === 'assistant_message' ? readChatUiPublication(item.event.data) : null;
+  const hasChatUiText = publication?.kind === 'rich' || publication?.kind === 'unsupported';
+  const MessageMenu = hasChatUiText ? ChatUiEventContextMenu : EventContextMenu;
+  const selectionModel = createMessageSelectionModel(item.event);
+  const selectionActive =
+    selection !== null;
+  const bubbleEvent = item.event.type === 'user_message'
+    || item.event.type === 'intervention_sent'
+    || item.event.type === 'assistant_message';
+  const content = (
+    <>
+      <MessageMenu
+        sessionId={sessionId}
+        event={item.event}
+        onSelectText={hasChatUiText || selectionModel
+          ? (model) => selectText(item.key, model)
+          : undefined}
+        selectionActive={selectionActive}
+      >
+        <EventRenderer
+          event={item.event}
+          sessionId={sessionId}
+          session={session}
+          onRetryPending={onRetryPending}
+          onRestorePending={onRestorePending}
+          onRetryFailedDelivery={onRetryFailedDelivery}
+          onRestoreFailedDelivery={onRestoreFailedDelivery}
+          presentation={presentation}
+          narration={narration}
+          highlightQuery={highlighted ? highlightQuery : undefined}
+          highlighted={highlighted}
+          selectionModel={
+            selectionActive && selection
+              ? selection
+              : null
+          }
+          onSelectionDone={closeSelection}
+        />
+      </MessageMenu>
+      {item.turnUsageCaption
+        ? <TurnUsageCaptionRow
+          title={item.turnUsageCaption.title}
+          expandedTitle={item.turnUsageCaption.expandedTitle}
+          lines={item.turnUsageCaption.lines}
+          turnUsageMode={item.turnUsageMode}
+          presentation={presentation}
+        />
+        : null}
+      {item.summaries?.map((summary) => (
+        <TurnSummaryCaption
+          key={summary.key}
+          content={summary.content}
+          presentation={presentation}
+        />
+      ))}
+    </>
   );
+  return bubbleEvent ? content : <SearchFocusHighlight active={highlighted}>{content}</SearchFocusHighlight>;
 
 });
 
@@ -465,7 +596,7 @@ function TurnUsageCaptionRow({
 
 const itemKey = (item: ChatRenderItem) => item.key;
 
-function SearchFocusHighlight({
+export function SearchFocusHighlight({
   active,
   children,
 }: {
@@ -473,34 +604,10 @@ function SearchFocusHighlight({
   children: React.ReactNode;
 }) {
   const t = useTokens();
-  const opacity = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    if (!active) {
-      opacity.setValue(0);
-      return;
-    }
-    opacity.setValue(1);
-    const animation = Animated.sequence([
-      Animated.delay(900),
-      Animated.timing(opacity, {
-        toValue: 0,
-        duration: 1100,
-        useNativeDriver: false,
-      }),
-    ]);
-    animation.start();
-    return () => animation.stop();
-  }, [active, opacity]);
-  const style = useMemo(() => ({
-    backgroundColor: opacity.interpolate({
-      inputRange: [0, 1],
-      outputRange: ['transparent', t.colors.accentTint],
-    }),
-    borderLeftColor: t.colors.accent,
-    borderLeftWidth: opacity.interpolate({
-      inputRange: [0, 1],
-      outputRange: [0, 3],
-    }),
-  }), [opacity, t.colors.accent, t.colors.accentTint]);
-  return <Animated.View style={style}>{children}</Animated.View>;
+  const style = useMemo(() => active ? ({
+    borderRadius: t.radius.root,
+    borderWidth: 2,
+    borderColor: t.colors.warning,
+  }) : undefined, [active, t]);
+  return <View testID={active ? 'search-focus-highlight' : undefined} style={style}>{children}</View>;
 }

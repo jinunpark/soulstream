@@ -12,7 +12,6 @@
  *   - interventionQueue: 세션 대화 창구가 받아들인 메시지를 전달 완료까지 보존하는 큐.
  */
 
-import type { OrchestrationPurpose } from "./task_orchestration_purpose.js";
 
 import type {
   CallerInfo as WireCallerInfo,
@@ -466,8 +465,6 @@ export interface Task {
 
   /** sessions.session_type 컬럼. Codex/Claude agent 세션은 "claude", LLM proxy는 "llm". */
   sessionType?: SessionType;
-  /** Durable server-owned marker for the isolated one-shot decision lifecycle. */
-  orchestrationPurpose?: OrchestrationPurpose;
 
   /** LLM proxy 메타데이터. session_created wire에 포함된다. */
   llmProvider?: string | null;
@@ -485,6 +482,8 @@ export interface Task {
 
   callerSessionId?: string;
   callerInfo?: CallerInfo;
+  replyLanguage?: CallerInfo["language"];
+  lastInjectedReplyLanguage?: CallerInfo["language"];
   /** false면 위임 완료 시 caller 세션 completion relay를 발화하지 않는다. 기본 true. */
   notifyCompletion?: boolean;
   /** sessions.metadata JSONB array와 session_created.session.metadata에 싣는 세션 메타데이터. */
@@ -612,6 +611,7 @@ export interface Task {
   /** 현재 엔진 turn에 native-delivered 개입을 합류시키는 기존 receipt 경계. */
   activeDeliveryTurnReceipt?: ActiveDeliveryTurnReceipt;
 
+  lastInjectedContextFingerprints?: Partial<Record<"assigned_cards" | "node_resources" | "card_assignee_replacement" | "persistent_report_visible", string>>;
   /** 후속 턴에 claude_session_id delta를 한 번만 주입하기 위한 런타임 마커. */
   lastInjectedClaudeSessionId?: string;
 
@@ -687,8 +687,11 @@ export interface Task {
    */
   queuedTerminalResumeBlocked?: boolean;
 
-  /** Runtime-only explicit cancel request serialized against turn finalization. */
-  interruptRequest?: Promise<boolean>;
+  /**
+   * Runtime-only explicit cancel request serialized against turn finalization.
+   * Only `state/node_barrier_assignment` writes this and `interruptBarrierKind`.
+   */
+  readonly interruptRequest?: Promise<boolean>;
 
   /**
    * Runtime-only: which barrier `interruptRequest` currently is. A stop that
@@ -696,7 +699,7 @@ export interface Task {
    * stop path; a stop that meets a stop joins it (`state/node_barrier_*`).
    * Absent while `interruptRequest` is set means a stop barrier.
    */
-  interruptBarrierKind?: NodeBarrierKind;
+  readonly interruptBarrierKind?: NodeBarrierKind;
 
   /**
    * Runtime-only: a delete is in flight. An instruction queued while stopping

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket as WSServerWebSocket } from "ws";
 import pino from "pino";
 import type { AddressInfo } from "node:net";
+import { createServer, type Server as HttpServer } from "node:http";
 
 import { AgentRegistry } from "../src/agent_registry.js";
 import type { AgentProfile } from "@soulstream/agent-profile-contract";
@@ -227,7 +228,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -244,7 +245,7 @@ describe("UpstreamAdapter", () => {
 
     const first = orch.receivedMessages[0] as Record<string, unknown>;
     expect(first.type).toBe("node_register");
-    expect(first.node_id).toBe("eias-shopping-ts");
+    expect(first.node_id).toBe("node-l-ts");
     expect(first.supported_backends).toEqual(["codex"]);
     // Phase B-3 + cogito aggregate: registry capacity and TS reflection capability.
     expect(first.capabilities).toEqual({
@@ -254,6 +255,7 @@ describe("UpstreamAdapter", () => {
       app_heartbeat_v1: true,
       attachment_import_v1: true,
       runner_inventory_v1: true,
+      node_git_setup_v1: true,
       agent_login_v1: true,
     });
     // PR(portrait wire): agents 매핑에 portrait_url 추가 (Python adapter.py:212-233 정합).
@@ -325,7 +327,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -370,7 +372,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -454,7 +456,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -497,7 +499,7 @@ describe("UpstreamAdapter", () => {
 
     orch.sockets[0]!.send(JSON.stringify({
       type: "node_register_ack",
-      node_id: "eias-shopping-ts",
+      node_id: "node-l-ts",
       release_activation_receipt: {
         manifest_id: "manifest-1",
         activation_generation: 7,
@@ -536,7 +538,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -577,7 +579,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -645,7 +647,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -693,7 +695,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -758,7 +760,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -832,7 +834,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -878,7 +880,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -924,7 +926,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -961,7 +963,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -979,10 +981,10 @@ describe("UpstreamAdapter", () => {
     deps.agentRegistry.replace([
       codexAgent,
       {
-        id: "fable",
-        name: "서소영 Fable",
+        id: "mike",
+        name: "새마음 Mike",
         backend: "codex",
-        workspace_dir: "/tmp/fable",
+        workspace_dir: "/tmp/mike",
       },
     ]);
     await adapter.reannounceAgentCatalog();
@@ -999,7 +1001,7 @@ describe("UpstreamAdapter", () => {
     const latest = registerMessages.at(-1) as Record<string, unknown>;
     expect((latest.agents as Array<Record<string, unknown>>).map((a) => a.id)).toEqual([
       "codex-default",
-      "fable",
+      "mike",
     ]);
     expect(latest.capabilities).toMatchObject({ max_concurrent: 2 });
 
@@ -1019,7 +1021,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1085,7 +1087,7 @@ describe("UpstreamAdapter", () => {
             caller_session_id: null,
             last_event_id: 3,
             last_read_event_id: 0,
-            node_id: "eias-shopping-ts",
+            node_id: "node-l-ts",
           },
         ],
         total: 1,
@@ -1094,7 +1096,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1126,7 +1128,7 @@ describe("UpstreamAdapter", () => {
     expect(sessionDb.listSessionsForUpstreamDump).toHaveBeenCalledWith({
       limit: 10_000,
       offset: 0,
-      nodeId: "eias-shopping-ts",
+      nodeId: "node-l-ts",
     });
     const second = orch.receivedMessages.find(
       (msg) => (msg as Record<string, unknown>).type === "sessions_update",
@@ -1153,7 +1155,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1181,7 +1183,7 @@ describe("UpstreamAdapter", () => {
       (msg) => (msg as Record<string, unknown>).type === "health_status",
     ) as Record<string, unknown>;
     expect(reply.type).toBe("health_status");
-    expect(reply.node_id).toBe("eias-shopping-ts");
+    expect(reply.node_id).toBe("node-l-ts");
     expect(reply.requestId).toBe("hc-1");
     // Phase B-3: max_concurrent=agents.length=1, active=runningTasks=0
     expect(reply.runners).toEqual({ max_concurrent: 1, active: 0 });
@@ -1193,7 +1195,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1233,7 +1235,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "test-token",
@@ -1258,7 +1260,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "wrong-token",
@@ -1282,7 +1284,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1330,7 +1332,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1369,7 +1371,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1395,7 +1397,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1426,7 +1428,7 @@ describe("UpstreamAdapter", () => {
     const adapter = new UpstreamAdapter(
       {
         url: orch.url,
-        nodeId: "eias-shopping-ts",
+        nodeId: "node-l-ts",
         host: "127.0.0.1",
         port: 4205,
         authBearerToken: "",
@@ -1509,5 +1511,56 @@ describe("isConnectionError", () => {
     expect(isConnectionError("string error")).toBe(false);
     expect(isConnectionError(null)).toBe(false);
     expect(isConnectionError(undefined)).toBe(false);
+  });
+});
+
+describe("UpstreamAdapter orch 401 거절 안내", () => {
+  let rejecting: HttpServer;
+  let rejectedHandshakes = 0;
+  const logLines: string[] = [];
+
+  beforeEach(async () => {
+    rejectedHandshakes = 0;
+    logLines.length = 0;
+    rejecting = createServer();
+    rejecting.on("upgrade", (_req, socket) => {
+      socket.on("error", () => undefined);
+      rejectedHandshakes += 1;
+      socket.end("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    await new Promise<void>((resolve) => rejecting.listen(0, "127.0.0.1", resolve));
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => rejecting.close(() => resolve()));
+  });
+
+  it("401로 거절되면 AUTH_BEARER_TOKEN 확인 안내를 연속 실패 동안 한 번만 찍는다", async () => {
+    const port = (rejecting.address() as AddressInfo).port;
+    const logger = pino({ level: "info" }, { write: (line: string) => { logLines.push(line); } });
+    const adapter = new UpstreamAdapter(
+      {
+        url: `ws://127.0.0.1:${port}/ws/node`,
+        nodeId: "node-l-ts",
+        host: "127.0.0.1",
+        port: 4205,
+        authBearerToken: "wrong-token",
+        userName: "",
+        userPortraitPath: "",
+        isProduction: false,
+      },
+      logger,
+      makeDeps({ reconnectPolicy: new RecordingReconnectPolicy() }),
+    );
+    void adapter.run();
+    await waitFor(() => rejectedHandshakes >= 3);
+    await adapter.shutdown();
+
+    const hints = logLines.filter((line) => line.includes("AUTH_BEARER_TOKEN"));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain("orch");
+    expect(hints[0]).not.toContain("wrong-token");
+    expect(adapter.upstreamStatus().connected).toBe(false);
+    expect(adapter.upstreamStatus().last_error).toContain("401");
   });
 });

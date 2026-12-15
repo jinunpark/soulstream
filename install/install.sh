@@ -11,11 +11,18 @@ disable_xtrace
 ATOM_URL=http://127.0.0.1:4200
 ATOM_API_KEY_RE='^[A-Za-z0-9._~+/=-]+$'
 ATOM_SEED_WARNINGS=
+INSTALL_LANG=ko
+INSTALL_SOURCE=
 # Exported seed names that configuration reads from config/.atom-seed-map.json.
-ATOM_SEED_NAMES='skill_catalog domain_catalog common_rules common_rules_extra codex_rules claude_common_rules coding_common_rules coding_common_rules_extra seosoyoung_rules seosoyoung_general seosoyoung_skills seosoyoung_rules_pas seosoyoung_skills_pas seosoyoung_rules_extra_pas card_orchestrator_root'
+ATOM_SEED_NAMES='skill_catalog domain_catalog common_rules common_rules_extra codex_rules claude_common_rules coding_common_rules coding_common_rules_extra'
 # Tests reassign these three after sourcing.
 SOULSTREAM_REPO_URL=https://github.com/eiaserinnys/soulstream.git
 ATOM_REPO_URL=https://github.com/eiaserinnys/atom.git
+# The branch each repository follows when --ref or --atom-ref is not given: the verified channel. Tests reassign these after sourcing.
+DEFAULT_SOULSTREAM_REF=beta
+DEFAULT_ATOM_REF=beta
+# Absolute path of the installer file that is running, set by main before it changes directory. Tests reassign it after sourcing.
+RUNNING_INSTALLER=
 SYSTEMD_DIR=/etc/systemd/system
 # Records what this installer added under /usr/local so uninstall.sh removes only that. Tests reassign these after sourcing.
 RECEIPT_FILE=/etc/soulstream/install-receipt.json
@@ -26,7 +33,7 @@ STAFF_MARKER=/etc/staff-group-for-usr-local
 USR_LOCAL_DIRS='. bin lib include share share/man share/man/man1 share/doc lib/node_modules'
 # What the Node.js tarball puts in /usr/local, the same set as NODE_BUNDLE in uninstall.sh plus bin/node.
 NODE_TARBALL_PATHS='bin/node bin/npm bin/npx bin/corepack lib/node_modules/npm lib/node_modules/corepack include/node share/doc/node share/man/man1/node.1 CHANGELOG.md LICENSE README.md'
-NODE_VERSION=v22.23.5
+NODE_VERSION=v24.23.0
 # Stopped in this order when maintenance starts and after a failure during it.
 SERVICE_UNITS='soulstream-worker.service soulstream-orch.service soulstream-atom.service'
 MAINTENANCE_ENTERED=false
@@ -50,8 +57,17 @@ declare -ga TEMP_FILES=()
 declare -gA REPO_PATH=() REPO_PREVIOUS=() REPO_TARGET=() REPO_MODE=() REPO_BRANCH=()
 # Keyed by database name; holds the dumps this run confirmed. backup_database runs in this shell, so on_error sees them.
 declare -gA BACKUP_PATHS=()
+# The atom dump of an update that did not finish, found by protect_atom_backup; empty when the last run completed or its dump is gone.
+PROTECTED_ATOM_BACKUP=
 # Owner of both databases, and the role a manual restore creates objects as.
 DATABASE_OWNER=soulstream
+# Loopback port of the worker; its MCP port is the next one. --worker-port moves both.
+DEFAULT_WORKER_PORT=4205
+WORKER_PORT=$DEFAULT_WORKER_PORT
+WORKER_PORT_SET=false
+# Addresses the browser uses for the dashboard and atom, from --public-url and --atom-public-url; empty keeps what is installed.
+PUBLIC_URL=
+ATOM_PUBLIC_URL_OPT=
 # Dumps kept per database in <root>/.local/backups.
 BACKUP_KEEP=3
 
@@ -69,7 +85,19 @@ cleanup_temp_files() {
 }
 
 usage() {
-  printf 'Usage: install.sh [--backends claude,codex,antigravity] [--ref git-ref] [--atom-ref git-ref] [--admin-password-file path | --set-admin-password] [--tailscale [--tailscale-auth-key-file path] [--tailscale-user login]] [--help]\n'
+  printf 'Usage: install.sh [--backends claude,codex,antigravity] [--lang language] [--ref git-ref] [--atom-ref git-ref] [--worker-port port] [--public-url url] [--atom-public-url url] [--admin-password-file path | --set-admin-password] [--tailscale [--tailscale-auth-key-file path] [--tailscale-user login]] [--help]\n'
+  printf '  --backends  comma-separated list of claude, codex, antigravity (default: claude,codex)\n'
+  printf '  --lang  installation language: ko|en|ja|zh-Hans when available (default: saved language or LC_ALL, LC_MESSAGES, then LANG, with English then Korean as fallbacks)\n'
+  printf '  --worker-port  loopback port of the worker, 1024-65534; its MCP port is the next one (default: 4205, or the port of the previous install)\n'
+  printf '  --public-url  address the browser opens the dashboard at, such as http://127.0.0.1:15200 (password mode; default: the current address, or http://127.0.0.1:5200)\n'
+  printf '  --atom-public-url  address the browser opens atom at, such as http://127.0.0.1:14200 (password mode; default: the current address, or http://127.0.0.1:4200)\n'
+}
+
+# Prints the cause on stderr, then the usage, and stops with the argument-error status.
+arg_error() {
+  printf 'install.sh: %s\n' "$1" >&2
+  usage >&2
+  exit 2
 }
 
 validate_admin_password() {
@@ -110,13 +138,51 @@ read_admin_password_file() {
   return 0
 }
 
+# An origin: http or https, a host and an optional port; no path and no trailing slash.
+valid_origin() { [[ "$1" =~ ^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]]; }
+
+# Succeeds for a password-mode run over an existing password-mode installation, whose addresses may then be kept: the
+# installation's mode is TAILSCALE_AUTH_ENABLED in its .env.orch. A Tailscale run never keeps them, because its
+# addresses come from the current tailnet name. Reads before the env files are rewritten.
+keeps_installed_addresses() {
+  local file=$1/.env.orch
+  [[ "${TAILSCALE:-false}" != true && -f "$file" ]] || return 1
+  [[ "$(read_env_value "$file" TAILSCALE_AUTH_ENABLED)" != true ]]
+}
+
+# Prints the first of: the given value, the value in file (when keeps_installed_addresses holds for root), the mode default.
+pick_address() {
+  local given=$1 root=$2 file=$3 key=$4 default=$5 kept=
+  if [[ -n "$given" ]]; then printf '%s' "$given"; return 0; fi
+  if [[ -n "$root" ]] && keeps_installed_addresses "$root"; then kept=$(read_env_value "$file" "$key") || return 1; fi
+  printf '%s' "${kept:-$default}"
+}
+
+valid_worker_port() { [[ "$1" =~ ^[1-9][0-9]{3,4}$ ]] && (( $1 >= 1024 && $1 <= 65534 )); }
+
+# Without --worker-port, a rerun keeps the port of the installation being updated.
+resolve_worker_port() {
+  local existing
+  [[ "$WORKER_PORT_SET" == true ]] && return 0
+  existing=$(read_env_value "$1/.env.soul-server-ts" PORT) || return 1
+  if [[ -z "$existing" ]]; then WORKER_PORT=$DEFAULT_WORKER_PORT; return 0; fi
+  valid_worker_port "$existing" || { printf 'PORT=%s in %s/.env.soul-server-ts is not a port from 1024 to 65534; pass --worker-port.\n' "$existing" "$1" >&2; return 1; }
+  WORKER_PORT=$existing
+  return 0
+}
+
 parse_args() {
   disable_xtrace
   BACKENDS=claude,codex
+  REQUESTED_LANG=
   REF=
   REF_SET=false
   ATOM_REF=
   ATOM_REF_SET=false
+  WORKER_PORT=$DEFAULT_WORKER_PORT
+  WORKER_PORT_SET=false
+  PUBLIC_URL=
+  ATOM_PUBLIC_URL_OPT=
   TAILSCALE=false
   TAILSCALE_AUTH_KEY=
   TAILSCALE_AUTH_KEY_FILE=
@@ -131,29 +197,34 @@ parse_args() {
       --help) usage; exit 0 ;;
       --tailscale) TAILSCALE=true; shift ;;
       --set-admin-password) SET_ADMIN_PASSWORD=true; shift ;;
-      --backends|--ref|--atom-ref|--admin-password-file|--tailscale-auth-key|--tailscale-auth-key-file|--tailscale-user)
-        if (($# < 2)) || [[ -z "$2" || "$2" == --* ]]; then usage >&2; exit 2; fi
+      --backends|--lang|--ref|--atom-ref|--worker-port|--public-url|--atom-public-url|--admin-password-file|--tailscale-auth-key|--tailscale-auth-key-file|--tailscale-user)
+        if (($# < 2)) || [[ -z "$2" || "$2" == --* ]]; then arg_error "$1 needs a value"; fi
         case "$1" in
           --ref) REF=$2; REF_SET=true ;;
           --atom-ref) ATOM_REF=$2; ATOM_REF_SET=true ;;
+          --worker-port) valid_worker_port "$2" || arg_error "invalid --worker-port value \"$2\": use an integer from 1024 to 65534"; WORKER_PORT=$2; WORKER_PORT_SET=true ;;
+          --public-url) valid_origin "$2" || arg_error "invalid --public-url value \"$2\": use http:// or https:// followed by a host and an optional port, without a path"; PUBLIC_URL=$2 ;;
+          --atom-public-url) valid_origin "$2" || arg_error "invalid --atom-public-url value \"$2\": use http:// or https:// followed by a host and an optional port, without a path"; ATOM_PUBLIC_URL_OPT=$2 ;;
           --backends) BACKENDS=$2 ;;
+          --lang) REQUESTED_LANG=$2 ;;
           --admin-password-file) ADMIN_PASSWORD_FILE=$2 ;;
           --tailscale-auth-key) TAILSCALE_AUTH_KEY=$2 ;;
           --tailscale-auth-key-file) TAILSCALE_AUTH_KEY_FILE=$2 ;;
           --tailscale-user) TAILSCALE_USER=${2,,} ;;
         esac
         shift 2 ;;
-      *) usage >&2; exit 2 ;;
+      *) arg_error "unknown option: $1" ;;
     esac
   done
-  if [[ "$SET_ADMIN_PASSWORD" == true && -n "$ADMIN_PASSWORD_FILE" ]]; then usage >&2; exit 2; fi
+  if [[ "$SET_ADMIN_PASSWORD" == true && -n "$ADMIN_PASSWORD_FILE" ]]; then arg_error "--set-admin-password and --admin-password-file cannot be used together"; fi
   if [[ -n "$ADMIN_PASSWORD_FILE" ]]; then
     # The installer changes to / before anything else runs, so the file is read now, from the caller's directory.
     [[ "$ADMIN_PASSWORD_FILE" == /* ]] || ADMIN_PASSWORD_FILE=$PWD/$ADMIN_PASSWORD_FILE
     read_admin_password_file "$ADMIN_PASSWORD_FILE" || exit 2
   fi
-  if [[ "$TAILSCALE" != true && ( -n "$TAILSCALE_AUTH_KEY" || -n "$TAILSCALE_AUTH_KEY_FILE" || -n "$TAILSCALE_USER" ) ]]; then usage >&2; exit 2; fi
-  if [[ -n "$TAILSCALE_AUTH_KEY" && -n "$TAILSCALE_AUTH_KEY_FILE" ]]; then usage >&2; exit 2; fi
+  if [[ "$TAILSCALE" == true && ( -n "$PUBLIC_URL" || -n "$ATOM_PUBLIC_URL_OPT" ) ]]; then arg_error "--public-url and --atom-public-url cannot be used with --tailscale; the addresses come from the tailnet name"; fi
+  if [[ "$TAILSCALE" != true && ( -n "$TAILSCALE_AUTH_KEY" || -n "$TAILSCALE_AUTH_KEY_FILE" || -n "$TAILSCALE_USER" ) ]]; then arg_error "--tailscale-auth-key, --tailscale-auth-key-file and --tailscale-user need --tailscale"; fi
+  if [[ -n "$TAILSCALE_AUTH_KEY" && -n "$TAILSCALE_AUTH_KEY_FILE" ]]; then arg_error "--tailscale-auth-key and --tailscale-auth-key-file cannot be used together"; fi
   if [[ -n "$TAILSCALE_AUTH_KEY_FILE" ]]; then
     if [[ ! -f "$TAILSCALE_AUTH_KEY_FILE" || ! -r "$TAILSCALE_AUTH_KEY_FILE" ]]; then printf 'Tailscale auth key file is not readable.\n' >&2; exit 2; fi
     # The installer changes to / before Tailscale starts, so keep the path absolute.
@@ -162,7 +233,7 @@ parse_args() {
   local item normalized= remaining=$BACKENDS
   while :; do
     item=${remaining%%,*}
-    case "$item" in claude|codex|antigravity) ;; *) usage >&2; exit 2 ;; esac
+    case "$item" in claude|codex|antigravity) ;; *) arg_error "invalid --backends value \"$BACKENDS\": \"$item\" is not one of claude, codex, antigravity" ;; esac
     if [[ ",$normalized," != *",$item,"* ]]; then normalized=${normalized:+$normalized,}$item; fi
     [[ "$remaining" == *,* ]] || break
     remaining=${remaining#*,}
@@ -403,11 +474,22 @@ merge_env() {
   return 0
 }
 
+installer_dir() {
+  local install_dir=$INSTALL_SOURCE
+  if [[ -z "$install_dir" ]]; then install_dir=$(dirname -- "${BASH_SOURCE[0]}") || return 1; fi
+  printf '%s' "$install_dir"
+}
+
+# The agents a new install creates beside the backend agents, and which of them is the default PAS.
+default_agents_path() { printf '%s/seed/default-agents.json' "$(installer_dir)"; }
+
 # Fill ATOM_NODES (declared by the caller) with UUID values from the seed map.
 # null, missing and non-UUID values are absent; non-UUID values add a warning.
 read_atom_seed_map() {
-  local map=$1 line name value
+  local map=$1 line name value names
   if ! jq -e 'type == "object"' "$map" >/dev/null 2>&1; then printf 'Atom seed map is missing or invalid: %s\n' "$map" >&2; return 1; fi
+  names=$(jq -r --arg names "$ATOM_SEED_NAMES" '[($names | split(" ")[]), (.agents[] | (.requires_seed // [])[],
+    (.atom_contexts[] | select(. != "{backend_rules}") | split(":")[0]))] | unique | join(" ")' "$(default_agents_path)") || return 1
   while IFS= read -r line; do
     name=${line%%=*}; value=${line#*=}
     if [[ "$value" == '!' ]]; then
@@ -415,7 +497,7 @@ read_atom_seed_map() {
     elif [[ -n "$value" ]]; then
       ATOM_NODES[$name]=$value
     fi
-  done < <(jq -r --arg names "$ATOM_SEED_NAMES" '. as $map | $names | split(" ")[] | . as $name |
+  done < <(jq -r --arg names "$names" '. as $map | $names | split(" ")[] | . as $name |
     "\($name)=\($map[$name] | if . == null then "" elif type == "string" and test("\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z") then . else "!" end)"' "$map")
 }
 
@@ -427,21 +509,6 @@ read_atom_api_key() {
   printf '%s' "$key"
 }
 
-# install_defaults is a JSON flow mapping in the YAML catalog; jq is installed
-# before configuration and does not require the project's node_modules.
-load_install_defaults() {
-  local catalog=$1 defaults
-  defaults=$(awk '/^install_defaults: / { sub(/^install_defaults: /, ""); print; found=1; exit } END { if (!found) exit 1 }' "$catalog") || {
-    printf 'Cannot read install_defaults from model-catalog: %s\n' "$catalog" >&2; return 1;
-  }
-  if ! jq -e '(.backends | [.claude, .codex, .antigravity]) + [.profiles["card-orchestrator"]] | all(.[]; type == "string" and length > 0)' <<< "$defaults" >/dev/null; then
-    printf 'Invalid install_defaults in model-catalog: %s\n' "$catalog" >&2; return 1
-  fi
-  INSTALL_DEFAULTS=$defaults
-}
-
-backend_preset() { jq -er --arg backend "$1" '.backends[$backend]' <<< "$INSTALL_DEFAULTS"; }
-
 # Backend rules attached to profiles that run on the given backend.
 backend_rules_context() {
   case "$1" in
@@ -450,211 +517,106 @@ backend_rules_context() {
   esac
 }
 
-# Print atom_contexts for name:depth or name:index items; absent names are skipped.
-atom_contexts_yaml() {
-  local item name depth node out=
+atom_contexts_json() {
+  local item name depth node
   for item in "$@"; do
     name=${item%%:*}; depth=${item#*:}
     node=${ATOM_NODES[$name]:-}
     [[ -n "$node" ]] || continue
     if [[ "$depth" == index ]]; then
-      out+="      - node_id: ${node}"$'\n'"        depth: 1"$'\n'"        titles_only: false"$'\n'"        mode: index"$'\n'
+      jq -cn --arg node "$node" '{node_id: $node, depth: 1, titles_only: false, mode: "index"}'
     else
-      out+="      - node_id: ${node}"$'\n'"        depth: ${depth}"$'\n'"        titles_only: false"$'\n'"        include_ids: false"$'\n'
+      jq -cn --arg node "$node" --argjson depth "$depth" '{node_id: $node, depth: $depth, titles_only: false, include_ids: false}'
     fi
-  done
-  [[ -z "$out" ]] || printf '    atom_contexts:\n%s' "$out"
+  done | jq -sc .
 }
 
-pas_disallowed_tools_yaml() {
-  cat <<'YAML'
-      - Agent
-      - AskUserQuestion
-      - Bash
-      - Edit
-      - Write
-      - NotebookEdit
-      - Glob
-      - Grep
-      - ListAgents
-      - ReportFindings
-      - ScheduleWakeup
-      - Skill
-      - Workflow
-      - CronCreate
-      - CronDelete
-      - CronList
-      - DesignSync
-      - EnterPlanMode
-      - ExitPlanMode
-      - EnterWorktree
-      - ExitWorktree
-      - ListMcpResourcesTool
-      - ReadMcpResourceTool
-      - ReadMcpResourceDirTool
-      - Monitor
-      - PushNotification
-      - RemoteTrigger
-      - SendMessage
-      - TaskStop
-      - mcp__soulstream__add_card_comment
-      - mcp__soulstream__add_card_report
-      - mcp__soulstream__ask_card_question
-      - mcp__soulstream__request_card_review
-      - mcp__soulstream__update_card_brief
-      - mcp__soulstream__start_card_work
-      - mcp__soulstream__transfer_card_assignee
-      - mcp__soulstream__update_card_orchestration_settings
-      - mcp__soulstream__add_card_item
-      - mcp__soulstream__add_card_note
-      - mcp__soulstream__report_card_item
-      - mcp__soulstream__set_card_items
-      - mcp__soulstream__update_card_now
-      - mcp__soulstream__delete_session
-      - mcp__soulstream__move_sessions_to_folder
-      - mcp__soulstream__set_session_name
-      - mcp__soulstream__set_session_persistent
-      - mcp__soulstream__download_session_history
-      - mcp__soulstream__create_folder
-      - mcp__soulstream__delete_folder
-      - mcp__soulstream__move_folder
-      - mcp__soulstream__rename_folder
-      - mcp__soulstream__archive_folder
-      - mcp__soulstream__unarchive_folder
-      - mcp__soulstream__set_folder_status
-      - mcp__soulstream__set_folder_system_prompt
-      - mcp__soulstream__create_markdown_document
-      - mcp__soulstream__update_markdown_document
-      - mcp__soulstream__delete_markdown_document
-      - mcp__soulstream__create_page
-      - mcp__soulstream__upsert_page_markdown
-      - mcp__soulstream__batch_page_operations
-      - mcp__soulstream__get_daily_page
-      - mcp__soulstream__move_board_item_to_folder
-      - mcp__soulstream__update_board_item_position
-      - mcp__soulstream__create_custom_view
-      - mcp__soulstream__patch_custom_view
-      - mcp__soulstream__get_custom_view
-      - mcp__soulstream__list_custom_views
-      - mcp__soulstream__create_worktree
-      - mcp__soulstream__remove_worktree
-      - mcp__soulstream__delete_worktree_branch
-      - mcp__soulstream__list_worktrees
-      - mcp__soulstream__plan_agent_profile_update
-      - mcp__soulstream__update_agent_profile
-      - mcp__soulstream__plan_remote_agent_profile_update
-      - mcp__soulstream__apply_remote_agent_profile_update
-      - mcp__soulstream__plan_agent_mcp_profile_update
-      - mcp__soulstream__set_agent_mcp_profile
-      - mcp__soulstream__set_agent_atom_contexts
-      - mcp__soulstream__register_existing_mcp_agent
-      - mcp__soulstream__rollback_agents_config
-      - mcp__soulstream__rollback_remote_agents_config
-      - mcp__soulstream__list_agents_config_snapshots
-      - mcp__soulstream__list_remote_agents_config_snapshots
-      - mcp__soulstream__list_mcp_profiles
-      - mcp__soulstream__list_mcp_registry
-      - mcp__soulstream__create_recurring_job
-      - mcp__soulstream__update_recurring_job
-      - mcp__soulstream__archive_recurring_job
-      - mcp__soulstream__reflect_brief
-      - mcp__soulstream__reflect_cluster_brief
-      - mcp__soulstream__reflect_service
-      - mcp__soulstream__reflect_refresh
-      - mcp__soulstream__background_claude_tasks
-      - mcp__soulstream__list_claude_background_tasks
-      - mcp__soulstream__get_claude_background_task_output
-      - mcp__soulstream__stop_claude_background_task
-      - mcp__atom__batch_op
-      - mcp__atom__create_card
-      - mcp__atom__create_symlink
-      - mcp__atom__delete_card
-      - mcp__atom__delete_node
-      - mcp__atom__move_node
-      - mcp__atom__update_card
-      - mcp__atom__update_node
-YAML
+installer_text_path() { printf '%s/seed/locales/%s/installer.json' "$(installer_dir)" "$INSTALL_LANG"; }
+
+# Definition entries this install creates: the backend they need is selected and the seed map has every name they
+# require, so no agent starts without its rules. Uses ATOM_NODES from the caller.
+eligible_default_agents() {
+  local entry backend name
+  while IFS= read -r entry; do
+    backend=$(jq -r '.requires_backend // ""' <<< "$entry") || return 1
+    [[ -z "$backend" ]] || has_backend "$backend" || continue
+    for name in $(jq -r '(.requires_seed // [])[]' <<< "$entry"); do [[ -n "${ATOM_NODES[$name]:-}" ]] || continue 2; done
+    printf '%s\n' "$entry"
+  done < <(jq -c '.agents[]' "$(default_agents_path)")
 }
 
-render_agents() {
-  local home=$1 root=$2 first=${BACKENDS%%,*} backend name rules
-  rules=$(backend_rules_context "$first")
-  printf 'agents:\n'
-  cat <<YAML
-  - id: seosoyoung
-    name: 서소영
-    backend: ${first}
-    default_preset: $(backend_preset "$first")
-    workspace_dir: ${home}/workspace
-    disallowed_tools:
-      - Workflow
-      - ScheduleWakeup
-      - AskUserQuestion
-      - Skill
-      - ReportFindings
-      - ListAgents
-    claude_auto_memory_enabled: false
-    mcp_profile: default
-    portrait_path: ${root}/install/assets/portraits/seosoyoung.png
-YAML
-  atom_contexts_yaml common_rules:5 common_rules_extra:index $rules seosoyoung_rules:5 seosoyoung_skills:1
-  cat <<YAML
-  - id: seosoyoung-pas
-    name: 서소영 (PAS)
-    backend: ${first}
-    default_preset: $(backend_preset "$first")
-    workspace_dir: ${home}/workspace
-    disallowed_tools:
-YAML
-  pas_disallowed_tools_yaml
-  cat <<YAML
-    context_scope: minimal
-    claude_auto_memory_enabled: false
-    mcp_profile: pas
-    portrait_path: ${root}/install/assets/portraits/seosoyoung-pas.png
-YAML
-  atom_contexts_yaml common_rules:5 $rules seosoyoung_general:0 seosoyoung_rules_pas:5 seosoyoung_rules_extra_pas:index seosoyoung_skills_pas:1
-  if has_backend claude; then
-    cat <<YAML
-  - id: card-orchestrator
-    name: 카드 오케스트레이터
-    backend: claude
-    default_preset: $(jq -er '.profiles["card-orchestrator"]' <<< "$INSTALL_DEFAULTS")
-    workspace_dir: ${home}/workspace
-    context_scope: minimal
-YAML
-    atom_contexts_yaml card_orchestrator_root:5
+render_workspace_template() {
+  local text
+  text=$(<"$1") || return 1
+  text=${text//@HOME@/"$2"}
+  printf '%s\n' "${text//@ROOT@/"$3"}"
+}
+
+# Fills the folder of an agent that has its own workspace template: the rendered files go to <work> for
+# write_managed_configs and common-files links to the shared agent files. Prints one kind=target line per file.
+prepare_agent_workspace() {
+  local home=$1 root=$2 work=$3 template=$2/install/$4 target=$5 file kind number=0
+  [[ -d "$template" ]] || { printf 'Missing agent workspace template: %s\n' "$template" >&2; return 1; }
+  while IFS= read -r file; do
+    number=$((number + 1)); kind=${4##*/}-$number
+    mkdir -p "$target/$(dirname -- "$file")" || return 1
+    render_workspace_template "$template/$file" "$home" "$root" > "$work/$kind" || return 1
+    printf '%s=%s\n' "$kind" "$target/$file"
+  done < <(find "$template" -type f -printf '%P\n' | LC_ALL=C sort)
+  if [[ -L "$target/common-files" || ! -e "$target/common-files" ]]; then ln -sfn "$root/.local/agent-common" "$target/common-files" || return 1; fi
+}
+
+sync_common_files() {
+  local root=$1 source=$1/install/common-files
+  [[ -d "$source" ]] || { printf 'Missing bundled skill scripts: %s\n' "$source" >&2; return 1; }
+  cp -a "$source/." "$root/.local/agent-common/" || return 1
+  cp -a "$root/scripts/check-ui-css.mjs" "$root/.local/agent-common/skills/html-make/scripts/check-ui-css.mjs"
+}
+
+# Sets DASHBOARD_URL, DASHBOARD_CORS and ATOM_URL_FOR_BROWSER for the orchestrator env file: the option, else the
+# installed value of the same mode, else the mode default.
+resolve_public_urls() {
+  local root=$1 default_url default_cors default_atom origin url cors= kept
+  if [[ "${TAILSCALE:-false}" == true ]]; then
+    default_url=https://${TAILSCALE_DNS}; default_cors=https://${TAILSCALE_DNS},http://127.0.0.1:5200; default_atom=https://${TAILSCALE_DNS}:8443
+  else
+    default_url=http://127.0.0.1:5200; default_cors=http://127.0.0.1:5200,http://localhost:5200; default_atom=http://127.0.0.1:4200
   fi
-  for backend in ${BACKENDS//,/ }; do
-    case "$backend" in
-      claude) name=Claude ;;
-      codex) name=Codex ;;
-      antigravity) name=Antigravity ;;
-    esac
-    cat <<YAML
-  - id: ${backend}-default
-    name: ${name}
-    backend: ${backend}
-    default_preset: $(backend_preset "$backend")
-    workspace_dir: ${home}/workspace
-    mcp_profile: default
-YAML
-    atom_contexts_yaml common_rules:5 common_rules_extra:index coding_common_rules:5 coding_common_rules_extra:0 $(backend_rules_context "$backend")
-  done
+  DASHBOARD_URL=$(pick_address "${PUBLIC_URL:-}" "$root" "$root/.env.orch" SOULSTREAM_PUBLIC_URL "$default_url") || return 1
+  ATOM_URL_FOR_BROWSER=$(pick_address "${ATOM_PUBLIC_URL_OPT:-}" "$root" "$root/.env.orch" ATOM_PUBLIC_URL "$default_atom") || return 1
+  if [[ -n "${PUBLIC_URL:-}" ]]; then
+    for origin in "$PUBLIC_URL" ${default_cors//,/ }; do
+      [[ ",$cors," == *",$origin,"* ]] || cors=${cors:+$cors,}$origin
+    done
+    DASHBOARD_CORS=$cors
+  else
+    DASHBOARD_CORS=$(pick_address '' "$root" "$root/.env.orch" CORS_ALLOWED_ORIGINS "$default_cors") || return 1
+  fi
 }
 
 # Uses the secrets chosen by setup_secrets and the database password from it.
 render_config() {
-  local home=$1 root=$2 fresh_orch fresh_worker atom_api_key previous_backends work claude
+  local home=$1 root=$2 fresh_orch fresh_worker atom_api_key work claude default_pas
   local -A ATOM_NODES=()
-  load_install_defaults "$root/packages/model-catalog/data/model-catalog.yaml" || return 1
-  # The backends of the installation being updated, read before the env files are rewritten.
-  previous_backends=$(read_env_value "$root/.env.soul-server-ts" SOULSTREAM_BACKENDS)
-  [[ -n "$previous_backends" ]] || previous_backends=$BACKENDS
+  resolve_worker_port "$root" || return 1
+  resolve_public_urls "$root" || return 1
   MANAGED_CONFIG_WARNINGS=
   read_atom_seed_map "$root/config/.atom-seed-map.json" || return 1
   atom_api_key=$(read_atom_api_key "$root/.atom-api-key") || return 1
-  mkdir -p "$root/config" "$home/workspace/.projects" "$root/.local"
+  default_pas=$(jq -er '.default_pas_agent_id' "$(default_agents_path)") || return 1
+  mkdir -p "$root/config" "$home/workspace/.projects" "$home/workspace/.local/tmp" "$home/workspace/.local/artifacts" "$root/.local/agent-common"
+  sync_common_files "$root" || return 1
+  local legacy_access=off
+  if [[ -f "$root/.env.orch" ]]; then
+    if grep -q '^LEGACY_SERVICE_ACCESS=' "$root/.env.orch"; then
+      legacy_access=$(read_env_value "$root/.env.orch" LEGACY_SERVICE_ACCESS) || return 1
+    else
+      legacy_access=on
+    fi
+  fi
+  local system_token
+  system_token=$(read_env_value "$root/.env.orch" SYSTEM_BEARER_TOKEN) || return 1
+  if [[ -z "$system_token" ]]; then system_token=$(openssl rand -hex 32) || return 1; fi
   fresh_orch=$(mktemp) || return 1
   register_temp_file "$fresh_orch"
   fresh_worker=$(mktemp) || { rm -f "$fresh_orch"; return 1; }
@@ -665,9 +627,12 @@ render_config() {
 ENVIRONMENT=production
 HOST=127.0.0.1
 PORT=5200
+SYSTEM_BEARER_TOKEN=$system_token
+LEGACY_SERVICE_ACCESS=$legacy_access
 DEFAULT_EXECUTION_NODE_ID=local
-DEFAULT_PAS_AGENT_ID=seosoyoung-pas
+DEFAULT_PAS_AGENT_ID=${default_pas}
 PERSISTENT_SESSION_BOOTSTRAP=true
+SOULSTREAM_INSTALL_LANGUAGE=${INSTALL_LANG}
 DATABASE_URL=postgresql://soulstream:${DB_PASSWORD}@127.0.0.1:5432/soulstream
 DASHBOARD_DIR=${root}/unified-dashboard/dist
 AUTH_BEARER_TOKEN=${BEARER}
@@ -680,17 +645,17 @@ DOMAIN_CATALOG_NODE_ID=${ATOM_NODES[domain_catalog]:-}
 ENV
     if [[ "${TAILSCALE:-false}" == true ]]; then
       cat >> "$fresh_orch" <<ENV
-SOULSTREAM_PUBLIC_URL=https://${TAILSCALE_DNS}
-CORS_ALLOWED_ORIGINS=https://${TAILSCALE_DNS},http://127.0.0.1:5200
-ATOM_PUBLIC_URL=https://${TAILSCALE_DNS}:8443
+SOULSTREAM_PUBLIC_URL=${DASHBOARD_URL}
+CORS_ALLOWED_ORIGINS=${DASHBOARD_CORS}
+ATOM_PUBLIC_URL=${ATOM_URL_FOR_BROWSER}
 TAILSCALE_AUTH_ENABLED=true
 TAILSCALE_ALLOWED_LOGIN=${TAILSCALE_USER}
 ENV
     else
       cat >> "$fresh_orch" <<ENV &&
-SOULSTREAM_PUBLIC_URL=http://127.0.0.1:5200
-CORS_ALLOWED_ORIGINS=http://127.0.0.1:5200,http://localhost:5200
-ATOM_PUBLIC_URL=http://127.0.0.1:4200
+SOULSTREAM_PUBLIC_URL=${DASHBOARD_URL}
+CORS_ALLOWED_ORIGINS=${DASHBOARD_CORS}
+ATOM_PUBLIC_URL=${ATOM_URL_FOR_BROWSER}
 ENV
       # printf, not a heredoc: the password is written byte for byte.
       printf 'DASHBOARD_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD" >> "$fresh_orch"
@@ -705,13 +670,14 @@ AUTH_BEARER_TOKEN=${BEARER}
 JWT_SECRET=${JWT}
 PORTABLE_LOCAL_MCP_AUTHORIZATION="Bearer ${BEARER}"
 HOST=127.0.0.1
-PORT=4205
-MCP_INTERNAL_PORT=4206
+PORT=${WORKER_PORT}
+MCP_INTERNAL_PORT=$((WORKER_PORT + 1))
 MCP_ENABLED=true
 MCP_PATH=/mcp
 MCP_REQUIRE_AUTH=true
 MCP_ALLOWED_HOSTS=localhost,127.0.0.1
 AGENTS_CONFIG_PATH=${root}/config/agents.yaml
+AGENT_COMMON_FILES_DIR=${root}/.local/agent-common
 EVENT_OUTBOX_DIR=${root}/.local/event-outbox
 INCOMING_FILE_DIR=${root}/.local/incoming
 SOUL_RUNNER_PROCESS_ENABLED=true
@@ -728,20 +694,19 @@ ATOM_API_KEY=${atom_api_key}
 ENV
     { ! has_backend claude || printf 'CLAUDE_AUTH_TOKEN_PATH=%s/.claude/.credentials.json\n' "$home" >> "$fresh_worker"; } &&
     { ! has_backend codex || printf 'CODEX_ADAPTER_MODE=app-server\n' >> "$fresh_worker"; } &&
-    merge_env "$root/.env.orch" "$fresh_orch" 'ENVIRONMENT HOST PORT DEFAULT_EXECUTION_NODE_ID DEFAULT_PAS_AGENT_ID PERSISTENT_SESSION_BOOTSTRAP DATABASE_URL DASHBOARD_DIR SOULSTREAM_PUBLIC_URL CORS_ALLOWED_ORIGINS AUTH_BEARER_TOKEN JWT_SECRET DASHBOARD_ADMIN_PASSWORD TAILSCALE_AUTH_ENABLED TAILSCALE_ALLOWED_LOGIN ATOM_ENABLED ATOM_SERVER_URL ATOM_PUBLIC_URL ATOM_API_KEY SKILL_CATALOG_NODE_ID DOMAIN_CATALOG_NODE_ID AGY_CLI_PATH' &&
-    merge_env "$root/.env.soul-server-ts" "$fresh_worker" 'ENVIRONMENT SOULSTREAM_NODE_ID SOULSTREAM_UPSTREAM_URL SOULSTREAM_BACKENDS AUTH_BEARER_TOKEN JWT_SECRET PORTABLE_LOCAL_MCP_AUTHORIZATION HOST PORT MCP_INTERNAL_PORT MCP_ENABLED MCP_PATH MCP_REQUIRE_AUTH MCP_ALLOWED_HOSTS AGENTS_CONFIG_PATH EVENT_OUTBOX_DIR INCOMING_FILE_DIR SOUL_RUNNER_PROCESS_ENABLED SOUL_RUNNER_STATE_DIR SOUL_RUNNER_ARTIFACT_DIR SOUL_RUNNER_RELEASES_DIR WORKTREE_MCP_ENABLED WORKTREE_PROJECTS_ROOT SESSION_ISOLATION_MODE CLAUDE_ACCOUNT_POOL_ENABLED ATOM_ENABLED ATOM_SERVER_URL ATOM_API_KEY CLAUDE_AUTH_TOKEN_PATH CODEX_ADAPTER_MODE CLAUDE_CODE_EXECPATH CODEX_CLI_PATH AGY_CLI_PATH DISABLE_AUTOUPDATER'
+    merge_env "$root/.env.orch" "$fresh_orch" 'ENVIRONMENT SYSTEM_BEARER_TOKEN LEGACY_SERVICE_ACCESS LEGACY_SERVICE_TOKEN_ACCESS HOST PORT DEFAULT_EXECUTION_NODE_ID DEFAULT_PAS_AGENT_ID PERSISTENT_SESSION_BOOTSTRAP SOULSTREAM_INSTALL_LANGUAGE DATABASE_URL DASHBOARD_DIR SOULSTREAM_PUBLIC_URL CORS_ALLOWED_ORIGINS AUTH_BEARER_TOKEN JWT_SECRET DASHBOARD_ADMIN_PASSWORD TAILSCALE_AUTH_ENABLED TAILSCALE_ALLOWED_LOGIN ATOM_ENABLED ATOM_SERVER_URL ATOM_PUBLIC_URL ATOM_API_KEY SKILL_CATALOG_NODE_ID DOMAIN_CATALOG_NODE_ID AGY_CLI_PATH' &&
+    merge_env "$root/.env.soul-server-ts" "$fresh_worker" 'ENVIRONMENT SOULSTREAM_NODE_ID SOULSTREAM_UPSTREAM_URL SOULSTREAM_BACKENDS AUTH_BEARER_TOKEN JWT_SECRET PORTABLE_LOCAL_MCP_AUTHORIZATION HOST PORT MCP_INTERNAL_PORT MCP_ENABLED MCP_PATH MCP_REQUIRE_AUTH MCP_ALLOWED_HOSTS AGENTS_CONFIG_PATH AGENT_COMMON_FILES_DIR EVENT_OUTBOX_DIR INCOMING_FILE_DIR SOUL_RUNNER_PROCESS_ENABLED SOUL_RUNNER_STATE_DIR SOUL_RUNNER_ARTIFACT_DIR SOUL_RUNNER_RELEASES_DIR WORKTREE_MCP_ENABLED WORKTREE_PROJECTS_ROOT SESSION_ISOLATION_MODE CLAUDE_ACCOUNT_POOL_ENABLED ATOM_ENABLED ATOM_SERVER_URL ATOM_API_KEY CLAUDE_AUTH_TOKEN_PATH CODEX_ADAPTER_MODE CLAUDE_CODE_EXECPATH CODEX_CLI_PATH AGY_CLI_PATH DISABLE_AUTOUPDATER'
   }; then
     rm -f "$fresh_orch" "$fresh_worker"
     return 1
   fi
   rm -f "$fresh_orch" "$fresh_worker"
   work=$(mktemp -d)
-  render_agents "$home" "$root" > "$work/agents"
-  cat > "$work/mcp-registry" <<'YAML'
+  cat > "$work/mcp-registry" <<YAML
 servers:
   - id: soulstream
     type: streamable_http
-    url: http://127.0.0.1:4205/mcp
+    url: http://127.0.0.1:${WORKER_PORT}/mcp
     headers:
       Authorization:
         env: PORTABLE_LOCAL_MCP_AUTHORIZATION
@@ -765,11 +730,22 @@ YAML
 # Soulstream workspace
 
 Use this shared workspace for your work. Create project worktrees under `.projects/<repository>--<branch>`.
+Keep temporary scripts in `.local/tmp` and work products in `.local/artifacts`.
+Scripts of shared and custom skills live under `$AGENT_COMMON_FILES_DIR/skills/<skill>/`.
 The `soulstream` MCP server provides session and workspace tools.
 The `atom` MCP server holds your instructions and skills. Rules live under `에이전트 > 공통 > rules` and skills under `에이전트 > 공통 > skills`.
 Find skills with `search_skills` and read them with `load_skill`. Read any other atom node with `compile_subtree`.
 MARKDOWN
-  write_managed_configs "$home" "$root" "$work" "$previous_backends" || return 1
+  local entry template target files
+  local -a workspace_files=()
+  while IFS= read -r entry; do
+    template=$(jq -r '.workspace_template // ""' <<< "$entry") || return 1
+    [[ -n "$template" ]] || continue
+    target=$(jq -r --arg root "$root" '.workspace_dir | split("@ROOT@") | join($root)' <<< "$entry") || return 1
+    files=$(prepare_agent_workspace "$home" "$root" "$work" "$template" "$target") || { rm -rf "$work"; return 1; }
+    mapfile -t -O "${#workspace_files[@]}" workspace_files <<< "$files"
+  done < <(eligible_default_agents)
+  write_managed_configs "$home" "$root" "$work" "${workspace_files[@]}" || return 1
   rm -rf "$work"
   claude=$home/workspace/CLAUDE.md
   if [[ ! -e "$claude" && ! -L "$claude" ]] || { [[ -L "$claude" ]] && [[ "$(readlink "$claude")" == AGENTS.md || "$(readlink "$claude")" == "$home/workspace/AGENTS.md" ]]; }; then
@@ -779,28 +755,9 @@ MARKDOWN
   fi
 }
 
-# The four managed files as the first-stage installer (d785f798, before atom support) wrote them, byte for byte.
 stage1_managed_output() {
-  local kind=$1 home=$2 backends=$3 preset_file=$4 backend name= preset= IFS=,
+  local kind=$1
   case "$kind" in
-    agents)
-      printf 'agents:\n'
-      for backend in $backends; do
-        case "$backend" in
-          claude) name=Claude ;;
-          codex) name=Codex ;;
-          antigravity) name=Antigravity ;;
-        esac
-        preset=$(jq -er --arg backend "$backend" '.[$backend] | select(type == "string" and length > 0)' "$preset_file") || return 1
-        cat <<YAML
-  - id: ${backend}-default
-    name: ${name}
-    backend: ${backend}
-    default_preset: ${preset}
-    workspace_dir: ${home}/workspace
-    mcp_profile: default
-YAML
-      done ;;
     mcp-registry)
       cat <<'YAML'
 servers:
@@ -835,13 +792,14 @@ MARKDOWN
 # Writes the new content from <work>/<kind> unless you edited the file, then records the hashes.
 # An edited file is kept and the new content goes to <file>.installer-new; its record line stays as it was.
 write_managed_configs() {
-  local home=$1 root=$2 work=$3 previous_backends=$4 record=$2/config/.installer-managed.sha256 lines= item kind file recorded current temp
-  for item in "agents=$root/config/agents.yaml" "mcp-registry=$root/config/mcp-registry.yaml" "mcp-profiles=$root/config/mcp-profiles.yaml" "agents-md=$home/workspace/AGENTS.md"; do
+  local home=$1 root=$2 work=$3 record=$2/config/.installer-managed.sha256 lines= item kind file recorded current temp
+  shift 3
+  for item in "mcp-registry=$root/config/mcp-registry.yaml" "mcp-profiles=$root/config/mcp-profiles.yaml" "agents-md=$home/workspace/AGENTS.md" "$@"; do
     kind=${item%%=*}; file=${item#*=}; recorded=; current=
     if [[ -f "$record" ]]; then recorded=$(awk -v path="$file" 'substr($0, 67) == path { print substr($0, 1, 64) }' "$record") || return 1; fi
     if [[ -e "$file" ]]; then current=$(sha256sum < "$file") || return 1; current=${current%% *}; fi
     if [[ -e "$file" && -z "$recorded" ]] && ! cmp -s "$file" "$work/$kind"; then
-      stage1_managed_output "$kind" "$home" "$previous_backends" "$root/install/stage1-managed-presets.json" > "$work/stage1" || return 1
+      stage1_managed_output "$kind" > "$work/stage1" || return 1
     fi
     if [[ ! -e "$file" ]] || cmp -s "$file" "$work/$kind" || [[ -n "$recorded" && "$current" == "$recorded" ]] ||
        { [[ -z "$recorded" ]] && cmp -s "$work/stage1" "$file"; }; then
@@ -914,7 +872,14 @@ preflight() {
   fi
 }
 
-install_packages() { export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y sudo tmux curl ca-certificates git jq openssl build-essential python3 postgresql-17; }
+# A new VM still runs apt from cloud-init right after boot. apt-get update fails at once on the lists lock held there
+# (DPkg::Lock::Timeout does not cover it), so wait for cloud-init first; the timeout keeps a run started from cloud-init itself from hanging.
+install_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  if command -v cloud-init >/dev/null; then timeout 300 cloud-init status --wait >/dev/null 2>&1 || true; fi
+  apt-get update
+  apt-get -o DPkg::Lock::Timeout=300 install -y sudo tmux curl ca-certificates git jq openssl build-essential python3 python3-yaml gh postgresql-17
+}
 setup_account() {
   id soulstream >/dev/null 2>&1 || useradd -m -d /home/soulstream -s /bin/bash soulstream
   if [[ -f /root/.ssh/authorized_keys && ! -e /home/soulstream/.ssh/authorized_keys ]]; then
@@ -953,6 +918,8 @@ install_node() {
     curl -fsSL "https://nodejs.org/dist/$version/SHASUMS256.txt" -o "$dir/SHASUMS256.txt"
     (cd "$dir" && grep "  $archive$" SHASUMS256.txt | sha256sum -c -)
     # As root, GNU tar would otherwise give the files the owner recorded in the archive and rewrite the owner of directories that already exist.
+    # Files left only in an older npm version can break the new npm.
+    rm -rf "$USR_LOCAL/lib/node_modules/npm" "$USR_LOCAL/lib/node_modules/corepack"
     tar -xzf "$dir/$archive" -C "$USR_LOCAL" --strip-components=1 --no-same-owner --no-overwrite-dir
     rm -rf "$dir"
     # A node that was already there stays out of the receipt; one this installer put there follows later versions.
@@ -1036,23 +1003,64 @@ install_clis() {
     as_soul agy --version
   fi
 }
+# The branch a repository follows when its ref is not given.
+default_ref_for() {
+  case $1 in
+    soulstream) printf '%s' "$DEFAULT_SOULSTREAM_REF" ;;
+    atom) printf '%s' "$DEFAULT_ATOM_REF" ;;
+    *) printf 'No default revision for %s.\n' "$1" >&2; return 1 ;;
+  esac
+}
+# Prints the commit that origin/<ref> points to. There is no fallback to main.
+default_channel_target() {
+  local dir=$1 ref=$2 target
+  if ! target=$(as_soul git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/${ref}^{commit}"); then
+    printf '%s: Cannot resolve revision origin/%s.\n' "$dir" "$ref" >&2; return 1
+  fi
+  printf '%s' "$target"
+}
+# A default-channel update never moves a checkout back to an older commit: a newer database ledger would stop the
+# services in the schema step. An empty previous (a new clone) and the same commit pass.
+check_not_behind() {
+  local dir=$1 previous=$2 target=$3 ref=$4
+  [[ -n "$previous" ]] || return 0
+  if ! as_soul git -C "$dir" merge-base --is-ancestor "$previous" "$target"; then
+    printf '%s: current HEAD %s is not an ancestor of origin/%s %s. Pass --ref main --atom-ref main to keep tracking main.\n' "$dir" "${previous:0:12}" "$ref" "${target:0:12}" >&2
+    return 1
+  fi
+}
+# The target revision's own install.sh is what the update expects, so the file that is running must be the same bytes.
+# It is read here as root: the README command leaves it in a temporary file that only root can read.
+check_installer_matches() {
+  local dir=$1 target=$2 ref=$3
+  if [[ -n "$RUNNING_INSTALLER" ]] && cmp -s "$RUNNING_INSTALLER" <(as_soul git -C "$dir" show "${target}:install/install.sh" 2>/dev/null); then return 0; fi
+  printf 'The running installer is not install/install.sh of origin/%s. Download install.sh from https://raw.githubusercontent.com/eiaserinnys/soulstream/%s/install/install.sh and run it again, or pass --ref main --atom-ref main with the installer from main.\n' "$ref" "$ref" >&2
+  return 1
+}
+# Without a ref the clone starts on the default branch. A clone left at the end of main by a run that failed before the
+# services stopped would be ahead of the default branch, and the next run would refuse it.
+clone_repository() {
+  local url=$1 dir=$2 default_ref=$3
+  if [[ -n "$default_ref" ]]; then as_soul git clone --branch "$default_ref" "$url" "$dir"; else as_soul git clone "$url" "$dir"; fi
+}
 # Records the previous and target commits of one repository before any service stops.
 check_repository() {
-  local name=$1 dir=$2 url=$3 ref=$4 ref_set=$5 previous= target mode branch=
+  local name=$1 dir=$2 url=$3 ref=$4 ref_set=$5 previous= target mode branch= default_ref=
+  if [[ "$ref_set" != true ]]; then default_ref=$(default_ref_for "$name") || return 1; fi
   if [[ -e "$dir" && ! -d "$dir/.git" ]]; then printf '%s: Exists and is not a git checkout.\n' "$dir" >&2; return 1; fi
   if [[ -d "$dir/.git" ]]; then
     previous=$(as_soul git -C "$dir" rev-parse HEAD) || return 1
     # Untracked files such as config/*.yaml and .env.orch are the installer's own.
     if [[ -n "$(as_soul git -C "$dir" status --porcelain --untracked-files=no)" ]]; then printf '%s: Repository has uncommitted changes.\n' "$dir" >&2; return 1; fi
     as_soul git -C "$dir" fetch --prune --tags origin || return 1
-  elif ! as_soul git clone "$url" "$dir"; then
+  elif ! clone_repository "$url" "$dir" "$default_ref"; then
     # The path did not exist before this run.
     rm -rf "$dir"
     return 1
   fi
-  if [[ "$ref_set" != true ]]; then
-    mode=main; branch=main
-    if ! target=$(as_soul git -C "$dir" rev-parse --verify --quiet 'origin/main^{commit}'); then printf '%s: Cannot resolve revision %s.\n' "$dir" origin/main >&2; return 1; fi
+  if [[ -n "$default_ref" ]]; then
+    mode=branch; branch=$default_ref
+    target=$(default_channel_target "$dir" "$default_ref") || return 1
   elif target=$(as_soul git -C "$dir" rev-parse --verify --quiet "refs/remotes/origin/${ref}^{commit}"); then
     mode=branch; branch=$ref
   elif target=$(as_soul git -C "$dir" rev-parse --verify --quiet "refs/tags/${ref}^{commit}") ||
@@ -1066,7 +1074,42 @@ check_repository() {
      ! as_soul git -C "$dir" merge-base --is-ancestor "refs/heads/${branch}" "$target"; then
     printf '%s: Local branch %s has commits that are not on origin.\n' "$dir" "$branch" >&2; return 1
   fi
+  if [[ -n "$default_ref" ]]; then check_not_behind "$dir" "$previous" "$target" "$default_ref" || return 1; fi
   REPO_PATH[$name]=$dir; REPO_PREVIOUS[$name]=$previous; REPO_TARGET[$name]=$target; REPO_MODE[$name]=$mode; REPO_BRANCH[$name]=$branch
+}
+# Runs the two default-channel checks on existing checkouts before the first change to the server (packages, Node.js, CLIs).
+# Only checkouts that follow the default channel are looked at; a given --ref or --atom-ref is the administrator's choice.
+guard_existing_checkouts() {
+  local root=$1 atom_root=$2 ref target previous
+  if [[ "$REF_SET" != true ]]; then
+    ref=$DEFAULT_SOULSTREAM_REF
+    previous=$(as_soul git -C "$root" rev-parse HEAD) || return 1
+    as_soul git -C "$root" fetch --prune --tags origin || return 1
+    target=$(default_channel_target "$root" "$ref") || return 1
+    check_not_behind "$root" "$previous" "$target" "$ref" || return 1
+    check_installer_matches "$root" "$target" "$ref" || return 1
+  fi
+  if [[ "$ATOM_REF_SET" != true ]]; then
+    ref=$DEFAULT_ATOM_REF
+    previous=$(as_soul git -C "$atom_root" rev-parse HEAD) || return 1
+    as_soul git -C "$atom_root" fetch --prune --tags origin || return 1
+    target=$(default_channel_target "$atom_root" "$ref") || return 1
+    check_not_behind "$atom_root" "$previous" "$target" "$ref" || return 1
+  fi
+}
+# protect_atom_backup root: reads the state file of the previous run, before stop_services overwrites it. When that run did not
+# complete and its atom dump still exists, the dump is the only copy from before the update's first migrate, so this run
+# keeps it (init_atom takes no new one) and lists it in BACKUP_PATHS for the state file and the failure notice.
+# A completed run, or a dump the administrator deleted, leaves nothing protected.
+protect_atom_backup() {
+  local state=$1/.local/install-state.json path
+  PROTECTED_ATOM_BACKUP=
+  [[ -f "$state" ]] || return 0
+  path=$(jq -r 'if .status != "completed" then (.backups.atom.path // empty) else empty end' "$state") || { printf '%s: Cannot read the previous installation state.\n' "$state" >&2; return 1; }
+  if [[ -n "$path" && -f "$path" ]]; then
+    PROTECTED_ATOM_BACKUP=$path
+    BACKUP_PATHS[atom]=$path
+  fi
 }
 check_repositories() {
   local root=$1 atom_root=$2
@@ -1076,8 +1119,22 @@ check_repositories() {
     printf 'The selected Soulstream revision predates atom support.\n' >&2
     return 1
   fi
+  if [[ "$REF_SET" != true ]]; then check_installer_matches "$root" "${REPO_TARGET[soulstream]}" "$DEFAULT_SOULSTREAM_REF" || return 1; fi
   check_repository atom "$atom_root" "$ATOM_REPO_URL" "$ATOM_REF" "$ATOM_REF_SET" || return 1
+  protect_atom_backup "$root"
 }
+
+resolve_install_language() (
+  local root=$1 scratch dir=install/seed/locales
+  local -a args=("$root/config")
+  if [[ -n "$REQUESTED_LANG" ]]; then args+=("$REQUESTED_LANG"); fi
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  as_soul git -C "$root" archive "${REPO_TARGET[soulstream]}" \
+    "$dir/installer-language.mjs" "$dir/languages.mjs" "$dir/languages.json" |
+    tar -xf - -C "$scratch" || exit 1
+  node "$scratch/$dir/installer-language.mjs" "${args[@]}"
+)
 # Prints one repository's entry for install-state.json; missing commits are null.
 repo_state_json() {
   local name=$1 path=${REPO_PATH[$1]-} current=
@@ -1128,7 +1185,6 @@ stop_services() {
 checkout_repository() {
   local name=$1 dir=${REPO_PATH[$1]} target=${REPO_TARGET[$1]} branch=${REPO_BRANCH[$1]} head
   case "${REPO_MODE[$name]}" in
-    main) as_soul git -C "$dir" checkout -B main origin/main || return 1 ;;
     branch) as_soul git -C "$dir" checkout -B "$branch" "origin/$branch" || return 1 ;;
     detach) as_soul git -C "$dir" checkout --detach "$target" || return 1 ;;
   esac
@@ -1185,8 +1241,9 @@ build_atom() {
 }
 # Uses INSTALL_ROOT for the backup directory.
 init_atom() {
-  local atom_root=$1 fresh frontend=http://127.0.0.1:4200 populated
-  if [[ "${TAILSCALE:-false}" == true ]]; then frontend=https://${TAILSCALE_DNS}:8443; fi
+  local atom_root=$1 fresh default_frontend=http://127.0.0.1:4200 frontend populated
+  if [[ "${TAILSCALE:-false}" == true ]]; then default_frontend=https://${TAILSCALE_DNS}:8443; fi
+  frontend=$(pick_address "${ATOM_PUBLIC_URL_OPT:-}" "${INSTALL_ROOT:-}" "$atom_root/.env" FRONTEND_URL "$default_frontend") || return 1
   fresh=$(mktemp) || return 1
   register_temp_file "$fresh"
   if ! {
@@ -1198,9 +1255,11 @@ DATABASE_URL=postgresql://soulstream:${DB_PASSWORD}@127.0.0.1:5432/atom
 JWT_SECRET=${ATOM_JWT_SECRET}
 DASHBOARD_DIR=${atom_root}/dashboard/dist
 FRONTEND_URL=${frontend}
+SOULSTREAM_ORCH_URL=http://127.0.0.1:5200
+AUTH_BEARER_TOKEN=${BEARER}
 ENV
     printf 'DASHBOARD_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD" >> "$fresh" &&
-    merge_env "$atom_root/.env" "$fresh" 'NODE_ENV API_HOST API_PORT DATABASE_URL JWT_SECRET DASHBOARD_ADMIN_PASSWORD DASHBOARD_DIR FRONTEND_URL'
+    merge_env "$atom_root/.env" "$fresh" 'NODE_ENV API_HOST API_PORT DATABASE_URL JWT_SECRET DASHBOARD_ADMIN_PASSWORD DASHBOARD_DIR FRONTEND_URL SOULSTREAM_ORCH_URL AUTH_BEARER_TOKEN'
   }; then
     rm -f "$fresh"
     return 1
@@ -1208,8 +1267,17 @@ ENV
   rm -f "$fresh"
   chown soulstream:soulstream "$atom_root/.env" || return 1
   # A non-empty atom database is dumped before every migrate, the same revision included; the .env above names this database.
-  populated=$(sudo -u postgres psql -d atom -tA -v ON_ERROR_STOP=1 <<< "SELECT to_regclass('public.cards') IS NOT NULL;") || return 1
-  if [[ "$populated" == t ]]; then backup_database "$INSTALL_ROOT" atom || return 1; fi
+  # Not when this run retries a failed update: the database is already migrated, and the dump of that update's first run must stay.
+  if [[ -n "$PROTECTED_ATOM_BACKUP" ]]; then
+    printf 'Keeping the first atom backup of this update: %s\n' "$PROTECTED_ATOM_BACKUP"
+  else
+    populated=$(sudo -u postgres psql -d atom -tA -v ON_ERROR_STOP=1 <<< "SELECT to_regclass('public.cards') IS NOT NULL;") || return 1
+    if [[ "$populated" == t ]]; then
+      backup_database "$INSTALL_ROOT" atom || return 1
+      # A crash inside migrate leaves the state file of the previous step, which would not name this dump.
+      if [[ "$MAINTENANCE_ENTERED" == true ]]; then write_install_state "$INSTALL_ROOT" updating "$STEP" || return 1; fi
+    fi
+  fi
   # migrate reads <atom_root>/.env, so it runs after the file is written.
   as_soul npm --prefix "$atom_root" run migrate
   sudo -u postgres psql -d atom -tAc "SELECT current_database() = 'atom' AND to_regclass('public.cards') IS NOT NULL AND to_regclass('public.agents') IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'agents' AND column_name = 'scope');" | grep -qx t
@@ -1294,7 +1362,7 @@ load_atom_instructions() {
   local root=$1 output status=0 line
   mkdir -p "$root/config"
   chown soulstream:soulstream "$root/config"
-  output=$(as_soul node "$root/install/seed/load_atom_seed.mjs" --atom-url "$ATOM_URL" --password-file "$root/.admin-password" --state-dir "$root/config") || status=$?
+  output=$(as_soul node "$root/install/seed/load_atom_seed.mjs" --atom-url "$ATOM_URL" --password-file "$root/.admin-password" --state-dir "$root/config" --lang "$INSTALL_LANG") || status=$?
   if [[ -n "$output" ]]; then printf '%s\n' "$output"; fi
   while IFS= read -r line; do
     if [[ "$line" == 'WARNING: '* ]]; then ATOM_SEED_WARNINGS+="${line#WARNING: }"$'\n'; fi
@@ -1353,7 +1421,11 @@ setup_schema() {
   local owner=owner@local display_name=Owner
   if [[ "$TAILSCALE" == true ]]; then owner=$TAILSCALE_USER; display_name=$owner; fi
   sudo -u postgres psql -d soulstream -v ON_ERROR_STOP=1 -v "owner=$owner" -v "display_name=$display_name" >/dev/null <<'SQL'
-INSERT INTO users (email, display_name, is_admin) VALUES (:'owner', :'display_name', TRUE) ON CONFLICT (email) DO NOTHING;
+INSERT INTO users (email, display_name, is_admin)
+SELECT :'owner', :'display_name', TRUE
+WHERE NOT EXISTS (SELECT 1 FROM user_email_aliases WHERE email = :'owner')
+  AND (:'owner' <> 'owner@local' OR NOT EXISTS (SELECT 1 FROM user_identities WHERE provider = 'password' AND issuer = 'local' AND subject = 'installation-owner'))
+ON CONFLICT (email) DO NOTHING;
 SQL
 }
 install_units() {
@@ -1373,6 +1445,8 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 UNIT
+  # 워커 유닛의 KillMode=process: 서버를 재시작해도 detached 세션 러너와 그 agy가 살아 새 서버가 이어받게 하려는 것이다.
+  # 서버가 직접 띄운 자식(사용량 조회 agy, 로그인 CLI)은 서버가 종료 때 거둔다.
   cat > "$SYSTEMD_DIR/soulstream-worker.service" <<UNIT
 [Unit]
 Description=Soulstream worker
@@ -1393,8 +1467,86 @@ UNIT
   systemctl enable soulstream-orch.service soulstream-worker.service
   systemctl restart soulstream-orch.service soulstream-worker.service
 }
+upload_default_portrait() {
+  local agent=$1 file=$2 status
+  shift 2
+  # A portrait is larger than one command line argument may be, so it goes through standard input.
+  status=$(base64 -w0 "$file" | jq -Rc '{data_base64: ., mime: "image/png"}' |
+    curl -s -o /dev/null -w '%{http_code}' "$@" -X PUT -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:5200/api/agent-profiles/${agent}/portrait")
+  if [[ "$status" != 200 && "$status" != 201 ]]; then
+    printf 'Could not upload the portrait of the default agent %s (HTTP %s). Set it in the dashboard settings.\n' "$agent" "$status" >&2
+  fi
+}
+register_default_agents() {
+  local root=$1
+  shift
+  local -A ATOM_NODES=()
+  local ATOM_SEED_WARNINGS= projects backend name contexts body status
+  read_atom_seed_map "$root/config/.atom-seed-map.json" || return 1
+  projects=$(read_env_value "$root/.env.soul-server-ts" WORKTREE_PROJECTS_ROOT) || return 1
+  for backend in ${BACKENDS//,/ }; do
+    case "$backend" in
+      claude) name=Claude ;;
+      codex) name=Codex ;;
+      antigravity) name=Antigravity ;;
+    esac
+    contexts=$(atom_contexts_json common_rules:5 common_rules_extra:index coding_common_rules:5 coding_common_rules_extra:0 $(backend_rules_context "$backend")) || return 1
+    body=$(jq -cn --arg name "$name" --arg backend "$backend" --arg workspace "${projects%/.projects}" --argjson contexts "$contexts" \
+      '{expected_version: null, name: $name, backend: $backend, mcp_profile: "default", node_bindings: [{node_id: "local", workspace_dir: $workspace}], atom_contexts: $contexts}') || return 1
+    status=$(curl -s -o /dev/null -w '%{http_code}' "$@" -X PUT -H 'Content-Type: application/json' --data "$body" "http://127.0.0.1:5200/api/agent-profiles/${backend}-default")
+    if [[ "$status" != 200 && "$status" != 201 && "$status" != 409 ]]; then
+      printf 'Could not create the default agent %s (HTTP %s). Create it in the dashboard settings.\n' "${backend}-default" "$status" >&2
+    fi
+  done
+  local entry agent rules portrait first=${BACKENDS%%,*}
+  local -a items
+  rules=$(backend_rules_context "$first")
+  while IFS= read -r entry; do
+    agent=$(jq -r '.agent_id' <<< "$entry") || return 1
+    mapfile -t items < <(jq -r --arg rules "$rules" '.atom_contexts[] | if . == "{backend_rules}" then $rules else . end | select(. != "")' <<< "$entry")
+    contexts=$(atom_contexts_json "${items[@]}") || return 1
+    body=$(jq -c --arg lang "$INSTALL_LANG" --arg backend "$first" --arg workspace "${projects%/.projects}" --arg root "$root" --argjson contexts "$contexts" \
+      'def place: split("@WORKSPACE@") | join($workspace) | split("@ROOT@") | join($root);
+      {expected_version: null, name: .name[$lang], backend: $backend} + .profile +
+      {node_bindings: [{node_id: "local", workspace_dir: (.workspace_dir | place)}], atom_contexts: $contexts} |
+      if .allowed_tools then .allowed_tools |= map(place) else . end' <<< "$entry") || return 1
+    status=$(curl -s -o /dev/null -w '%{http_code}' "$@" -X PUT -H 'Content-Type: application/json' --data "$body" "http://127.0.0.1:5200/api/agent-profiles/${agent}")
+    # Only a profile created just now gets its portrait; an existing profile (409) is the user's and stays as it is.
+    if [[ "$status" == 200 || "$status" == 201 ]]; then
+      portrait=$(jq -r '.portrait // ""' <<< "$entry") || return 1
+      [[ -z "$portrait" ]] || upload_default_portrait "$agent" "$(installer_dir)/$portrait" "$@"
+    elif [[ "$status" != 409 ]]; then
+      printf 'Could not create the default agent %s (HTTP %s). Create it in the dashboard settings.\n' "$agent" "$status" >&2
+    fi
+  done < <(eligible_default_agents)
+  return 0
+}
+# Registers the paused daily review job once. The server returns the existing job for a repeated key, so a reinstall
+# never overwrites what the user switched on or edited. A refusal only warns: the job can be created later.
+register_daily_review_job() {
+  local workspace_folder=$1
+  shift
+  local folder_id agent body status deadline
+  folder_id=$(curl -fsS "$@" http://127.0.0.1:5200/api/folders | jq -r --arg name "$workspace_folder" '[.folders[] | select(.name==$name)][0].id') || return 1
+  agent=$(jq -er '.daily_review_agent_id' "$(default_agents_path)") || return 1
+  body=$(jq --arg folder "$folder_id" --arg agent "$agent" '{idempotencyKey: "clean-install-daily-review", name: .dailyReview.name, prompt: .dailyReview.prompt, timezone: "UTC", scheduleExpressions: ["0 9 * * *"], nodeId: "local", agentId: $agent, modelPreset: null, folderId: $folder, enabled: false}' "$(installer_text_path)") || return 1
+  # The worker reads central profiles every 30 seconds: a profile created just now answers 404 until it is announced.
+  deadline=$((SECONDS+60))
+  while true; do
+    status=$(curl -s -o /dev/null -w '%{http_code}' "$@" -X POST -H 'Content-Type: application/json' --data "$body" http://127.0.0.1:5200/api/recurring-jobs)
+    if [[ "$status" != 404 ]] || ((SECONDS >= deadline)); then break; fi
+    sleep 2
+  done
+  if [[ "$status" != 200 && "$status" != 201 ]]; then
+    printf 'Could not register the daily review recurring job (HTTP %s). Create it later in the recurring jobs settings tab.\n' "$status" >&2
+  fi
+  return 0
+}
 wait_and_create_workspace() {
-  local root=$1 header cookie deadline status count
+  local root=$1 header cookie deadline status count worker_port workspace_folder workspace_body password_enabled
+  workspace_folder=$(jq -er '.workspaceFolder' "$(installer_text_path)") || return 1
+  workspace_body=$(jq -n --arg name "$workspace_folder" '{name: $name, idempotencyKey: "clean-install-default-workspace"}') || return 1
+  worker_port=$(read_env_value "$root/.env.soul-server-ts" PORT) || return 1
   header=$(mktemp) || return 1
   register_temp_file "$header"
   cookie=$(mktemp) || return 1
@@ -1402,23 +1554,35 @@ wait_and_create_workspace() {
   chmod 600 "$header" "$cookie" || return 1
   printf 'Authorization: Bearer %s\n' "$(read_env_value "$root/.env.orch" AUTH_BEARER_TOKEN)" > "$header"
   deadline=$((SECONDS+120))
-  until curl --max-time 3 -fsS http://127.0.0.1:5200/api/health >/dev/null 2>&1 && curl --max-time 3 -fsS http://127.0.0.1:4205/health >/dev/null 2>&1 && curl --max-time 3 -fsS -H "@$header" http://127.0.0.1:5200/api/nodes 2>/dev/null | jq -e '.nodes[] | select(.nodeId=="local" and .connected==true)' >/dev/null; do
+  until curl --max-time 3 -fsS http://127.0.0.1:5200/api/health >/dev/null 2>&1 && curl --max-time 3 -fsS http://127.0.0.1:${worker_port}/health >/dev/null 2>&1 && curl --max-time 3 -fsS -H "@$header" http://127.0.0.1:5200/api/nodes 2>/dev/null | jq -e '.nodes[] | select(.nodeId=="local" and .connected==true)' >/dev/null; do
     if ((SECONDS >= deadline)); then journalctl -u soulstream-orch.service -n 50 --no-pager; journalctl -u soulstream-worker.service -n 50 --no-pager; rm -f "$header" "$cookie"; return 1; fi
     sleep 2
   done
   if [[ "$TAILSCALE" == true ]]; then
     printf 'Tailscale-User-Login: %s\n' "$TAILSCALE_USER" > "$cookie"
-    count=$(curl -fsS -H "@$cookie" http://127.0.0.1:5200/api/folders | jq '[.folders[] | select(.name=="작업실")] | length')
+    count=$(curl -fsS -H "@$cookie" http://127.0.0.1:5200/api/folders | jq --arg name "$workspace_folder" '[.folders[] | select(.name==$name)] | length')
     if [[ "$count" == 0 ]]; then
-      curl -fsS -H "@$cookie" -X POST -H 'Content-Type: application/json' --data '{"name":"작업실","idempotencyKey":"clean-install-default-workspace"}' http://127.0.0.1:5200/api/folders >/dev/null
+      curl -fsS -H "@$cookie" -X POST -H 'Content-Type: application/json' --data "$workspace_body" http://127.0.0.1:5200/api/folders >/dev/null
     fi
-    curl -fsS -H "@$cookie" http://127.0.0.1:5200/api/folders | jq -e '[.folders[] | select(.name=="작업실")] | length == 1' >/dev/null
+    curl -fsS -H "@$cookie" http://127.0.0.1:5200/api/folders | jq -e --arg name "$workspace_folder" '[.folders[] | select(.name==$name)] | length == 1' >/dev/null
+    register_default_agents "$root" -H "@$cookie" || { rm -f "$header" "$cookie"; return 1; }
+    register_daily_review_job "$workspace_folder" -H "@$cookie" || { rm -f "$header" "$cookie"; return 1; }
     status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5200/api/folders)
     [[ "$status" == 401 ]]
     status=$(curl -s -o /dev/null -w '%{http_code}' -H "@$cookie" -H 'Tailscale-Funnel-Request: ?1' http://127.0.0.1:5200/api/folders)
     [[ "$status" == 401 ]]
     status=$(curl -s -o /dev/null -w '%{http_code}' -H "Tailscale-User-Login: ${TAILSCALE_USER}.other" http://127.0.0.1:5200/api/folders)
     [[ "$status" == 401 || "$status" == 403 ]]
+    rm -f "$header" "$cookie"
+    return 0
+  fi
+  if ! password_enabled=$(set -o pipefail; curl --max-time 3 -fsS -H "@$header" http://127.0.0.1:5200/api/internal/auth/password-status | jq -esr 'if length == 1 and (.[0].password_login_enabled | type) == "boolean" then .[0].password_login_enabled | tostring else error("invalid password status") end'); then
+    printf 'Could not read password login status.\n' >&2
+    rm -f "$header" "$cookie"
+    return 1
+  fi
+  if [[ "$password_enabled" == false ]]; then
+    printf 'Password login is off; skipping first-run workspace setup.\n'
     rm -f "$header" "$cookie"
     return 0
   fi
@@ -1429,11 +1593,13 @@ wait_and_create_workspace() {
     rm -f "$header" "$cookie"
     return 1
   fi
-  count=$(curl -fsS -b "$cookie" http://127.0.0.1:5200/api/folders | jq '[.folders[] | select(.name=="작업실")] | length')
+  count=$(curl -fsS -b "$cookie" http://127.0.0.1:5200/api/folders | jq --arg name "$workspace_folder" '[.folders[] | select(.name==$name)] | length')
   if [[ "$count" == 0 ]]; then
-    curl -fsS -b "$cookie" -X POST -H 'Content-Type: application/json' --data '{"name":"작업실","idempotencyKey":"clean-install-default-workspace"}' http://127.0.0.1:5200/api/folders >/dev/null
+    curl -fsS -b "$cookie" -X POST -H 'Content-Type: application/json' --data "$workspace_body" http://127.0.0.1:5200/api/folders >/dev/null
   fi
-  curl -fsS -b "$cookie" http://127.0.0.1:5200/api/folders | jq -e '[.folders[] | select(.name=="작업실")] | length == 1' >/dev/null
+  curl -fsS -b "$cookie" http://127.0.0.1:5200/api/folders | jq -e --arg name "$workspace_folder" '[.folders[] | select(.name==$name)] | length == 1' >/dev/null
+  register_default_agents "$root" -b "$cookie" || { rm -f "$header" "$cookie"; return 1; }
+  register_daily_review_job "$workspace_folder" -b "$cookie" || { rm -f "$header" "$cookie"; return 1; }
   status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5200/api/folders)
   rm -f "$header" "$cookie"
   [[ "$status" == 401 ]]
@@ -1456,7 +1622,7 @@ refresh_model_presets() {
     if response=$(curl --max-time 60 -fsS -X POST -H "@$header" http://127.0.0.1:5200/api/usage/refresh 2>/dev/null); then
       if result=$(jq -r '
         (first(.nodes[]? | select(.nodeId == "local")) // null) as $node |
-        ["claude", "codex", "antigravity", "opencode_go"] as $names |
+        ["claude", "codex", "opencode_go"] as $names |
         ($node.providers // {}) as $providers |
         (if $node != null and $node.stale == false and
             all($names[]; . as $name | $providers[$name] != null and
@@ -1491,6 +1657,10 @@ revision_line() {
   if [[ -n "${REPO_PATH[$name]-}" ]]; then current=$(as_soul git -C "${REPO_PATH[$name]}" rev-parse --short=12 HEAD); fi
   printf '%s revision: %s -> %s\n' "$label" "${previous:0:12}" "$current"
 }
+# The local end of the SSH tunnel: the port of a loopback address, else the server's own port.
+tunnel_local_port() {
+  if [[ "$1" =~ ^http://(127\.0\.0\.1|localhost):([0-9]+)$ ]]; then printf '%s' "${BASH_REMATCH[2]}"; else printf '%s' "$2"; fi
+}
 finish_message() {
   local root=$1 line
   printf '\nInstalled %s; backends: %s\n' "$(as_soul git -C "$root" rev-parse --short=12 HEAD)" "$BACKENDS"
@@ -1518,9 +1688,14 @@ finish_message() {
         printf 'Atom: https://%s:8443 (password: sudo cat %s/.admin-password)\n' "$TAILSCALE_DNS" "$root" ;;
     esac
   else
-    printf 'Connect: ssh -L 127.0.0.1:5200:127.0.0.1:5200 -L 127.0.0.1:4200:127.0.0.1:4200 <user>@<server>\n'
-    printf 'Soulstream: http://127.0.0.1:5200\n'
-    printf 'Atom: http://127.0.0.1:4200\n'
+    local dashboard_url atom_url
+    dashboard_url=$(read_env_value "$root/.env.orch" SOULSTREAM_PUBLIC_URL) || dashboard_url=
+    atom_url=$(read_env_value "$root/.env.orch" ATOM_PUBLIC_URL) || atom_url=
+    dashboard_url=${dashboard_url:-http://127.0.0.1:5200}
+    atom_url=${atom_url:-http://127.0.0.1:4200}
+    printf 'Connect: ssh -L 127.0.0.1:%s:127.0.0.1:5200 -L 127.0.0.1:%s:127.0.0.1:4200 <user>@<server>\n' "$(tunnel_local_port "$dashboard_url" 5200)" "$(tunnel_local_port "$atom_url" 4200)"
+    printf 'Soulstream: %s\n' "$dashboard_url"
+    printf 'Atom: %s\n' "$atom_url"
     case "${PASSWORD_SOURCE:-}" in
       user_tty|file)
         printf 'Password for both: use the administrator password you set (saved in %s/.admin-password)\n' "$root" ;;
@@ -1538,7 +1713,10 @@ finish_message() {
     printf 'Generated administrator password (for Soulstream and atom): %s\n' "$ADMIN_PASSWORD" >&4
     exec 4>&-
   fi
-  printf 'PAS: once you connect a coding agent, the dashboard creates a default 서소영 (PAS) persistent session.\n'
+  local pas_name coding_agents_path
+  pas_name=$(jq -er --arg lang "$INSTALL_LANG" '.default_pas_agent_id as $id | .agents[] | select(.agent_id == $id) | .name[$lang]' "$(default_agents_path)") || return 1
+  coding_agents_path=$(jq -er '.codingAgentsPath' "$(installer_text_path)") || return 1
+  printf 'PAS: once you connect a coding agent, the dashboard creates a default %s persistent session.\n' "$pas_name"
   if [[ -n "${ATOM_SEED_WARNINGS:-}" ]]; then
     printf 'Atom instructions:\n'
     while IFS= read -r line; do
@@ -1551,8 +1729,14 @@ finish_message() {
       if [[ -n "$line" ]]; then printf '  %s\n' "$line"; fi
     done <<< "$MANAGED_CONFIG_WARNINGS"
   fi
-  printf 'Login: connect Claude, Codex, and Antigravity in the dashboard under Settings → 코딩 에이전트.\n'
-  if has_backend codex || has_backend antigravity; then printf 'SSH alternative: Codex with "sudo -Hu soulstream /usr/local/bin/codex login --device-auth" (enable device code login in ChatGPT security settings), Antigravity by running ~/.local/bin/agy as the soulstream user.\n'; fi
+  if has_backend antigravity; then
+    printf 'Login: connect Claude, Codex, and Antigravity in the dashboard under %s.\n' "$coding_agents_path"
+    printf "Antigravity stays off until you turn it on under %s and accept Google's terms.\n" "$coding_agents_path"
+    printf 'SSH alternative: Codex with "sudo -Hu soulstream /usr/local/bin/codex login --device-auth" (enable device code login in ChatGPT security settings), Antigravity by running ~/.local/bin/agy as the soulstream user.\n'
+  else
+    printf 'Login: connect Claude and Codex in the dashboard under %s.\n' "$coding_agents_path"
+    if has_backend codex; then printf 'SSH alternative: Codex with "sudo -Hu soulstream /usr/local/bin/codex login --device-auth" (enable device code login in ChatGPT security settings).\n'; fi
+  fi
   printf 'After login, presets update within five minutes. To refresh now as root:\n'
   printf '%s\n' "awk -F= '/^AUTH_BEARER_TOKEN=/{print \"Authorization: Bearer \" substr(\$0,index(\$0,\"=\")+1)}' $root/.env.orch | curl -fsS -X POST -H @- http://127.0.0.1:5200/api/usage/refresh"
   if [[ "${PRESET_REFRESH_PENDING:-false}" == true ]]; then printf 'Model preset status is not confirmed yet; it updates within five minutes.\n'; fi
@@ -1595,20 +1779,30 @@ run_step() {
   if [[ "$MAINTENANCE_ENTERED" == true ]]; then write_install_state "$INSTALL_ROOT" updating "$STEP" >> "$LOG" 2>&1; fi
   "$@" >> "$LOG" 2>&1
 }
+# Fixed before prepare_install_cwd changes the directory, so a relative path such as install/install.sh still finds the file.
+pin_running_installer() { RUNNING_INSTALLER=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null) || RUNNING_INSTALLER=; }
 prepare_install_cwd() { cd /; }
 # Everything that changes the server; services stop only after both repositories are checked.
 run_install() {
   disable_xtrace
   local home=$1 root=$2 atom_root=$3
   INSTALL_ROOT=$root
+  # An existing server is checked against the default channel before anything on it changes, not only before the services stop.
+  if [[ -d "$root/.git" && -d "$atom_root/.git" ]]; then
+    STEP='Checking repositories'
+    guard_existing_checkouts "$root" "$atom_root" >> "$LOG" 2>&1
+  fi
   run_step 'Installing packages' install_packages
   if [[ "$TAILSCALE" == true ]]; then STEP='Setting up Tailscale'; printf '%s\n' "$STEP"; setup_tailscale; fi
   run_step 'Setting up account' setup_account
   run_step 'Installing Node.js' install_node
   run_step 'Installing selected CLIs' install_clis
   run_step 'Checking repositories' check_repositories "$root" "$atom_root"
+  STEP='Choosing installation language'
+  INSTALL_LANG=$(resolve_install_language "$root")
   run_step 'Stopping services' stop_services "$root"
   run_step 'Checking out revisions' checkout_revisions
+  INSTALL_SOURCE=$root/install
   run_step 'Preparing secrets' setup_secrets "$root" "$atom_root"
   run_step 'Preparing databases' setup_database
   run_step 'Building atom' build_atom "$atom_root"
@@ -1630,9 +1824,12 @@ run_install() {
 }
 main() {
   disable_xtrace
+  # The caller's umask may be 077; the soulstream account must still be able to read and run what root installs.
+  umask 022
   set -Eeuo pipefail
   trap 'restore_tty_echo; cleanup_temp_files' EXIT
   parse_args "$@"
+  pin_running_installer
   prepare_install_cwd
   preflight
   # Asked before packages are installed or services stop, so a rejected value changes nothing on the server.

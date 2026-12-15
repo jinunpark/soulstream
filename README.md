@@ -1,58 +1,60 @@
 # Soulstream
 
+**English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-Hans.md)
+
+**Soulstream is a personal workspace for your coding agents.** Hand work to Claude Code, Codex, and other agents, follow the progress and results of many tasks in one place, and pick up where you left off in the next conversation.
+
+> **Public beta.** Run Soulstream on a fresh Debian 13 (`x86_64`) server with root access. Read [Before you install](#before-you-install) first.
+
+Korean, English, Japanese, and Simplified Chinese are the four supported languages for the dashboard, atom, and the starter instructions and skills on new installations. Choose the dashboard language in **Settings → Appearance → Language**. The [installer uses your system language](docs/guide/installation.md#installer-language) by default and falls back to English for Traditional Chinese.
+
 ![Soulstream dashboard](docs/screenshots/dashboard.png)
 
-**Soulstream is a self-hosted control plane for running coding agents as an ongoing service.** It combines a live operations dashboard, durable work cards and sessions, multi-node execution, and agent-facing MCP tools in one system.
+The screenshots show demo data in Korean.
 
-Instead of treating an agent as a terminal process that disappears after one prompt, Soulstream gives it a durable workspace. Sessions stream in real time, folders and cards carry context across turns, workers run across multiple machines, and the central control plane keeps canonical history in PostgreSQL.
+## How it works
 
-## What Soulstream does
+```mermaid
+flowchart LR
+  Ask["You ask for work in a conversation"] --> Card["A card holds the request and check items"]
+  Card --> Session["An agent session (Claude Code, Codex, and others) does the work"]
+  Session --> Results["Progress, results, and evidence collect on the card"]
+  Results --> Review["You review: complete the card or ask for fixes"]
+  Review --> Next["The next conversation continues from the same context"]
+```
 
-- **Long-lived agent sessions** with live streaming output, follow-up messages, mid-turn intervention, file attachments, and resumable history.
-- **Structured work cards** inside hierarchical folders, tracking the request, check items with evidence, a one-line status (`now`), user questions, and review completion.
-- **Persistent assistant sessions** with a live report board, active task lists, session monitoring, and weekly quota headroom.
-- **Five execution backends** configured through node-local agent profiles and model presets: Claude, Codex, OpenAI Agents, Antigravity, and OpenCode.
-- **Multi-node routing** where the TypeScript orchestrator (`orch-server-ts`) dispatches authenticated WebSocket commands to TypeScript workers (`soul-server-ts`).
-- **Built-in MCP tools** for service reflection, session search, git worktrees, on-demand skill loading (`load_skill`), recurring jobs, and card or folder management.
-- **Release-safe operations** with [Haniel](https://github.com/eiaserinnys/haniel) manifests that keep PostgreSQL migration authority on the central orchestrator while remote workers stay database-free.
-
-## Interface previews
+- **Hand off work.** What you ask for becomes a card with check items, and an agent session does the work.
+- **See it all in one place.** The report board lists active and recently completed cards next to the assistant chat, and session output streams live.
+- **Review with evidence.** Each check item carries its result and evidence. You complete the card, or send a comment or follow-up message to ask for fixes.
+- **Keep going later.** Cards, session history, and the instructions stored in atom stay in place, so the next conversation picks up with the same context.
 
 ![Card detail in review with check items, recorded results, and the linked review session](docs/screenshots/card-detail.png)
 
-<p>
-  <img src="docs/screenshots/persistent-session.png" alt="Persistent assistant session with the report board and chat" width="74.5%">
-  <img src="docs/screenshots/mobile.png" alt="The same persistent session on a phone-sized screen" width="21.5%">
-</p>
+## Install
 
-The screenshots use demo data served by a Playwright fixture. Regenerate them with `pnpm --dir unified-dashboard capture:readme`.
+### Before you install
 
-## Quick install on a fresh Linux server
+- **Who it is for.** You should be comfortable running a Linux server: preparing it, connecting over SSH, and reading service logs with `journalctl`. You also recover from a failed update yourself.
+- **Agents have broad access.** With the installed settings, Claude, Codex, and Antigravity run as the `soulstream` user with no approval prompts. They can edit any file that account can reach and run commands. Session isolation is off by default. Install on a dedicated server or VM that holds no other data.
+- **Updates can leave services stopped.** If an update fails after it stops the services, they stay stopped until you fix the cause and run the same command again. Databases do not roll back automatically. For details, see [Security and permissions](docs/guide/installation.md#security-and-permissions).
 
 Run the one-line installer as `root` on a fresh Debian 13 (`x86_64`) server. The recommended size is at least 2 vCPU, 4 GB RAM, and 40 GB disk.
 
 ```bash
-bash -c 'set -euo pipefail; (command -v curl >/dev/null 2>&1 && test -f /etc/ssl/certs/ca-certificates.crt) || (apt-get update && apt-get install -y curl ca-certificates); tmp=$(mktemp); trap "rm -f \"$tmp\"" EXIT; curl -fsSL https://raw.githubusercontent.com/eiaserinnys/soulstream/main/install/install.sh -o "$tmp"; bash "$tmp" --backends claude,codex'
+bash -c 'set -euo pipefail; (command -v curl >/dev/null 2>&1 && test -f /etc/ssl/certs/ca-certificates.crt) || (apt-get update && apt-get install -y curl ca-certificates); tmp=$(mktemp); trap "rm -f \"$tmp\"" EXIT; curl -fsSL https://raw.githubusercontent.com/eiaserinnys/soulstream/beta/install/install.sh -o "$tmp"; bash "$tmp" --backends claude,codex'
 ```
 
-`--backends` takes a comma-separated list of `claude`, `codex`, and `antigravity`. The default is `claude,codex`, and the first backend becomes the backend for the default `seosoyoung` and `seosoyoung-pas` profiles. For `--ref`, `--atom-ref`, `--tailscale`, and the other options, see [Installation](docs/guide/installation.md).
+By default, this installs the verified `beta` channel of Soulstream and atom. For the latest development commits, download `install.sh` from `main` instead of `beta` and pass `--ref main --atom-ref main`.
 
-On an interactive terminal, a fresh install prompts for the shared Soulstream and atom administrator password before installing packages (press Enter to generate one and display it once at the end). For non-interactive runs, pass `--admin-password-file <path>`; to change an existing password later, re-run with `--set-admin-password` or `--admin-password-file <path>`.
+`--backends` takes a comma-separated list of `claude`, `codex`, and `antigravity` (default: `claude,codex`). The first one is the backend for the default profiles. For `--ref`, `--atom-ref`, `--tailscale`, and the other options, see [Installation](docs/guide/installation.md).
 
-### What gets installed
+On an interactive terminal, the installer asks for the administrator password that Soulstream and atom share (press Enter to generate one and see it once at the end). For non-interactive runs, pass `--admin-password-file <path>`. To change the password later, see [how to change it](docs/guide/installation.md#changing-the-administrator-password).
 
-On one server, the installer sets up:
-
-- The Soulstream web dashboard and orchestrator (`orch-server-ts`).
-- An execution worker (`soul-server-ts`).
-- atom, a knowledge tree that holds instructions and skills, with its own PostgreSQL database and API key.
-- Starter instructions and skills, loaded into atom.
-- Default agent profiles: `seosoyoung`, `seosoyoung-pas`, one `<backend>-default` profile per selected backend, and `card-orchestrator` when you select `claude`.
-- Three systemd services, enabled and started: `soulstream-atom.service`, `soulstream-orch.service`, and `soulstream-worker.service`.
-
-Ports, paths, logs, and generated files are covered in [Installation](docs/guide/installation.md) and [Configuration](docs/guide/configuration.md).
+The installer sets up the dashboard and orchestrator, an execution worker, atom (a knowledge tree for instructions and skills), PostgreSQL, and three systemd services. [Installation](docs/guide/installation.md#linux-one-line-installer) lists everything it installs.
 
 ### After installing
+
+Three steps, in order.
 
 #### Open the dashboard and atom
 
@@ -68,91 +70,56 @@ Open Soulstream at `http://127.0.0.1:5200` and atom at `http://127.0.0.1:4200`. 
 sudo cat /home/soulstream/soulstream/.admin-password
 ```
 
-To change the administrator password later, re-run the install command with `--set-admin-password` (interactive prompt) or `--admin-password-file <path>`.
+To change the administrator password later, run this command as `root` on the server in an interactive SSH session. It asks for the new password on the terminal:
+
+```bash
+bash -c 'set -euo pipefail; tmp=$(mktemp); trap "rm -f \"$tmp\"" EXIT; curl -fsSL https://raw.githubusercontent.com/eiaserinnys/soulstream/beta/install/install.sh -o "$tmp"; bash "$tmp" --backends claude,codex --set-admin-password'
+```
+
+The command also updates the server to the latest verified version on the `beta` channel, and the new password applies to both the dashboard and atom right away. To change it without a terminal, pass `--admin-password-file <path>` instead of `--set-admin-password`; see [Changing the administrator password](docs/guide/installation.md#changing-the-administrator-password) for details.
 
 #### Connect coding agents
 
-Sign in as the administrator, then open **Settings > Coding agents** (`설정 > 코딩 에이전트`) to connect Claude, Codex, and Antigravity from the browser:
+Sign in as the administrator. To connect Claude, Codex, or Antigravity from the browser, open **Settings → AI connections and usage**.
 
-- **Claude** uses the account pool that the installer turns on. Expand the Claude row and choose Add account (`계정 추가`).
+- **Claude** uses the account pool that the installer turns on. Expand the Claude row and choose **Add**.
 - **Codex** uses device-code login. Open the URL the dashboard shows and enter the one-time code. If the dashboard reports that device code authentication is off, turn it on in the security section of your ChatGPT settings and try again.
 - **Antigravity** uses Google authentication. Open the URL the dashboard shows and paste the returned code back into the dashboard.
 
 If you cannot use the dashboard, [Installation](docs/guide/installation.md) describes SSH login for Codex and Antigravity.
 
-#### First screen and persistent assistant session (PAS)
+#### Start working
 
-In a new browser, the dashboard opens the persistent assistant session view (`/persistent`) by default. You can change this in **Settings > Appearance** (`설정 > 화면과 읽기`).
+The dashboard opens the persistent assistant session view by default. When you connect your first coding agent, Soulstream creates the default persistent assistant session and opens it. Ask for your first piece of work there.
 
-The installer sets `PERSISTENT_SESSION_BOOTSTRAP=true`. When you connect the first coding agent, the dashboard creates one default persistent session (`seosoyoung-pas`) and opens it.
+To try the full workflow, paste this request. If you installed in another language, use the example in that language's README.
 
-#### Open atom from the toolbar
-
-The global dashboard toolbar has an atom button (`atom 열기`) that opens atom in a new browser tab.
-
-### Updating
-
-To update, run the same one-line install command again with the same `--backends` value. Without `--backends`, it falls back to `claude,codex`. Without `--ref` or `--atom-ref`, the Soulstream and atom repositories both move to the latest `origin/main`.
-
-Before it stops any service, the installer checks both repositories. If it finds a problem, such as uncommitted changes or local commits that are not on `origin`, it aborts and leaves the running services alone.
-
-Updates preserve generated secrets, the administrator password (without prompting again unless you add `--set-admin-password` or `--admin-password-file <path>`), both databases, workspace files, and configuration files you edited. Starter instructions are loaded into atom only on the first installation, when the atom tree is empty. Updates never overwrite instructions you edited in atom, and new starter items are not added to existing installations.
-
-For backups, failure recovery, and managed-file details, see [Installation](docs/guide/installation.md) and [Configuration](docs/guide/configuration.md).
-
-### Uninstalling
-
-To remove Soulstream and atom from a dedicated Linux server, run the uninstaller as `root`:
-
-```bash
-bash -c 'set -euo pipefail; tmp=$(mktemp); trap "rm -f \"$tmp\"" EXIT; curl -fsSL https://raw.githubusercontent.com/eiaserinnys/soulstream/main/install/uninstall.sh -o "$tmp"; bash "$tmp"'
+```text
+Create a card in the Workspace folder and start it right away. Use the Soulstream guide in atom to write a one-page introduction to Soulstream. Explain what it is, describe three core features, and show how to get started. Track those three parts as check items, link each one to the document, and send it to me for review.
 ```
 
-For non-interactive runs, pass `--yes` inside the inner command:
+The assistant creates a card in the **Workspace** folder, and an agent session starts the work. Within a few minutes, the card appears beside the chat for your review. Each check item links to the document, which opens in the dashboard. Choose **Complete** to close the card.
 
-```bash
-bash -c 'set -euo pipefail; tmp=$(mktemp); trap "rm -f \"$tmp\"" EXIT; curl -fsSL https://raw.githubusercontent.com/eiaserinnys/soulstream/main/install/uninstall.sh -o "$tmp"; bash "$tmp" --yes'
-```
+![The assistant turned the first request into a card that waits for review](docs/screenshots/first-run-review.png)
 
-Before changing anything, the script lists what it found and prompts once on `/dev/tty` (if no terminal is available and you omit `--yes`, it exits without changes). It deletes the dedicated systemd services, the `soulstream` and `atom` PostgreSQL databases (sessions, cards, and atom documents), the `soulstream` user and `/home/soulstream` (workspace files, backups, administrator password, and coding-agent logins), the Tailscale Serve `/` routes for Soulstream and atom, and installer-recorded `/usr/local` tools. OS `apt` packages and your Tailscale device login stay in place; for the full removal list, backup commands, and failure handling, see [Uninstalling](docs/guide/installation.md#uninstalling).
+![The document from the first request, opened from a check item link](docs/screenshots/first-run-document.png)
 
-## Other installation options
+These screenshots are from a fresh install.
 
-### Windows worker installer
+### Update and uninstall
 
-Register a `soul-server-ts` worker on Windows (requires Python 3.11+ and Node.js 22.5+) against an existing `orch-server-ts` control plane:
+Run the same install command again to [update](docs/guide/installation.md#updating). If it finds local changes, it aborts before it stops any service. To remove Soulstream and atom from a dedicated server, see [Uninstalling](docs/guide/installation.md#uninstalling).
 
-```powershell
-irm https://raw.githubusercontent.com/eiaserinnys/soulstream/main/install/install.ps1 | iex
-```
+### Other options
 
-See [Installation](docs/guide/installation.md) for non-interactive parameters and Haniel service defaults.
-
-### Run from source
-
-Running the full stack locally requires Node.js 22.5 or newer, pnpm 10.32.1, and PostgreSQL:
-
-```bash
-corepack enable
-pnpm install --frozen-lockfile
-pnpm --dir unified-dashboard build
-pnpm --dir orch-server-ts build
-pnpm --dir soul-server-ts build
-
-cp soul-server-ts/config/agents.yaml.example soul-server-ts/config/agents.yaml
-
-export DATABASE_URL=postgresql://user:password@127.0.0.1:5432/soulstream
-node packages/db-schema/scripts/migrate.mjs fresh-install
-```
-
-See [Installation](docs/guide/installation.md) and [Configuration](docs/guide/configuration.md) for the `.env.soul-server-ts` worker file and orchestrator startup commands.
+To run the whole stack on Windows without Docker, run `irm https://raw.githubusercontent.com/eiaserinnys/soulstream/beta/install/install-windows.ps1 | iex` in an elevated PowerShell; see the [Windows full installer](docs/guide/installation.md#windows-full-installer). To add a worker on Windows, see the [Windows worker installer](docs/guide/installation.md#windows-worker-installer). To run from source (Node.js 24 or newer, pnpm 10.32.1, and PostgreSQL), see [Running from source](docs/guide/installation.md#running-from-source).
 
 ## Documentation
 
-- [Concepts](docs/guide/concepts.md): folders, cards, sessions, persistent assistant sessions, agents, model presets, and nodes.
+- [Concepts](docs/guide/concepts.md): folders, cards, sessions, persistent assistant sessions, agents, model presets, and nodes. Start with the [feature overview](docs/guide/concepts.md#feature-overview).
 - [Architecture](docs/guide/architecture.md): system diagram, control plane and worker roles, multi-node routing, backends, and repository layout.
-- [Installation](docs/guide/installation.md): Linux one-line installer, updates, Tailscale Serve, uninstalling, Windows worker installer, source build, database initialization, and local dev servers.
-- [Configuration](docs/guide/configuration.md): orchestrator and worker environment variables, `agents.yaml`, installer-managed files, atom settings, the model catalog data file, and secret handling.
+- [Installation](docs/guide/installation.md): Linux one-line installer, updates, Tailscale Serve, uninstalling, Windows full installer, Windows worker installer, source build, database initialization, and local dev servers.
+- [Configuration](docs/guide/configuration.md): orchestrator and worker environment variables, central agent profiles, installer-managed files, atom settings, central model catalog settings, and secret handling.
 - [Agents and tools](docs/guide/agents-and-tools.md): skill catalog (`load_skill`), MCP tool groups, worktrees, pages, recurring jobs, custom views, attachments, and usage stats.
 - [Development](docs/guide/development.md): package typecheck and test scripts, Playwright suites, screenshot regeneration, and internal architecture references.
 - [Deployment](docs/guide/deployment.md): Haniel release manifests, central database migration authority, and worker rollout.

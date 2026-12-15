@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentBackendSchema, MODEL_REASONING_EFFORTS } from "@soulstream/model-catalog";
+import { AgentBackendSchema, MODEL_PROVIDER_ID_PATTERN, MODEL_REASONING_EFFORTS } from "@soulstream/model-catalog";
 import { isRecord } from "@soulstream/wire-schema/json-record";
 import type { ExecutionSecurityDecision } from "../security/session_isolation_contract.js";
 import {
@@ -33,7 +33,7 @@ const jsonRecord = z.record(z.string(), z.json());
 const UsageSnapshotV1Schema = z.object({
   schema_version: z.literal(1),
   backend: AgentBackendSchema,
-  provider: z.enum(["claude", "codex", "antigravity", "deepseek", "kimi", "unknown"]),
+  provider: z.string().regex(MODEL_PROVIDER_ID_PATTERN),
   preset_id: z.string().nullable(),
   requested_model: z.string().nullable(),
   provider_attribution: z.enum(["configured_alias", "unknown"]),
@@ -111,6 +111,7 @@ export const RunnerExecuteParamsSchema = withJsonContract(z.object({
   }).optional(),
   imageAttachmentPaths: z.array(z.string()).optional(),
   resumeSessionId: z.string().optional(),
+  antigravityDefaultConversationId: z.string().min(1).optional(),
   backendSessionRolloverFrom: z.string().min(1).optional(),
   executionSecurity: ExecutionSecurityDecisionSchema.optional(),
   model: z.string().nullable().optional(),
@@ -121,10 +122,6 @@ export const RunnerExecuteParamsSchema = withJsonContract(z.object({
   disallowedTools: z.array(z.string()).optional(),
   maxTurns: z.number().int().positive().optional(),
   useMcp: z.boolean().optional(),
-  opencodeMcpToolAllowlist: z.record(
-    z.string().min(1),
-    z.array(z.string().min(1)),
-  ).optional(),
   claudePermissionMode: z.enum([
     "default",
     "acceptEdits",
@@ -151,7 +148,7 @@ export const RunnerExecuteParamsSchema = withJsonContract(z.object({
     }).passthrough().optional(),
   }).passthrough().optional(),
   scheduleToolUseEnabled: z.boolean().optional(),
-  claudeAccountPoolTarget: z.boolean().optional(),
+  claudeAccountPoolTarget: z.boolean().optional(), claudeUsageModelId: z.string().optional(),
 }).passthrough());
 
 export const RunnerCommandFrameSchema = withJsonContract(z.discriminatedUnion("kind", [
@@ -196,20 +193,6 @@ export const RunnerCommandFrameSchema = withJsonContract(z.discriminatedUnion("k
     args: z.array(z.json()),
   }).passthrough(),
 ]));
-
-const RunnerRunStateSnapshotSchema = z.object({
-  backendId: AgentBackendSchema,
-  serialized: z.string().nullable(),
-  pendingApprovalId: z.string().nullable().optional(),
-  previousResponseId: z.string().nullable().optional(),
-  conversationId: z.string().nullable().optional(),
-  schemaVersion: z.string().nullable().optional(),
-}).passthrough();
-
-const RunnerSessionItemsSnapshotSchema = z.object({
-  backendId: AgentBackendSchema,
-  items: z.array(z.json()),
-}).passthrough();
 
 export const RunnerClaudeBackgroundDeliveryMetadataSchema = z.object({
   initiatingToolUseId: z.string().min(1).optional(),
@@ -277,7 +260,6 @@ const RunnerRequestSchema = z.discriminatedUnion("kind", [
       "claude_accounts",
       "claude_runtime",
       "detached_event",
-      "snapshot",
       "event_archive",
     ]),
     operation: z.string().min(1),
@@ -292,18 +274,6 @@ export const RunnerEventFrameSchema = withJsonContract(z.discriminatedUnion("kin
     kind: z.literal("engine_event"),
     payload: jsonRecord,
     metadata: RunnerEngineEventMetadataSchema.optional(),
-  }).passthrough(),
-  z.object({
-    protocolVersion,
-    channel: z.literal("event"),
-    kind: z.literal("run_state_snapshot"),
-    snapshot: RunnerRunStateSnapshotSchema,
-  }).passthrough(),
-  z.object({
-    protocolVersion,
-    channel: z.literal("event"),
-    kind: z.literal("session_items_snapshot"),
-    snapshot: RunnerSessionItemsSnapshotSchema,
   }).passthrough(),
   z.object({
     protocolVersion,
@@ -399,13 +369,11 @@ export const RunnerFrameSchema = z.union([
   RunnerControlFrameSchema,
 ]);
 
-export type RunnerExecuteParams = z.infer<typeof RunnerExecuteParamsSchema>;
 export type RunnerCommandFrame = z.infer<typeof RunnerCommandFrameSchema>;
 export type RunnerEventFrame = z.infer<typeof RunnerEventFrameSchema>;
 export type RunnerControlFrame = z.infer<typeof RunnerControlFrameSchema>;
 export type RunnerCommandResultFrame = Extract<RunnerControlFrame, { kind: "command_result" }>;
 export type RunnerFrame = z.infer<typeof RunnerFrameSchema>;
-export type RunnerEngineEventMetadata = z.infer<typeof RunnerEngineEventMetadataSchema>;
 export type RunnerClaudeRuntimeObservationResult =
   z.infer<typeof RunnerClaudeRuntimeObservationResultSchema>;
 
@@ -439,28 +407,6 @@ export function engineEventFrame(
     payload,
     ...(metadata !== undefined ? { metadata } : {}),
   }) as Extract<RunnerEventFrame, { kind: "engine_event" }>;
-}
-
-export function runStateSnapshotFrame(
-  snapshot: unknown,
-): Extract<RunnerEventFrame, { kind: "run_state_snapshot" }> {
-  return RunnerEventFrameSchema.parse({
-    protocolVersion: RUNNER_FRAME_PROTOCOL_VERSION,
-    channel: "event",
-    kind: "run_state_snapshot",
-    snapshot,
-  }) as Extract<RunnerEventFrame, { kind: "run_state_snapshot" }>;
-}
-
-export function sessionItemsSnapshotFrame(
-  snapshot: unknown,
-): Extract<RunnerEventFrame, { kind: "session_items_snapshot" }> {
-  return RunnerEventFrameSchema.parse({
-    protocolVersion: RUNNER_FRAME_PROTOCOL_VERSION,
-    channel: "event",
-    kind: "session_items_snapshot",
-    snapshot,
-  }) as Extract<RunnerEventFrame, { kind: "session_items_snapshot" }>;
 }
 
 export function runnerRequestFrame(
@@ -640,19 +586,4 @@ export function inputResponseControlFrame(
     correlationId,
     answers,
   }) as Extract<RunnerControlFrame, { kind: "input_response" }>;
-}
-
-export function toolApprovalControlFrame(
-  correlationId: string,
-  decision: "approved" | "rejected",
-  options?: unknown,
-): Extract<RunnerControlFrame, { kind: "tool_approval_response" }> {
-  return RunnerControlFrameSchema.parse({
-    protocolVersion: RUNNER_FRAME_PROTOCOL_VERSION,
-    channel: "control",
-    kind: "tool_approval_response",
-    correlationId,
-    decision,
-    ...(options !== undefined ? { options } : {}),
-  }) as Extract<RunnerControlFrame, { kind: "tool_approval_response" }>;
 }

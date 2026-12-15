@@ -161,7 +161,7 @@ export async function loadCandidateRows(
         ) matches
         WHERE matches.position > 0
           AND (${allowedFolderIds}::text[] IS NULL
-            OR digest_session.folder_id = ANY(${allowedFolderIds}::text[]))
+            OR COALESCE(digest_session.folder_id,'') = ANY(${allowedFolderIds}::text[]))
           AND (${sessionFilters?.node_id ?? null}::text IS NULL
             OR digest_session.node_id = ${sessionFilters?.node_id ?? null}::text)
           AND (${sessionFilters?.statuses?.length ? sessionFilters.statuses : null}::text[] IS NULL
@@ -325,19 +325,6 @@ export function buildQueryVariants(
     if (!semantic || seen.has(semantic)) continue;
     seen.add(semantic);
     variants.push({ query: value.trim(), kind: `semantic_${index + 1}` });
-  }
-  return variants;
-}
-
-export function buildSemanticVariants(queries: readonly string[]): QueryVariant[] {
-  const seen = new Set<string>();
-  const variants: QueryVariant[] = [];
-  for (const value of queries) {
-    const normalized = normalizeSearchQuery(value);
-    const query = value.trim();
-    if (!normalized || seen.has(normalized) || variants.length >= 3) continue;
-    seen.add(normalized);
-    variants.push({ query, kind: `semantic_${variants.length + 1}` });
   }
   return variants;
 }

@@ -38,20 +38,17 @@ describe("markdown surface mount inventory", () => {
     expect(inventoryMounts("MarkdownContent")).toEqual([
       "packages/soul-ui/src/components/chat-ui/ChatUiMessage.tsx",
       "packages/soul-ui/src/components/chat/AssistantMessage.tsx",
+      "packages/soul-ui/src/components/chat/SearchOriginalRecord.tsx",
       "packages/soul-ui/src/components/chat/ThinkingMessage.tsx",
       "packages/soul-ui/src/components/chat/UserMessage.tsx",
       "unified-dashboard/client/v3/CardNotes.tsx",
+      "unified-dashboard/client/v3/CardProgress.tsx",
       "unified-dashboard/client/v3/CardQuestionBlock.tsx",
       "unified-dashboard/client/v3/CardTimeline.tsx",
       "unified-dashboard/client/v3/ChatUiPartsReviewSample.tsx",
       "unified-dashboard/client/v3/DocumentReaderDialog.tsx",
       "unified-dashboard/client/v3/FolderDescriptionPanel.tsx",
-    ]);
-  });
-
-  it("enumerates every shared MarkdownDocumentPanel surface", () => {
-    expect(inventoryMounts("MarkdownDocumentPanel")).toEqual([
-      "unified-dashboard/client/v3/DialoguesOverlaySamples.tsx",
+      "unified-dashboard/client/v3/chronicle/stream/entry-previews.tsx",
     ]);
   });
 
@@ -63,15 +60,15 @@ describe("markdown surface mount inventory", () => {
     const boundedSurfaces = [
       "packages/soul-ui/src/components/chat-ui/ChatUiMessage.tsx",
       "packages/soul-ui/src/components/chat/AssistantMessage.tsx",
+      "packages/soul-ui/src/components/chat/SearchOriginalRecord.tsx",
       "packages/soul-ui/src/components/chat/ThinkingMessage.tsx",
       "packages/soul-ui/src/components/chat/UserMessage.tsx",
       "unified-dashboard/client/v3/ChatUiPartsReviewSample.tsx",
     ];
     expect(inventoryMounts("DocumentMarkdown")).toEqual([
       "packages/soul-ui/src/components/AttachmentViewer.tsx",
-      "packages/soul-ui/src/components/MarkdownDocumentPanel.tsx",
     ]);
-    const cardDetailPane = readSource("unified-dashboard/client/v3/CardDetailPane.tsx");
+    const cardDetailPane = readSource("unified-dashboard/client/v3/chronicle/ChronicleMenu.tsx");
     const cardNotes = readSource("unified-dashboard/client/v3/CardNotes.tsx");
 
     expect(cardDetailPane).toContain("<CardNotes");
@@ -89,10 +86,8 @@ describe("markdown surface mount inventory", () => {
   it("enumerates every FolderDescriptionPanel wrapper surface", () => {
     const mounts = [
       "unified-dashboard/client/v3/ComponentsReviewPage.tsx",
-      "unified-dashboard/client/v3/DailyMemo.tsx",
       "unified-dashboard/client/v3/FolderDetailPane.tsx",
       "unified-dashboard/client/v3/FolderInlineBoard.tsx",
-      "unified-dashboard/client/v3/ProjectContextEditor.tsx",
     ];
     expect(inventoryMounts("FolderDescriptionPanel")).toEqual(mounts);
     expect(Object.fromEntries(mounts.map((file) => [
@@ -100,8 +95,6 @@ describe("markdown surface mount inventory", () => {
       countMounts("FolderDescriptionPanel", file),
     ]))).toEqual({
       "unified-dashboard/client/v3/ComponentsReviewPage.tsx": 5,
-      "unified-dashboard/client/v3/DailyMemo.tsx": 1,
-      "unified-dashboard/client/v3/ProjectContextEditor.tsx": 2,
       "unified-dashboard/client/v3/FolderDetailPane.tsx": 1,
       "unified-dashboard/client/v3/FolderInlineBoard.tsx": 1,
     });

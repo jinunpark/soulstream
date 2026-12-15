@@ -6,9 +6,9 @@ import type { FolderContentSql } from "../src/board/folder_content_sql.js";
 import type { SessionStatisticsReadRequest } from "../src/usage/session_statistics_types.js";
 import { createSessionStatisticsDailyState } from "../src/usage/session_statistics_daily_state.js";
 import { read, usageRow } from "./fixtures/session_statistics_aggregation.fixtures.js";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
 
-const catalog = repositoryModelCatalog();
+const catalog = sampleModelCatalogStore();
 const CATALOG = catalog.snapshot();
 
 
@@ -24,12 +24,12 @@ describe("daily statistics PostgreSQL storage", () => {
     const repository = new SessionStatisticsDailyRepository(sql as unknown as FolderContentSql);
     const state = createSessionStatisticsDailyState(read([usageRow()]), "2026-10-19", CATALOG);
     await repository.save(state, "20");
-    const loaded = await repository.load("2026-10-19", "2026-10-20", 1, ["session-1"]);
+    const loaded = await repository.load("2026-10-19", "2026-10-20", state.version, ["session-1"]);
     expect(loaded).toEqual([{ ...state, sourceMaxEventId: "20" }]);
-    expect((await repository.load("2026-10-19", "2026-10-20", 1, []))[0]?.sessions).toEqual([]);
+    expect((await repository.load("2026-10-19", "2026-10-20", state.version, []))[0]?.sessions).toEqual([]);
     await repository.save({ ...state, day: "2026-10-18", sessions: [] }, "0");
-    expect((await repository.load("2026-10-18", "2026-10-19", 1))[0]?.sessions).toEqual([]);
-    expect(await repository.load("2026-10-18", "2026-10-20", 2)).toEqual([]);
+    expect((await repository.load("2026-10-18", "2026-10-19", state.version))[0]?.sessions).toEqual([]);
+    expect(await repository.load("2026-10-18", "2026-10-20", state.version + 1)).toEqual([]);
     await sql`DELETE FROM session_statistics_daily_batches WHERE day = '2026-10-19'`;
     expect((await sql`SELECT * FROM session_statistics_daily_sessions`).length).toBe(0);
   });
@@ -49,5 +49,27 @@ describe("daily statistics PostgreSQL storage", () => {
     const slice = await repository.readSlice(input, "2026-10-02");
     expect(slice.range).toMatchObject({ since: "2026-10-02", effective_until: "2026-10-03" });
     expect(slice.rows).toEqual([]);
+  });
+
+  it("sees a receipt for an in-window event but not one for an event outside the window", async () => {
+    const sql = harness.sql;
+    await sql`INSERT INTO sessions (session_id, created_at) VALUES ('probe-session', '2026-10-01T00:00:00Z')`;
+    await sql`INSERT INTO events (session_id, id, event_type, created_at) VALUES
+      ('probe-session', 1, 'assistant_message', '2026-10-15T03:00:00Z'),
+      ('probe-session', 2, 'assistant_message', '2026-10-01T03:00:00Z')`;
+    const hash = "a".repeat(64);
+    await sql`INSERT INTO event_ingress_receipts (node_id, stream_id, source_seq, session_id, payload_hash, event_id, created_at) VALUES
+      ('node-a', '00000000-0000-4000-8000-000000000001', 1, 'probe-session', ${hash}, 2, '2026-10-21T00:00:00Z')`;
+    const repository = new SessionStatisticsDailyRepository(sql as unknown as FolderContentSql);
+    const probe = (receiptsSince: string | null) =>
+      repository.factsChangedSince("2026-10-13", "2026-10-20", receiptsSince === null ? null : new Date(receiptsSince), "Asia/Tokyo");
+
+    expect(await probe(null)).toMatchObject({ changed: true, probedAt: expect.any(Date) });
+    expect((await probe("2026-10-20T00:00:00Z")).changed).toBe(false);
+
+    await sql`INSERT INTO event_ingress_receipts (node_id, stream_id, source_seq, session_id, payload_hash, event_id, created_at) VALUES
+      ('node-a', '00000000-0000-4000-8000-000000000001', 2, 'probe-session', ${hash}, 1, '2026-10-21T00:00:00Z')`;
+    expect((await probe("2026-10-20T00:00:00Z")).changed).toBe(true);
+    expect((await probe("2026-10-21T00:00:01Z")).changed).toBe(false);
   });
 });

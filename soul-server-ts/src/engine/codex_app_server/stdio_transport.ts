@@ -4,6 +4,7 @@ import {
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
 
+import { commandShellSpawn } from "@soulstream/executable-path";
 import { isRecord } from "@soulstream/wire-schema/json-record";
 import { terminateWindowsProcessTree } from "../../process/terminate_windows_process_tree.js";
 import type { RunnerIsolationChildConfig } from "../../runner/runner_isolation_config.js";
@@ -13,6 +14,7 @@ import {
   restrictedChildEnv,
 } from "../isolated_session_launch.js";
 import { setSessionEngineOomScore } from "../session_engine_oom_score.js";
+import { codexShellHookArgs } from "./shell_hook.js";
 import type { AppServerTransportUrl } from "./protocol.js";
 import type { AppServerJsonMessage, AppServerTransport } from "./transport.js";
 
@@ -46,6 +48,8 @@ export interface StdioAppServerTransportOptions {
   terminateProcessTree?: (pid: number) => Promise<void>;
   applyOomScore?: (pid: number | undefined) => void;
   isolation?: RunnerIsolationChildConfig;
+  /** 셸 규칙이 있는 세션의 PreToolUse 훅 명령. */
+  shellHookCommand?: string;
 }
 
 const NOOP_LOGGER: AppServerTransportLogger = {
@@ -57,8 +61,10 @@ const NOOP_LOGGER: AppServerTransportLogger = {
 
 export function buildCodexAppServerArgs(
   listenUrl: AppServerTransportUrl = "stdio://",
+  shellHookCommand?: string,
 ): string[] {
-  return ["app-server", "--listen", listenUrl];
+  const hookArgs = shellHookCommand ? codexShellHookArgs(shellHookCommand) : [];
+  return ["app-server", ...hookArgs, "--listen", listenUrl];
 }
 
 export function createStdioAppServerTransport(
@@ -86,7 +92,7 @@ class StdioAppServerTransport implements AppServerTransport {
   constructor(options: StdioAppServerTransportOptions) {
     const command = options.command ?? "codex";
     const listenUrl = options.listenUrl ?? "stdio://";
-    const args = buildCodexAppServerArgs(listenUrl);
+    const args = buildCodexAppServerArgs(listenUrl, options.shellHookCommand);
     this.logger = options.logger ?? NOOP_LOGGER;
     this.closeGraceMs = options.closeGraceMs ?? 2_000;
     const spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
@@ -110,11 +116,12 @@ class StdioAppServerTransport implements AppServerTransport {
         this.finishClose(failure);
       });
     } else {
-      this.child = spawnProcess(command, args, {
+      const target = commandShellSpawn(command, args, platform);
+      this.child = spawnProcess(target.command, target.args, {
         cwd: options.cwd,
         env: options.env,
         stdio: "pipe",
-        ...(needsWindowsCommandShell(command, platform) ? { shell: true } : {}),
+        ...target.options,
       });
     }
     const applyOomScore = options.applyOomScore ?? ((pid: number | undefined) => {
@@ -274,15 +281,6 @@ function defaultSpawnProcess(
   options: SpawnOptionsWithoutStdio,
 ): AppServerChildProcess {
   return spawn(command, args, options);
-}
-
-function needsWindowsCommandShell(
-  command: string,
-  platform: NodeJS.Platform,
-): boolean {
-  if (platform !== "win32") return false;
-  const lower = command.toLowerCase();
-  return lower.endsWith(".cmd") || lower.endsWith(".bat");
 }
 
 function exitError(code: number | null, signal: NodeJS.Signals | null): Error | undefined {

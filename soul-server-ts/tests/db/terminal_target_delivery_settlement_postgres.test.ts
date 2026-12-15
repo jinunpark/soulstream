@@ -1,17 +1,15 @@
-import { spawnSync } from "node:child_process";
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { SessionDeliveryRepository } from
   "../../../orch-server-ts/src/control_plane/repositories/session_delivery_repository.js";
+import { decidePostgresTests } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import {
   createFullSchemaPostgresHarness,
-  hasFullSchemaPostgresBackend,
   type FullSchemaPostgresHarness,
 } from "./full_schema_postgres_harness.js";
 
-const describePostgres =
-  hasFullSchemaPostgresBackend || hasDockerBinary() ? describe : describe.skip;
+const describePostgres = decidePostgresTests().backendAvailable ? describe : describe.skip;
 
 describePostgres("terminal target delivery settlement", () => {
   let harness: FullSchemaPostgresHarness;
@@ -28,11 +26,11 @@ describePostgres("terminal target delivery settlement", () => {
     await harness.sql`DELETE FROM sessions`;
     await harness.sql`
       INSERT INTO sessions (
-        session_id, node_id, session_type, status, agent_id,
+        created_by_user_id, session_id, node_id, session_type, status, agent_id,
         termination_event_id
       ) VALUES
-        ('terminal-parent', 'node-test', 'claude', 'completed', 'caller', 77),
-        ('child-session', 'node-test', 'claude', 'completed', 'child', 42)
+        (creation_owner(NULL, NULL), 'terminal-parent', 'node-test', 'claude', 'completed', 'caller', 77),
+        (creation_owner(NULL, NULL), 'child-session', 'node-test', 'claude', 'completed', 'child', 42)
     `;
   });
 
@@ -146,7 +144,3 @@ describePostgres("terminal target delivery settlement", () => {
     expect(violations).toEqual([]);
   });
 });
-
-function hasDockerBinary(): boolean {
-  return spawnSync("docker", ["--version"], { stdio: "ignore" }).status === 0;
-}

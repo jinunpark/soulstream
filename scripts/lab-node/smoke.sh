@@ -6,6 +6,7 @@ SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 source "$SCRIPT_DIR/common.sh"
 
 load_lab_env
+require_value LAB_MODEL_PRESET
 wait_for_node_registration
 
 api_base="http://127.0.0.1:$LAB_ORCH_PORT"
@@ -17,9 +18,9 @@ intervene_response="$state_dir/intervene.json"
 timeout_seconds="${LAB_SMOKE_TIMEOUT_SECONDS:-$LAB_INTERVENTION_ACCEPTANCE_SECONDS}"
 
 curl -fsS \
-  -H "Authorization: Bearer $LAB_AUTH_BEARER_TOKEN" \
+  -H "Authorization: Bearer $LAB_SYSTEM_BEARER_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"profile":"lab-claude","model_preset":"claude-sonnet","prompt":"Reply with exactly LAB_TURN_1_OK."}' \
+  -d '{"profile":"lab-claude","model_preset":"'"$LAB_MODEL_PRESET"'","prompt":"Reply with exactly LAB_TURN_1_OK."}' \
   "$api_base/api/sessions" >"$create_response"
 
 session_id="$(node -e '
@@ -36,7 +37,7 @@ wait_for_marker() {
   local deadline=$((SECONDS + timeout_seconds))
   while (( SECONDS < deadline )); do
     if curl -fsS \
-      -H "Authorization: Bearer $LAB_AUTH_BEARER_TOKEN" \
+      -H "Authorization: Bearer $LAB_SYSTEM_BEARER_TOKEN" \
       "$api_base/api/sessions/$session_id/timeline?limit=200&event_types=assistant_message" \
       >"$timeline_response" 2>/dev/null \
       && node -e '
@@ -56,7 +57,7 @@ wait_for_marker LAB_TURN_1_OK
 "$SCRIPT_DIR/restart-node.sh"
 
 curl -fsS \
-  -H "Authorization: Bearer $LAB_AUTH_BEARER_TOKEN" \
+  -H "Authorization: Bearer $LAB_SYSTEM_BEARER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"text":"Reply with exactly LAB_TURN_2_OK.","user":"lab-smoke"}' \
   "$api_base/api/sessions/$session_id/intervene" >"$intervene_response"

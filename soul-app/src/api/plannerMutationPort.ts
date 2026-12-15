@@ -1,5 +1,6 @@
 import * as Crypto from 'expo-crypto';
-import type { PlannerBlock, PlannerPage, PlannerFolder } from './plannerTypes';
+import { translate } from '../i18n/appI18n';
+import type { PlannerBlock, PlannerFolder } from './plannerTypes';
 import type { FolderMutationResult } from './types';
 import type { FolderSnapshot } from './cardTypes';
 import type {
@@ -11,9 +12,8 @@ import type {
 import type { InitialFolderContext } from './initialFolderContext';
 import type { CreateSessionRequest, CreateSessionResponse } from './sessionEndpoints';
 import { requirePlannerFolderId } from './plannerFolderIdentity';
-import { loadAllPlannerBacklinks, pageMountBlockIds } from './plannerBacklinks';
 import { isPlannerDescriptionRoot } from '../lib/planner-description-blocks';
-import { isPageMutationVersionConflict, retryPageMutationVersionConflict } from './pageMutationRetry';
+import { retryPageMutationVersionConflict } from './pageMutationRetry';
 
 export interface PlannerMutationApi {
   getFolderSnapshot(folderId: string): Promise<FolderSnapshot>;
@@ -22,7 +22,6 @@ export interface PlannerMutationApi {
     pageId: string,
     cursor?: string,
   ): Promise<{ items: PageBacklink[]; nextCursor: string | null }>;
-  getDailyPage(date?: string): Promise<{ page: PlannerPage; created: boolean }>;
   applyPageOperations(pageId: string, input: ApplyPageOperationsInput): Promise<PageMutationResult>;
   setPageStarred(pageId: string, input: {
     starred: boolean;
@@ -55,8 +54,6 @@ export interface PlannerMutationApi {
 export interface FolderCreationAttempt {
   idempotencyKey: string;
   result?: FolderMutationResult;
-  dailyWrite?: { pageId: string; input: ApplyPageOperationsInput };
-  dailyComplete?: boolean;
 }
 
 export function createPlannerMutationPort(api: PlannerMutationApi) {
@@ -64,10 +61,10 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
     createFolder: async (input: {
       title: string;
       description: string;
-      folderId: string;
-      projectPageId: string;
+      /** Parent folder; null creates a top-level folder. */
+      folderId: string | null;
+      projectPageId?: string | null;
       initialContext?: InitialFolderContext;
-      dailyDate?: string;
       creation?: FolderCreationAttempt;
     }) => {
       const creation = input.creation ?? { idempotencyKey: operationId('folder-create') };
@@ -79,33 +76,11 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
         idempotencyKey: creation.idempotencyKey,
       });
       creation.result = result;
-      if (input.dailyDate && !creation.dailyComplete) {
-        if (!creation.dailyWrite) {
-          const daily = await api.getDailyPage(input.dailyDate);
-          const current = await api.getPage(daily.page.id);
-          if (!current.blocks.some((block) => mountTitle(block) === input.title)) {
-            creation.dailyWrite = { pageId: current.page.id, input: pageWrite(current, 'folder-daily-mount', [{
-              op: 'create_block', temp_id: operationId('folder-daily-mount-block'), parent_id: null,
-              after_block_id: lastRootId(current.blocks), block_type: 'paragraph', text: `[[${input.title}]]`,
-              properties: {}, collapsed: false,
-            }]) };
-          }
-        }
-        if (creation.dailyWrite) {
-          try { await api.applyPageOperations(creation.dailyWrite.pageId, creation.dailyWrite.input); }
-          catch (cause) {
-            // An explicit version rejection did not write; the next click reads a fresh page.
-            if (isPageMutationVersionConflict(cause)) creation.dailyWrite = undefined;
-            throw cause;
-          }
-        }
-        creation.dailyComplete = true;
-      }
       return result;
     },
 
     completeFolder: (folder: PlannerFolder) => {
-      if (!folder.folderSummary) throw new Error('폴더 정보를 찾을 수 없습니다.');
+      if (!folder.folderSummary) throw new Error(translate('app-planner:error.folderInfoMissing'));
       return api.setFolderStatus(
         requirePlannerFolderId(folder),
         'completed', folder.folderSummary.version,
@@ -113,42 +88,8 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
       );
     },
 
-    setFolderToday: async (folder: PlannerFolder, date: string, present: boolean) => {
-      const daily = await api.getDailyPage(date);
-      const [current, backlinks] = await Promise.all([
-        api.getPage(daily.page.id),
-        loadAllPlannerBacklinks(api, folder.page.id),
-      ]);
-      const mountIds = pageMountBlockIds(backlinks, daily.page.id, folder.page.id);
-      if (present && mountIds.length === 0) {
-        return appendMount(api, current, folder.page.title, 'folder-today-add');
-      }
-      if (!present && mountIds.length > 0) {
-        return api.applyPageOperations(current.page.id, pageWrite(
-          current,
-          'folder-today-remove',
-          mountIds.map((blockId) => ({ op: 'delete_block_subtree', block_id: blockId })),
-        ));
-      }
-      return null;
-    },
-
     saveFolderDescription: (pageId: string, markdown: string) =>
       savePageDescription(api, pageId, markdown, 'folder-description'),
-
-    saveDailyMemo: async (dailyPageId: string, blockId: string | null, text: string) => {
-      const current = await api.getPage(dailyPageId);
-      if (blockId) {
-        const block = current.blocks.find((candidate) => candidate.id === blockId);
-        if (!block) throw new Error('편집할 메모 블록이 사라졌습니다.');
-        if (block.text === text) return null;
-        return api.applyPageOperations(dailyPageId, pageWrite(current, 'daily-memo', [
-          { op: 'update_block_text', block_id: blockId, text },
-        ]));
-      }
-      if (!text.trim()) return null;
-      return appendBlock(api, current, text, 'daily-memo');
-    },
 
     setFolderStarred: async (pageId: string, starred: boolean) => {
       const current = await api.getPage(pageId);
@@ -165,17 +106,14 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
       target: { folderId: string; projectPageId: string },
     ) => moveFolderParent(api, folder, target),
 
-    saveProjectContext: (projectPageId: string, markdown: string) =>
-      savePageDescription(api, projectPageId, markdown, 'project-context'),
-
     createRootFolder: (name: string) => api.createFolder({
-      name: requiredText(name, '프로젝트 이름'),
+      name: requiredText(name, 'app-planner:error.projectNameRequired'),
       idempotencyKey: operationId('project-create'),
     }),
     renameFolder: async (folderId: string, name: string) => {
       const snapshot = await api.getFolderSnapshot(folderId);
       const response = await api.updateFolder(folderId, {
-        name: requiredText(name, '프로젝트 이름'),
+        name: requiredText(name, 'app-planner:error.projectNameRequired'),
         expectedVersion: snapshot.folder.version,
         idempotencyKey: operationId('project-rename'),
       });
@@ -193,14 +131,15 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
           properties: {}, collapsed: false,
         }]));
         const blockId = result.tempIdMapping[tempId];
-        if (!blockId) throw new Error('새 세션 page anchor 블록 ID를 받지 못했습니다.');
+        if (!blockId) throw new Error(translate('app-planner:error.noSessionAnchor'));
         return { pageId, blockId, expectedVersion: result.page.version };
       },
     ),
 
     createFolderSession: async (input: {
       folder: PlannerFolder;
-      prompt: string;
+      prompt?: string;
+      initialInstruction?: string;
       nodeId?: string;
       agentId?: string;
       modelPreset?: string;
@@ -212,7 +151,9 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
     }) => {
       const folderId = requirePlannerFolderId(input.folder);
       return api.createSession({
-        prompt: requiredText(input.prompt, '프롬프트'),
+        ...(input.initialInstruction === undefined
+          ? { prompt: requiredText(input.prompt ?? '', 'app-planner:error.promptRequired') }
+          : { initialInstruction: input.initialInstruction }),
         ...(input.nodeId ? { nodeId: input.nodeId } : {}),
         ...(input.agentId ? { agentId: input.agentId } : {}),
         ...(input.modelPreset ? { modelPreset: input.modelPreset } : {}),
@@ -239,7 +180,7 @@ export function createPlannerMutationPort(api: PlannerMutationApi) {
     moveFolderSession: (sessionId: string, targetFolderId: string) =>
       api.moveBoardItemToFolder(
         `session:${sessionId}`,
-        requiredText(targetFolderId, '폴더 ID'),
+        requiredText(targetFolderId, 'app-planner:error.targetFolderRequired'),
         operationId('session-move-folder'),
       ),
     acknowledgeFolderSession: (sessionId: string) => api.acknowledgeSessionReview(sessionId),
@@ -272,25 +213,13 @@ async function savePageDescription(
   return api.applyPageOperations(pageId, pageWrite(current, prefix, operations));
 }
 
-function appendMount(api: PlannerMutationApi, page: PageReadResult, title: string, prefix: string) {
-  return appendBlock(api, page, `[[${title}]]`, prefix);
-}
-
-function appendBlock(api: PlannerMutationApi, page: PageReadResult, text: string, prefix: string) {
-  return api.applyPageOperations(page.page.id, pageWrite(page, prefix, [{
-    op: 'create_block', temp_id: operationId(`${prefix}-block`), parent_id: null,
-    after_block_id: lastRootId(page.blocks), block_type: 'paragraph', text,
-    properties: {}, collapsed: false,
-  }]));
-}
-
 async function moveFolderParent(
   api: PlannerMutationApi,
   folder: PlannerFolder,
   target: { folderId: string; projectPageId: string },
 ) {
-  if (!folder.folderSummary) throw new Error('폴더 정보를 찾을 수 없습니다.');
-  if (folder.parentFolderId === target.folderId) throw new Error('이미 이 폴더에 속해 있습니다.');
+  if (!folder.folderSummary) throw new Error(translate('app-planner:error.folderInfoMissing'));
+  if (folder.parentFolderId === target.folderId) throw new Error(translate('app-planner:error.alreadyInFolder'));
   return api.updateFolder(folder.folderId, {
     parentFolderId: target.folderId,
     expectedVersion: folder.folderSummary.version,
@@ -312,24 +241,19 @@ function pageWrite(
   };
 }
 
-function mountTitle(block: PlannerBlock): string | null {
-  const match = /^\[\[([^\]]+)\]\]$/.exec(block.text.trim());
-  return match?.[1]?.trim() || null;
-}
-
 function lastRootId(blocks: PlannerBlock[]): string | null {
   return [...blocks].reverse().find((block) => block.parentId === null)?.id ?? null;
 }
 
-function requiredText(value: string, label: string): string {
+function requiredText(value: string, requiredKey: string): string {
   const text = value.trim();
-  if (!text) throw new Error(`${label}을 입력해야 합니다.`);
+  if (!text) throw new Error(translate(requiredKey));
   return text;
 }
 
 export function operationId(prefix: string): string {
   if (typeof Crypto.randomUUID !== 'function') {
-    throw new Error('UUID 생성 기능을 사용할 수 없습니다.');
+    throw new Error(translate('app-planner:error.uuidUnavailable'));
   }
   return `soul-app-v3-${prefix}-${Crypto.randomUUID()}`;
 }

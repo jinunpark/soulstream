@@ -24,7 +24,7 @@ function harness(overrides:Record<string,unknown>={},options:{pending?:boolean;o
   mutate:async(p:any)=>{await p.apply(sql,1);return {idempotent:false,operation:{payload_json:p.payload}};}};
  Object.assign(service,{repo:{getCard:async()=>structuredClone(card)},repoSql:sql,core});
  const maintenance=new CardMaintenanceService({sql,repo:{},core,
-  patchTx:async(_sql:unknown,_card:unknown,fields:Record<string,unknown>)=>Object.assign(card,fields,{version:card.version+1}),
+  patchDecisionTx:async(_sql:unknown,_card:unknown,writes:{kind:string;fields:Record<string,unknown>}[])=>{Object.assign(card,...writes.filter(write=>write.kind==='card').map(write=>write.fields),{version:card.version+1});},
   statusTx:(sql:RepositorySql,card:CardRow,eventId:number,p:any,payload:any)=>(service as any).applyStatusTx(sql,card,eventId,p,payload,'bulk_idle'),afterCommit:async()=>{}});
  Object.assign(service,{maintenance});
  return {service,queries,card};
@@ -48,7 +48,7 @@ it('baseline 54476b489 unstarted pending check precedes version conflict',async(
 });
 it('baseline 54476b489 unstarted version check follows pending before formatting attachments',async()=>{
  const h=harness();await expect(update(h,{expectedVersion:1,request:'https://invalid.example'})).rejects.toMatchObject({statusCode:409,
-  message:'folder card version conflict: card expected version 1, actual version 2'});
+  message:'카드 #1의 판이 바뀌었습니다(읽은 판 1, 지금 판 2). get_card로 다시 읽고 새 version으로 다시 부르세요.'});
  expect(h.queries).toHaveLength(5);expect(h.queries[4]).toContain('card_execution_requests');
 });
 for(const [label,overrides,options,count,message] of [

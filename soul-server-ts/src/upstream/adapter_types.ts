@@ -1,8 +1,8 @@
 import type { AgentLoginCommandHandler } from "./agent_login_commands.js";
-import type { AuthorizeOrchestrationWorker } from "./task_runtime_commands.js";
-import type { AgentConfigService } from "../agent_config_service.js";
+import type { NodeGitCommandHandler } from "./node_git_commands.js";
 import type { NewSessionAgentProfileSource } from "../agent_profile_source.js";
 import type { AgentRegistry } from "../agent_registry.js";
+import type { AtomFetchConfig } from "../context/atom_context.js";
 import type { AttachmentStore } from "../attachments/file_manager.js";
 import type { ClaudeAuthCommandHandler } from "../auth/claude_auth.js";
 import type { ProviderUsageCommandHandler } from "../auth/provider_usage.js";
@@ -19,7 +19,6 @@ import type { TaskManager } from "../task/task_manager.js";
 import type { ClaudeRuntimeScheduleCommands } from "./claude_runtime_commands.js";
 import type { EventOutboxPumpTransport } from "./event_outbox_pump.js";
 import type { ReleaseActivationState } from "../release/release_activation_state.js";
-import type { PurposeDecisionRunner } from "../card-orchestration/purpose_runner.js";
 import type { NodeResourceCollector } from "./node_resource_collector.js";
 import type { PreviewContext } from "./mcp_config_commands.js";
 
@@ -44,6 +43,7 @@ export interface UpstreamConfig {
 
 export interface UpstreamDependencies {
   mcpPreviewContext?: PreviewContext;
+  contextPreviewAtom?: AtomFetchConfig;
   agentRegistry: AgentRegistry;
   taskManager: TaskManager;
   taskExecutor: TaskExecutor;
@@ -53,20 +53,18 @@ export interface UpstreamDependencies {
   claudeAccounts?: ClaudeAccountsCommandHandler;
   claudeLoginService?: ClaudeLoginCommandHandler;
   agentLoginService?: AgentLoginCommandHandler;
+  nodeGitService?: NodeGitCommandHandler;
   claudeAccountPoolEnabled?: boolean;
   sessionDb?: SessionDB;
   realtimeBroker?: RealtimeBroker;
-  agentConfigService?: AgentConfigService;
   reflectionRuntime?: McpRuntime;
   scheduleCommands?: ClaudeRuntimeScheduleCommands;
-  modelCatalog?: Pick<ModelCatalog, "resolve" | "advertise" | "list">;
+  modelCatalog?: Pick<ModelCatalog, "resolve" | "advertise" | "list"> & Partial<Pick<ModelCatalog, "presetSecrets">>;
   eventOutboxPump?: EventOutboxPumpTransport;
   agentProfileSource?: NewSessionAgentProfileSource;
   listLiveRunnerSessionIds?: () => Promise<string[]>;
   waitForRunnerReconciliation?: () => Promise<void>;
   reconnectPolicy?: ReconnectPolicyBoundary;
-  decisionRunner?: Pick<PurposeDecisionRunner, "create" | "cancel" | "prepare">;
-  authorizeOrchestrationWorker?: AuthorizeOrchestrationWorker;
   resourceCollector?: Pick<NodeResourceCollector, "collectSync" | "close">;
 }
 

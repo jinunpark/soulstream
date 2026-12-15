@@ -7,6 +7,7 @@
  * 환경에서 직접 검증 (design-principles §10 인터페이스가 테스트 표면).
  */
 
+import { getI18n } from "react-i18next";
 import { describe, it, expect } from "vitest";
 import { computeInterventionDisplay } from "./InterventionMessage.helpers";
 import type { ChatMessage } from "../../lib/flatten-tree";
@@ -25,9 +26,9 @@ function makeMsg(partial: Partial<ChatMessage>): ChatMessage {
 describe("computeInterventionDisplay — system 분기", () => {
   it("source=system이면 Soulstream 이름 + 정적 자산 portrait + ⚙️ fallback", () => {
     const msg = makeMsg({
-      callerInfo: { source: "system", agent_node: "eias-shopping", display_name: "Soulstream" },
+      callerInfo: { source: "system", agent_node: "node-l", display_name: "Soulstream" },
     });
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.isSystem).toBe(true);
     expect(d.isAgent).toBe(false);
     expect(d.displayName).toBe("Soulstream");
@@ -39,18 +40,18 @@ describe("computeInterventionDisplay — system 분기", () => {
 
   it("system + display_name 누락 시 'Soulstream' 기본값", () => {
     const msg = makeMsg({
-      callerInfo: { source: "system", agent_node: "eias-shopping" },
+      callerInfo: { source: "system", agent_node: "node-l" },
     });
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.displayName).toBe("Soulstream");
   });
 
   it("system이면 agentInfo가 있어도 system이 우선 (system 발신은 agent 분기 안 들어감)", () => {
     const msg = makeMsg({
-      callerInfo: { source: "system", agent_node: "eias-shopping" },
-      agentInfo: { source: "agent", agent_node: "eias", agent_id: "shay", agent_name: "Shay" },
+      callerInfo: { source: "system", agent_node: "node-l" },
+      agentInfo: { source: "agent", agent_node: "node-j", agent_id: "shay", agent_name: "Shay" },
     });
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.isSystem).toBe(true);
     expect(d.isAgent).toBe(false);
     expect(d.displayName).toBe("Soulstream"); // agent 이름 아님
@@ -61,12 +62,12 @@ describe("computeInterventionDisplay — system 분기", () => {
     const msg = makeMsg({
       callerInfo: {
         source: "system",
-        agent_node: "eias-shopping",
+        agent_node: "node-l",
         display_name: "Soulstream",
         avatar_url: "/api/system/portraits/system",
       },
     });
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.portraitUrl).toBe("/api/system/portraits/system");
     expect(d.hasPortrait).toBe(true);
   });
@@ -76,14 +77,14 @@ describe("computeInterventionDisplay — system 분기", () => {
     const msgEmpty = makeMsg({
       callerInfo: { source: "system", display_name: "Soulstream", avatar_url: "" },
     });
-    expect(computeInterventionDisplay(msgEmpty, null).portraitUrl).toBe(
+    expect(computeInterventionDisplay(getI18n().t, msgEmpty, null).portraitUrl).toBe(
       "/system-portrait.png",
     );
     // undefined
     const msgUndef = makeMsg({
       callerInfo: { source: "system", display_name: "Soulstream" },
     });
-    expect(computeInterventionDisplay(msgUndef, null).portraitUrl).toBe(
+    expect(computeInterventionDisplay(getI18n().t, msgUndef, null).portraitUrl).toBe(
       "/system-portrait.png",
     );
   });
@@ -92,21 +93,21 @@ describe("computeInterventionDisplay — system 분기", () => {
 describe("computeInterventionDisplay — agent 분기 (회귀 보존)", () => {
   it("agentInfo 있고 system 아니면 agent 이름 + 중앙 초상 주소(노드 id를 쓰지 않음)", () => {
     const msg = makeMsg({
-      agentInfo: { source: "agent", agent_node: "eias", agent_id: "shay", agent_name: "Shay" },
+      agentInfo: { source: "agent", agent_node: "node-j", agent_id: "shay", agent_name: "Shay" },
     });
-    const d = computeInterventionDisplay(msg, null, (id) => `/api/agent-portraits/${id}?v=abc`);
+    const d = computeInterventionDisplay(getI18n().t, msg, null, (id) => `/api/agent-portraits/${id}?v=abc`);
     expect(d.isAgent).toBe(true);
     expect(d.displayName).toBe("Shay");
-    expect(d.displayId).toBe("Shay@eias");
+    expect(d.displayId).toBe("Shay@node-j");
     expect(d.portraitUrl).toBe("/api/agent-portraits/shay?v=abc");
     expect(d.fallbackEmoji).toBe("\u{1F916}");
   });
 
   it("agentInfo agent_id null이면 portrait null + fallback emoji 표시", () => {
     const msg = makeMsg({
-      agentInfo: { source: "agent", agent_node: "eias", agent_id: null, agent_name: "Anon" },
+      agentInfo: { source: "agent", agent_node: "node-j", agent_id: null, agent_name: "Anon" },
     });
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.portraitUrl).toBeNull();
     expect(d.hasPortrait).toBe(false);
   });
@@ -117,7 +118,7 @@ describe("computeInterventionDisplay — user 분기 (회귀 보존)", () => {
     const msg = makeMsg({
       callerInfo: { source: "slack", display_name: "Alice" },
     });
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.isSystem).toBe(false);
     expect(d.isAgent).toBe(false);
     expect(d.displayName).toBe("Alice");
@@ -127,7 +128,7 @@ describe("computeInterventionDisplay — user 분기 (회귀 보존)", () => {
 
   it("callerInfo 부재 시 일반 사용자 라벨을 쓴다", () => {
     const msg = makeMsg({});
-    const d = computeInterventionDisplay(msg, null);
+    const d = computeInterventionDisplay(getI18n().t, msg, null);
     expect(d.displayName).toBe("개입");
   });
 });

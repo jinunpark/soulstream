@@ -118,7 +118,7 @@ export async function loadSessionMetadataCandidateRows(
             '${source.kind}'::text AS relevance_source
           FROM sessions candidate
           WHERE ${compactQuery} <> ''
-            AND (${prefixGroup.allowedFolders} IS NULL OR candidate.folder_id = ANY(${prefixGroup.allowedFolders}))
+            AND (${prefixGroup.allowedFolders} IS NULL OR candidate.folder_id = ANY(${prefixGroup.allowedFolders}) OR (candidate.folder_id IS NULL AND '' = ANY(${prefixGroup.allowedFolders})))
             AND (${prefixGroup.nodeId} IS NULL OR candidate.node_id = ${prefixGroup.nodeId})
             AND (${prefixGroup.statuses} IS NULL OR candidate.status = ANY(${prefixGroup.statuses}))
             AND (${prefixGroup.updatedAfter} IS NULL OR candidate.updated_at >= ${prefixGroup.updatedAfter})
@@ -171,7 +171,7 @@ export async function loadSessionMetadataCandidateRows(
             WHERE cardinality(${queryTerms}) >= 2
               AND ${candidateTerms} && ${queryTerms}
               AND ${overlappingTerms} >= GREATEST(2, CEIL(cardinality(${queryTerms}) * 0.6))
-              AND (${tokenGroup.allowedFolders} IS NULL OR candidate.folder_id = ANY(${tokenGroup.allowedFolders}))
+              AND (${tokenGroup.allowedFolders} IS NULL OR candidate.folder_id = ANY(${tokenGroup.allowedFolders}) OR (candidate.folder_id IS NULL AND '' = ANY(${tokenGroup.allowedFolders})))
               AND (${tokenGroup.nodeId} IS NULL OR candidate.node_id = ${tokenGroup.nodeId})
               AND (${tokenGroup.statuses} IS NULL OR candidate.status = ANY(${tokenGroup.statuses}))
               AND (${tokenGroup.updatedAfter} IS NULL OR candidate.updated_at >= ${tokenGroup.updatedAfter})
@@ -204,7 +204,7 @@ export async function loadSessionMetadataCandidateRows(
         ),
         query_term_bounds AS MATERIALIZED (
           SELECT query.*, GREATEST(
-            2, CEIL(cardinality(query.terms) * 0.6)::integer
+            LEAST(2, cardinality(query.terms)), CEIL(cardinality(query.terms) * 0.6)::integer
           ) AS required_overlap
           FROM query_terms query
         ),
@@ -213,7 +213,7 @@ export async function loadSessionMetadataCandidateRows(
                  query.required_overlap, ARRAY[]::text[] AS selected_terms,
                  0::integer AS selected_count, 0::integer AS last_index
           FROM query_term_bounds query
-          WHERE cardinality(query.terms) >= 2
+          WHERE cardinality(query.terms) >= 1
             AND cardinality(query.terms) <= 8
           UNION ALL
           SELECT combination.query, combination.query_kind, combination.query_order,
@@ -238,7 +238,7 @@ export async function loadSessionMetadataCandidateRows(
             WHERE cardinality(query.terms) > 8
               AND cardinality(query.terms) >= 2
               AND session_search_tokens(candidate.prompt) && query.terms
-              AND (${promptTokens.allowedFolders} IS NULL OR candidate.folder_id = ANY(${promptTokens.allowedFolders}))
+              AND (${promptTokens.allowedFolders} IS NULL OR candidate.folder_id = ANY(${promptTokens.allowedFolders}) OR (candidate.folder_id IS NULL AND '' = ANY(${promptTokens.allowedFolders})))
               AND (${promptTokens.nodeId} IS NULL OR candidate.node_id = ${promptTokens.nodeId})
               AND (${promptTokens.statuses} IS NULL OR candidate.status = ANY(${promptTokens.statuses}))
               AND (${promptTokens.updatedAfter} IS NULL OR candidate.updated_at >= ${promptTokens.updatedAfter})
@@ -252,7 +252,7 @@ export async function loadSessionMetadataCandidateRows(
             SELECT candidate.session_id
             FROM sessions candidate
             WHERE session_search_tokens(candidate.prompt) @> combination.selected_terms
-              AND (${promptTokens.allowedFolders} IS NULL OR candidate.folder_id = ANY(${promptTokens.allowedFolders}))
+              AND (${promptTokens.allowedFolders} IS NULL OR candidate.folder_id = ANY(${promptTokens.allowedFolders}) OR (candidate.folder_id IS NULL AND '' = ANY(${promptTokens.allowedFolders})))
               AND (${promptTokens.nodeId} IS NULL OR candidate.node_id = ${promptTokens.nodeId})
               AND (${promptTokens.statuses} IS NULL OR candidate.status = ANY(${promptTokens.statuses}))
               AND (${promptTokens.updatedAfter} IS NULL OR candidate.updated_at >= ${promptTokens.updatedAfter})
@@ -265,7 +265,7 @@ export async function loadSessionMetadataCandidateRows(
                           candidate.session_id, session.prompt, session.updated_at
           FROM indexed_prompt_candidates candidate
           JOIN sessions session ON session.session_id = candidate.session_id
-          WHERE (${promptTokens.allowedFolders} IS NULL OR session.folder_id = ANY(${promptTokens.allowedFolders}))
+          WHERE (${promptTokens.allowedFolders} IS NULL OR COALESCE(session.folder_id,'') = ANY(${promptTokens.allowedFolders}))
             AND (${promptTokens.nodeId} IS NULL OR session.node_id = ${promptTokens.nodeId})
             AND (${promptTokens.statuses} IS NULL OR session.status = ANY(${promptTokens.statuses}))
             AND (${promptTokens.updatedAfter} IS NULL OR session.updated_at >= ${promptTokens.updatedAfter})
@@ -300,7 +300,7 @@ export async function loadSessionMetadataCandidateRows(
           SELECT candidate.*
           FROM scored_prompt_candidates candidate
           WHERE candidate.overlap_count >= GREATEST(
-            2, CEIL(cardinality(candidate.query_terms) * 0.6)
+            LEAST(2, cardinality(candidate.query_terms)), CEIL(cardinality(candidate.query_terms) * 0.6)
           )
         ),
         ranked_prompt_candidates AS MATERIALIZED (
@@ -319,8 +319,10 @@ export async function loadSessionMetadataCandidateRows(
                'session_metadata'::text AS event_type,
                COALESCE(candidate.prompt, '') AS searchable_text,
                candidate.updated_at AS created_at,
-               (1.0 + candidate.overlap_count::double precision
-                 / NULLIF(cardinality(candidate.query_terms), 0))::double precision AS score,
+               CASE WHEN cardinality(candidate.query_terms) = 1 THEN 0.5
+                 ELSE 1.0 + candidate.overlap_count::double precision
+                   / NULLIF(cardinality(candidate.query_terms), 0)
+               END::double precision AS score,
                'prompt'::text AS match_source,
                'prompt'::text AS relevance_source
         FROM ranked_prompt_candidates candidate

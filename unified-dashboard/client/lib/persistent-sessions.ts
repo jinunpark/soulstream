@@ -1,10 +1,13 @@
+import { asRecord } from "../../../packages/wire-schema/src/json_record";
+import { adminTranslation, type AdminTranslate } from "../components/config/admin-translation";
 import type { PersistentTurnUsageMode } from "../../../packages/wire-schema/src/persistent_session_settings";
 import type { PersistentReportEntry } from "../../../packages/wire-schema/src/persistent_report";
 import type { AgentInfo } from "@seosoyoung/soul-ui";
 
 import { HttpResponseError } from "./http-response-error";
 
-export type ModelSelection = { model_preset: string | null; reasoning_effort: string | null };
+/** `node_id` names the node the model runs on when it is not the session's own node. */
+export type ModelSelection = { model_preset: string | null; reasoning_effort: string | null; node_id?: string };
 
 export type PersistentSettings = {
   default_model: ModelSelection;
@@ -14,6 +17,7 @@ export type PersistentSettings = {
   show_jev_candidates: boolean;
   /** PAS 화면의 요약, 도구, 맥락, 예약 줄을 보일지 여부. 서버 배포 전 응답에는 없을 수 있다. */
   show_work_details?: boolean;
+  notify_node_connected?: boolean;
   animate_character: boolean;
   turn_usage_mode: PersistentTurnUsageMode;
   /** Legacy projection returned by the server for older clients. */
@@ -43,6 +47,7 @@ export type PersistentCreateDefaults = {
   settings: PersistentSettings;
   initial_instruction: string;
   unavailable_reason: string | null;
+  unavailable_reasons?: Array<{ code: string; values: Record<string, string> }>;
   /** 설치기가 켠 서버만 true다. 없으면 false로 본다. */
   bootstrap_enabled?: boolean;
 };
@@ -54,7 +59,7 @@ export type PersistentSessionList = {
 };
 
 /** 현재 화면이 보내는 설정은 기본 모델 하나뿐이다. 숨은 설정은 서버 값을 보존한다. */
-type DefaultModelWrite = { default_model: { model_preset: string; reasoning_effort: string | null } };
+type DefaultModelWrite = { default_model: { model_preset: string; reasoning_effort: string | null; node_id?: string } };
 export type PersistentDisplaySettingsWrite = Pick<
   PersistentSettings,
   | "show_generation_separator"
@@ -62,6 +67,7 @@ export type PersistentDisplaySettingsWrite = Pick<
   | "animate_character"
   | "show_jev_candidates"
   | "show_work_details"
+  | "notify_node_connected"
   | "turn_usage_mode"
 >;
 
@@ -104,7 +110,40 @@ export class PersistentSessionError extends HttpResponseError {
   }
 }
 
-export function createPersistentSessionsApi(request: typeof fetch = fetch) {
+type Translate = AdminTranslate;
+
+function createReason(t: Translate, code: unknown, values: unknown): string | undefined {
+  const { model, node, profile } = asRecord(values) ?? {};
+  switch (code) {
+    case "model_missing":
+      if (typeof model === "string" && typeof node === "string") return t("persistent.empty.bootstrapModelMissing", { model, node });
+      break;
+    case "model_unavailable":
+      if (typeof model === "string") return t("persistent.empty.bootstrapModelUnavailable", { model });
+      break;
+    case "profiles_unreachable":
+      if (typeof node === "string") return t("persistent.empty.bootstrapProfilesUnreachable", { node });
+      break;
+    case "profile_missing":
+      if (typeof profile === "string" && typeof node === "string") return t("persistent.empty.bootstrapProfileMissing", { profile, node });
+      break;
+  }
+}
+
+function createReasons(t: Translate, reasons: unknown): string | undefined {
+  if (!Array.isArray(reasons) || !reasons.length) return undefined;
+  const messages = reasons.map(reason => {
+    const detail = asRecord(reason);
+    return createReason(t, detail?.code, detail?.values);
+  });
+  return messages.every(message => message !== undefined) ? messages.join(" ") : undefined;
+}
+
+export function persistentCreateUnavailableReason(defaults: PersistentCreateDefaults, t: Translate): string | null {
+  return createReasons(t, defaults.unavailable_reasons) ?? defaults.unavailable_reason;
+}
+
+export function createPersistentSessionsApi(request: typeof fetch = fetch, translate?: Translate) {
   const root = "/api/persistent-sessions";
   async function call<T>(path: string, method = "GET", body?: unknown): Promise<T> {
     const response = await request(root + path, {
@@ -113,7 +152,7 @@ export function createPersistentSessionsApi(request: typeof fetch = fetch) {
       headers: body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    if (!response.ok) throw await failure(response);
+    if (!response.ok) throw await failure(response, translate ?? adminTranslation());
     return await response.json() as T;
   }
   return {
@@ -125,7 +164,7 @@ export function createPersistentSessionsApi(request: typeof fetch = fetch) {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
       });
-      if (!response.ok) throw new Error(`에이전트 목록을 불러오지 못했습니다 (${response.status})`);
+      if (!response.ok) throw new Error((translate ?? adminTranslation())("jobs.persistent.agentsLoadError", { status: response.status }));
       return ((await response.json()) as { agents?: AgentInfo[] }).agents ?? [];
     },
     update: (sessionId: string, input: PersistentSessionWrite) =>
@@ -145,19 +184,36 @@ export function createPersistentSessionsApi(request: typeof fetch = fetch) {
 
 export type PersistentSessionsApi = ReturnType<typeof createPersistentSessionsApi>;
 
-async function failure(response: Response): Promise<PersistentSessionError> {
-  let message = `영구 에이전트 세션 요청 실패 (${response.status})`;
+async function failure(response: Response, t: Translate): Promise<PersistentSessionError> {
+  let message = t("jobs.persistent.requestError", { status: response.status });
   let code: string | null = null;
   let createdSession: PersistentSessionError["createdSession"] = null;
   try {
     const payload = await response.json() as {
       error?: { code?: unknown; message?: unknown } | string;
+      reason?: unknown;
+      values?: unknown;
+      reasons?: unknown;
       created_session?: { session_id?: unknown; display_name?: unknown };
     };
     if (typeof payload.error === "string") code = payload.error;
     else {
       if (typeof payload.error?.message === "string") message = payload.error.message;
       if (typeof payload.error?.code === "string") code = payload.error.code;
+    }
+    if (code === "bootstrap_unavailable") {
+      if (payload.reason === "no_model") message = t("persistent.empty.bootstrapNoModel");
+      else if (payload.reason === "no_agent") message = t("persistent.empty.bootstrapNoAgent");
+      else {
+        const localized = payload.reasons === undefined
+          ? createReason(t, payload.reason, payload.values)
+          : createReasons(t, payload.reasons);
+        message = localized ?? message;
+      }
+    } else if (code === "bootstrap_disabled") {
+      message = t("persistent.empty.bootstrapDisabled");
+    } else if (code === "INVALID_MODEL_PRESET" && payload.reason === "no_connected_node") {
+      message = t("persistent.empty.createNoConnectedNode");
     }
     if (typeof payload.created_session?.session_id === "string") {
       createdSession = {

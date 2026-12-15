@@ -10,7 +10,6 @@ const SRC_ROOT = path.resolve(__dirname, '../..');
 
 const ACTIVE_CANVAS_FILES = [
   'navigation/TabNavigator.tsx',
-  'screens/DailyPlannerScreen.tsx',
   'screens/StarredFoldersScreen.tsx',
   'screens/ProjectListScreen.tsx',
   'screens/SessionFeedScreen.tsx',
@@ -42,23 +41,16 @@ const HIGH_DENSITY_TOKEN_SURFACES = [
 const GLASS_CARD_SURFACES = [
   'components/SessionCardView.tsx',
   'components/planner/GroupedGlassSheet.tsx',
-  'components/planner/DailyMemo.tsx',
-  'components/planner/ProjectContextEditorView.tsx',
   'components/planner/FolderWorkspace.tsx',
   'components/split/SidebarPane.tsx',
 ] as const;
 
 const MODAL_SURFACES = [
-  'components/planner/MorningReviewSheet.tsx',
   'components/planner/NewFolderSheet.tsx',
   'components/planner/SessionSuccessionDiagnosticFallback.tsx',
   'components/planner/SessionSuccessionSheet.tsx',
   'components/settings/SettingsModal.tsx',
   'components/chat/ClaudeRuntimeTasksStrip.tsx',
-] as const;
-
-const CUSTOM_OVERLAY_SURFACES = [
-  'components/planner/MorningReviewSheet.tsx',
 ] as const;
 
 const NATIVE_SHEET_SURFACES = [
@@ -218,12 +210,7 @@ describe('surface role contract', () => {
   });
 
   test.each(GLASS_CARD_SURFACES)('%s 카드·행은 역할 기반 native glass 진입점을 사용한다', (file) => {
-    if (file === 'components/planner/ProjectContextEditorView.tsx') {
-      expect(read(file)).toContain('<PlannerForegroundCard');
-      expect(read('components/planner/PlannerForegroundCard.tsx')).toMatch(/<AppGlassCard\b/);
-    } else {
-      expect(read(file)).toMatch(/<AppGlass(?:Card|Pressable)\b/);
-    }
+    expect(read(file)).toMatch(/<AppGlass(?:Card|Pressable)\b/);
   });
 
   test('별표·폴더 목록은 공통 업무 행, 오늘은 공통 카드 행을 재사용한다', () => {
@@ -237,8 +224,6 @@ describe('surface role contract', () => {
   });
 
   test('오늘 카드는 폴더와 같은 CardRow를 쓴다', () => {
-    expect(read('screens/DailyPlannerScreen.tsx')).toContain('<TodayCards');
-    expect(read('components/planner/TodayCards.tsx')).toContain('<CardRow');
     expect(read('components/planner/FolderCards.tsx')).toContain('<FolderCardList');
     expect(read('components/planner/FolderCardList.tsx')).toContain('<CardRow');
   });
@@ -250,12 +235,12 @@ describe('surface role contract', () => {
     expect(source).not.toMatch(/<AppGlass(?:Card|Pressable)\b/);
   });
 
-  test('프로젝트 탭 glass는 ScrollView 밖 root sibling 한 장으로 고정한다', () => {
+  test('프로젝트 탭 glass는 스크롤 목록 밖 root sibling 한 장으로 고정한다', () => {
     const screen = read('screens/ProjectListScreen.tsx');
     expect(screen).toContain('<AppGlassCard');
     expect(screen).toContain('role="glassCard"');
     expect(screen).toContain('testID="project-list-glass-background"');
-    expect(screen.indexOf('<AppGlassCard')).toBeLessThan(screen.indexOf('<ScrollView'));
+    expect(screen.indexOf('<AppGlassCard')).toBeLessThan(screen.indexOf('<FlatList'));
     expect(screen).toContain('onContentSizeChange');
     expect(screen).toContain('planner.pageInset');
     expect(screen).toContain('t.foundation.radius.root');
@@ -284,12 +269,6 @@ describe('surface role contract', () => {
     expect(source).toContain('<AppModalSurface');
     expect(source).not.toMatch(/<Modal\b/);
     expect(source).not.toMatch(/<AppGlassCard\b[^>]*role=["']modal["']/);
-  });
-
-  test.each(CUSTOM_OVERLAY_SURFACES)('%s는 custom dim+glass 계약을 선택한다', (file) => {
-    const source = read(file);
-    expect(source).toContain('variant="compact"');
-    expect(source).not.toContain('presentationStyle=');
   });
 
   test.each(NATIVE_SHEET_SURFACES)('%s는 UIKit sheet+opaque surface 계약을 선택한다', (file) => {

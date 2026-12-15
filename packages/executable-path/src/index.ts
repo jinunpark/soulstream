@@ -110,6 +110,50 @@ export function resolveCodexCliPath(
   return findSpawnableExecutable(candidateCodexCliPaths(env, platform), platform);
 }
 
+export type AntigravityCliPathSource =
+  | "AGY_CLI_PATH"
+  | "PATH"
+  | "HOME_LOCAL_BIN"
+  | "HOME_NPM_GLOBAL"
+  | "HOMEBREW_ARM64_BIN"
+  | "HOMEBREW_INTEL_BIN";
+
+export interface AntigravityCliPathResolution {
+  path: string;
+  source: AntigravityCliPathSource;
+}
+
+/** Inspect files only; optional on nodes that do not run Antigravity. */
+export function resolveAntigravityCliPath(
+  configuredPath: string | null | undefined,
+  env: EnvLike,
+  platform: PlatformLike = process.platform,
+): AntigravityCliPathResolution | undefined {
+  const explicit = nonEmpty(configuredPath ?? env.AGY_CLI_PATH);
+  if (explicit && inspectExecutablePath(explicit, platform).spawnable) {
+    return { path: explicit, source: "AGY_CLI_PATH" };
+  }
+  const candidates: AntigravityCliPathResolution[] = executableCandidatesInPath("agy", env, platform, "PATH");
+  const home = nonEmpty(env.HOME);
+  if (home) {
+    candidates.push(...executableCandidatesInDirectory(
+      joinExecutablePath(home, ".local", "bin"), "agy", "HOME_LOCAL_BIN", env.PATHEXT, platform,
+    ));
+  }
+  if (platform === "darwin") {
+    if (home) {
+      candidates.push(...executableCandidatesInDirectory(
+        joinExecutablePath(home, ".npm-global", "bin"), "agy", "HOME_NPM_GLOBAL", env.PATHEXT, platform,
+      ));
+    }
+    candidates.push(
+      ...executableCandidatesInDirectory("/opt/homebrew/bin", "agy", "HOMEBREW_ARM64_BIN", env.PATHEXT, platform),
+      ...executableCandidatesInDirectory("/usr/local/bin", "agy", "HOMEBREW_INTEL_BIN", env.PATHEXT, platform),
+    );
+  }
+  return findSpawnableExecutable(candidates, platform);
+}
+
 function candidateCodexCliPaths(
   env: EnvLike,
   platform: PlatformLike,
@@ -223,4 +267,41 @@ function trimPathEntry(value: string): string {
 function nonEmpty(value: string | null | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
+}
+
+export interface CommandShellSpawn {
+  command: string;
+  args: string[];
+  options: { shell: true } | Record<string, never>;
+}
+
+const CMD_SPECIAL = /[\s&|<>^%()!,;=]/;
+
+export function needsWindowsCommandShell(command: string, platform: NodeJS.Platform): boolean {
+  if (platform !== "win32") return false;
+  const lower = command.toLowerCase();
+  return lower.endsWith(".cmd") || lower.endsWith(".bat");
+}
+
+function quoteForCmd(token: string): string {
+  if (token.includes('"') || /[\r\n]/.test(token)) {
+    throw new Error(`Cannot pass a quote or line break through the Windows command shell: ${JSON.stringify(token)}`);
+  }
+  return token.length > 0 && !CMD_SPECIAL.test(token) ? token : `"${token}"`;
+}
+
+/**
+ * Node 22 refuses to spawn .cmd and .bat files without a shell (EINVAL). With a shell Node joins the
+ * command line without quoting, so a path or argument with a space must be quoted here.
+ * Anything else, including every non-Windows platform, is returned unchanged.
+ */
+export function commandShellSpawn(
+  command: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): CommandShellSpawn {
+  if (!needsWindowsCommandShell(command, platform)) {
+    return { command, args: [...args], options: {} };
+  }
+  return { command: quoteForCmd(command), args: args.map(quoteForCmd), options: { shell: true } };
 }

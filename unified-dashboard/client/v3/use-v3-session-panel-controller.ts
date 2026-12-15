@@ -1,17 +1,15 @@
+import { useTranslation } from "react-i18next";
 import { useCallback, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import {
   useDashboardStore,
   type CatalogState,
-  type ChatFocusTarget,
   type SessionSummary,
 } from "@seosoyoung/soul-ui";
+import type { ChatFocusTarget } from "@soulstream/search-contract";
 import type { PageApiClient } from "@seosoyoung/soul-ui/page";
-import { cardRequest } from "@seosoyoung/soul-ui/cards/card-api";
-import { useCardStore } from "@seosoyoung/soul-ui/cards/card-store";
-import { getV3InvalidationSnapshot, selectV3InvalidationKey } from "./v3-live-invalidation-plane";
-import type { CardRow } from "@seosoyoung/soul-ui/cards/card-types";
 
 import { loadPlannerFolderById, type PlannerFolder } from "./planner-data";
+import { findSessionCardId } from "./notification-open";
 import type { FolderSectionFocusRequest } from "./FolderSectionNavigation";
 import { activateRunSession } from "./folder-workspace-run-model";
 import { errorText } from "./v3-dashboard-utils";
@@ -34,6 +32,7 @@ export function useV3SessionPanelController({
   notify,
   openCard,
   clearCard,
+  onStandaloneSessionOpened,
 }: {
   api: PageApiClient;
   catalog: CatalogState | null;
@@ -45,7 +44,9 @@ export function useV3SessionPanelController({
   notify(message: string): void;
   openCard(cardId: string, placement?: "overlay", focus?: string | null, initialSessionId?: string | null): void;
   clearCard(): void;
+  onStandaloneSessionOpened?(session: SessionSummary): void;
 }) {
+  const { t } = useTranslation();
   const panelRef = useRef<HTMLElement>(null);
   const focusRequestSequence = useRef(0);
   const openRequestSequence = useRef(0);
@@ -75,6 +76,7 @@ export function useV3SessionPanelController({
   ): Promise<boolean> => {
     try {
       const resolved = await resolveSessionFolderWorkspace({
+        t,
         session,
         currentFolderEntries,
         loadFolderById: (folderId) => loadPlannerFolderById(api, folderId,{includeCompleted:false}),
@@ -101,15 +103,15 @@ export function useV3SessionPanelController({
       if (requestSequence !== openRequestSequence.current) return false;
       const message = error instanceof SessionWorkspaceResolutionError
         ? error.message
-        : "세션의 폴더를 열지 못했습니다.";
+        : t("sessions.sessionFolderOpenFailed");
       const detail = error instanceof SessionWorkspaceResolutionError && error.cause
         ? errorText(error.cause)
         : errorText(error);
       setWorkspaceFolderError(message);
-      notify(`세션의 폴더 열기 실패 · ${message} · ${detail}`);
+      notify(t("sessions.openFolderError", { message, detail }));
       return false;
     }
-  }, [api, currentFolderEntries, notify, onClearFolder, onSelectFolder, setActiveSession, setActiveSessionSummary, setActiveTab, setChatOpen]);
+  }, [t, api, currentFolderEntries, notify, onClearFolder, onSelectFolder, setActiveSession, setActiveSessionSummary, setActiveTab, setChatOpen]);
 
   const openSession = useCallback(async (session: SessionSummary) => {
     const requestSequence = ++openRequestSequence.current;
@@ -119,15 +121,7 @@ export function useV3SessionPanelController({
   const openFeedSession = useCallback(async (session: SessionSummary) => {
     const requestSequence = ++openRequestSequence.current;
     try {
-      const store = useCardStore.getState();
-      const snapshot = getV3InvalidationSnapshot();
-      store.observeReplay(snapshot.sources.replay);
-      const scopeRevision=selectV3InvalidationKey(snapshot,["folder","catalog","replay"]);
-      const cached = Object.values(store.byId).find(card =>
-        card.assigneeSessionId === session.agentSessionId && !card.archived && store.isCardInSyncedGlobalList(card.id,scopeRevision));
-      const cardId = session.cardId || cached?.id || (await cardRequest<{ cards: CardRow[] }>(
-        `/api/cards?${new URLSearchParams({ includeCompleted: "true" })}`,
-      )).cards.find((card) => card.assigneeSessionId === session.agentSessionId)?.id;
+      const cardId = await findSessionCardId(session);
       if (requestSequence !== openRequestSequence.current) return false;
       if (cardId) {
         activateRunSession(session, { setActiveSessionSummary, setActiveSession, setActiveTab });
@@ -139,13 +133,17 @@ export function useV3SessionPanelController({
         return true;
       }
       clearCard();
-      return openSessionForRequest(session, requestSequence);
+      const opened = await openSessionForRequest(session, requestSequence);
+      if (!opened || requestSequence !== openRequestSequence.current) return false;
+      setFocusEventId(null, session.agentSessionId);
+      onStandaloneSessionOpened?.(session);
+      return true;
     } catch (error) {
       if (requestSequence !== openRequestSequence.current) return false;
-      notify(`세션의 연결 카드를 확인하지 못했습니다 · ${errorText(error)}`);
+      notify(t("sessions.linkedCardError", { detail: errorText(error) }));
       return false;
     }
-  }, [clearCard, notify, openCard, openSessionForRequest, setActiveSession, setActiveSessionSummary, setActiveTab, setChatOpen, setFocusEventId]);
+  }, [t, clearCard, notify, openSessionForRequest, onStandaloneSessionOpened, openCard, setActiveSession, setActiveSessionSummary, setActiveTab, setChatOpen, setFocusEventId]);
 
   const openSessionById = useCallback(async (
     sessionId: string,
@@ -162,7 +160,7 @@ export function useV3SessionPanelController({
       });
       if (requestSequence !== openRequestSequence.current) return false;
       if (!session) {
-        notify("선택한 세션을 찾을 수 없습니다");
+        notify(t("sessions.selectedSessionMissing"));
         return false;
       }
       const opened = await openSessionForRequest(session, requestSequence);
@@ -171,10 +169,10 @@ export function useV3SessionPanelController({
       return true;
     } catch (error) {
       if (requestSequence !== openRequestSequence.current) return false;
-      notify(`세션 열기 실패 · ${errorText(error)}`);
+      notify(t("sessions.openSessionError", { detail: errorText(error) }));
       return false;
     }
-  }, [notify, openSessionForRequest, setFocusEventId]);
+  }, [t, notify, openSessionForRequest, setFocusEventId]);
 
   return {
     panelRef,

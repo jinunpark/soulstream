@@ -1,9 +1,10 @@
 /** @vitest-environment jsdom */
 import { flushSync } from "react-dom";
-import { createRoot, type Root } from "react-dom/client";
+import { type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CatalogFolder } from "@seosoyoung/soul-ui";
 import { FolderPicker } from "./FolderPicker";
+import { createDomView, typeIntoSync } from "../tests/dom_test_helpers";
 
 describe("FolderPicker", () => {
   let container: HTMLDivElement;
@@ -13,9 +14,7 @@ describe("FolderPicker", () => {
     folder("leaf", "Leaf", "child"), folder("other", "Other"),
   ];
   beforeEach(() => {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
+    ({ container, root } = createDomView());
   });
   afterEach(() => { flushSync(() => root.unmount()); document.body.replaceChildren(); });
 
@@ -48,21 +47,42 @@ describe("FolderPicker", () => {
     expect(localStorage.getItem("soulstream:folder-tree:expanded:v1:root")).toBeNull();
   });
 
-  it("starts on stars even when empty and keeps stars as their data arrives", () => {
+  it("opens on all folders when there are no stars", () => {
+    render([], []);
+    expect(tab("전체").getAttribute("aria-selected")).toBe("true");
+    expect(rows()).toEqual(["other", "root"]);
+  });
+
+  it("opens on stars when a starred folder exists", () => {
+    render(["other"], []);
+    expect(tab("별표").getAttribute("aria-selected")).toBe("true");
+    expect(rows()).toEqual(["other"]);
+  });
+
+  it("follows late-arriving stars until the person picks a tab", () => {
     const onSelect = vi.fn();
     render([], [], onSelect);
-    expect(tab("별표").getAttribute("aria-selected")).toBe("true");
-    expect(rows()).toEqual([]);
+    expect(tab("전체").getAttribute("aria-selected")).toBe("true");
     render(["other"], [], onSelect);
     expect(tab("별표").getAttribute("aria-selected")).toBe("true");
     expect(rows()).toEqual(["other"]);
     click(row("other").querySelector("button")!);
     expect(onSelect).toHaveBeenCalledWith(folders[3]);
     click(tab("전체"));
-    expect(rows()).toEqual(["other", "root"]);
-    flushSync(() => root.unmount());
-    root = createRoot(container);
     render([], [], onSelect);
+    render(["other"], [], onSelect);
+    expect(tab("전체").getAttribute("aria-selected")).toBe("true");
+    expect(rows()).toEqual(["other", "root"]);
+  });
+
+  it("keeps the star tab a person picked even while no star exists", () => {
+    render([], []);
+    click(tab("별표"));
+    expect(rows()).toEqual([]);
+    render(["other"], []);
+    expect(tab("별표").getAttribute("aria-selected")).toBe("true");
+    expect(rows()).toEqual(["other"]);
+    render([], []);
     expect(tab("별표").getAttribute("aria-selected")).toBe("true");
   });
 
@@ -77,10 +97,7 @@ describe("FolderPicker", () => {
   function click(element: HTMLElement) { flushSync(() => element.click()); }
   function search(value: string) {
     const input = container.querySelector("input")!;
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    typeIntoSync(input, value);
   }
 });
 

@@ -12,23 +12,18 @@ import { TransientEventLogAggregator } from
 import type { SessionBroadcaster } from "../../src/upstream/session_broadcaster.js";
 import type { EventOutboxSessionEffect } from
   "../../src/upstream/event_outbox_session_effect.js";
+import { makeTaskFixture } from "../helpers/task_fixture.js";
 
 function makeTask(overrides: Partial<Task> = {}): Task {
-  return {
-    agentSessionId: "sess-1",
-    prompt: "hi",
-    status: "running",
+  return makeTaskFixture({
     profileId: "agent-1",
-    createdAt: new Date(),
     lastEventId: 7,
-    lastReadEventId: 0,
-    interventionQueue: [],
     executionRegistration: {
       registrationId: "registration:sess-1",
       executionCommandId: "command:sess-1",
     },
     ...overrides,
-  };
+  });
 }
 
 function makePublisherDeps() {
@@ -86,14 +81,15 @@ describe("TaskEngineEventPublisher", () => {
     });
   });
 
-  it("records a limit termination hint from a usage-limit error without a credential alert", async () => {
+  it.each(["claude_rate_limit_stop_failure", "claude_gateway_usage_limit"])(
+    "records a limit termination hint from %s without a credential alert", async (errorCode) => {
     const deps = makePublisherDeps();
     const publisher = new TaskEngineEventPublisher(deps);
     const task = makeTask();
 
     await publisher.publishEngineEvent(task, {
       type: "error",
-      error_code: "claude_rate_limit_stop_failure",
+      error_code: errorCode,
       message: "Claude account pool exhausted",
       fatal: true,
     } as SSEEventPayload);
@@ -219,6 +215,29 @@ describe("TaskEngineEventPublisher", () => {
     expect(task.codexThreadId).toBe("new");
     expect(deps.enqueueEvent.mock.calls[1]?.[2]).toEqual({ kind: "rotate_backend_session_id", expected_backend_session_id: "old", backend_session_id: "new" });
     expect(deps.logger.warn).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "sess-1" }), expect.stringContaining("without its previous context"));
+  });
+
+  it("records the replacement Antigravity conversation after resume is lost", async () => {
+    const deps = makePublisherDeps();
+    const publisher = new TaskEngineEventPublisher(deps);
+    const task = makeTask({ codexThreadId: "old", modelPresetBackend: "antigravity",
+      metadata: [{ type: "antigravity_default_conversation", value: "old" }] });
+    await publisher.publishEngineEvent(task, {
+      type: "session", session_id: "new", resume_lost_from: "old",
+    } as SSEEventPayload);
+    expect(task.codexThreadId).toBe("new");
+    expect(task.metadata).toContainEqual({ type: "antigravity_default_conversation", value: "new" });
+    expect(deps.enqueueMetadataEffect).toHaveBeenCalledWith("sess-1",
+      { type: "antigravity_default_conversation", value: "new" },
+      expect.objectContaining({ replaceExistingType: "antigravity_default_conversation", waitForAck: true }));
+  });
+
+  it("records a default conversation for a profile backend without a preset", async () => {
+    const deps = makePublisherDeps();
+    const task = makeTask();
+    await new TaskEngineEventPublisher(deps).publishEngineEvent(task,
+      { type: "session", session_id: "new" } as SSEEventPayload, { backend: "antigravity" });
+    expect(task.metadata).toContainEqual({ type: "antigravity_default_conversation", value: "new" });
   });
 
   it("updates the in-memory ID from an already persisted runner event", async () => {
@@ -409,7 +428,7 @@ describe("TaskEngineEventPublisher", () => {
       schema_version: 1,
       backend: "opencode",
       provider: "deepseek",
-      preset_id: "opencode-deepseek-v4.1-flash-free",
+      preset_id: "opencode-uniform-free",
       requested_model: "opencode/deepseek-v4.1-flash-free",
       provider_attribution: "configured_alias",
     };

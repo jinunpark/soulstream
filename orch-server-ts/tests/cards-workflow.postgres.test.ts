@@ -10,6 +10,7 @@ import { SqlFolderProjectIdentityRepository } from "../src/folders/folder_projec
 import { FolderProjectIdentityService } from "../src/folders/folder_project_identity_service.js";
 import { executeFolderOperation } from "../src/folders/folder_operations.js";
 import { PlannerRepository } from "../src/planner/planner_repository.js";
+import { prepareCardDeliverySchema } from "./card-reminder-postgres-fixture.js";
 
 // Same disposable PostgreSQL harness as the existing folder identity integration tests.
 describe("cards storage, HTTP and planner", () => {
@@ -21,7 +22,7 @@ describe("cards storage, HTTP and planner", () => {
   const agent = { actorKind: "agent" as const, actorSessionId: "card-agent" };
   const key = () => `card-test:${++sequence}`;
   beforeAll(async () => {
-    h = await createPagePostgresHarness();
+    h = await createPagePostgresHarness(); await prepareCardDeliverySchema(h);
     await h.sql`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS model_preset TEXT`;
     await h.sql`INSERT INTO folders(id,name) VALUES ('cards-a','A'),('cards-b','B')`;
     await h.sql`INSERT INTO sessions(session_id,folder_id,status) VALUES ('card-agent','cards-a','running')`;
@@ -67,7 +68,7 @@ describe("cards storage, HTTP and planner", () => {
     await cards.addReport({ ...agent,cardId:id,title:'작업 보고',format:'markdown',body:'보고',idempotencyKey:key() });
     expect((await cards.getCard(id))!.card.status).toBe('blocked');
     const q=(await cards.getCard(id))!.questions;
-    await expect(cards.answerQuestion({ ...agent,cardId:id,questionId:String(q[0]!.id),answer:'진행',idempotencyKey:key() })).rejects.toThrow(/human/i);
+    await expect(cards.answerQuestion({ ...agent,cardId:id,questionId:String(q[0]!.id),answer:'진행',idempotencyKey:key() })).rejects.toThrow(/사람/);
     await cards.answerQuestion({ ...human,cardId:id,questionId:String(q[0]!.id),answer:'진행',idempotencyKey:key() });
     expect((await cards.getCard(id))!.card.status).toBe('blocked');
     await cards.answerQuestion({ ...human,cardId:id,questionId:String(q[1]!.id),answer:'확인',idempotencyKey:key() });
@@ -258,13 +259,13 @@ describe("cards storage, HTTP and planner", () => {
   });
 
   it("exposes review and every blocked kind in attention with running and globally ordered queued cards on today", async () => {
-    await h.sql`INSERT INTO pages(id,title,daily_date,version) VALUES ('card-day','Today','2026-09-30',1),('card-page-a','A',NULL,1),('card-page-b','B',NULL,1)`;
+    await h.sql`INSERT INTO pages(id,title,version) VALUES ('card-page-a','A',1),('card-page-b','B',1)`;
     await h.sql`UPDATE folders SET project_page_id=CASE id WHEN 'cards-a' THEN 'card-page-a' ELSE 'card-page-b' END WHERE id IN ('cards-a','cards-b')`;
     await h.sql`INSERT INTO cards(id,folder_id,position_key,title,status,blocked_kind) VALUES
       ('attention-review','cards-a','z1','Review','review',NULL),('attention-question','cards-a','z2','Question','blocked','question'),
       ('attention-report','cards-a','z3','No report','blocked','no_report'),('attention-limit','cards-a','z4','Limit','blocked','limit')`;
     const planner=new PlannerRepository(createLiveDbSqlResolver({ sql:h.liveSql }));
-    const today=(await planner.getToday('2026-09-30'))!;
+    const today=(await planner.getToday())!;
     expect(today.attention.filter(c=>typeof c.id === 'string' && c.id.startsWith('attention-')).map(c=>c.id).sort()).toEqual(['attention-limit','attention-question','attention-report','attention-review']);
     expect(today.running.length).toBeGreaterThan(0);
     expect(today.queued.map(c=>c.title)).toEqual(['둘째','첫']);

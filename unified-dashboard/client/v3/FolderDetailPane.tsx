@@ -1,3 +1,5 @@
+import { folderErrorText } from "./folder-messages";
+import { useTranslation } from "react-i18next";
 import {FolderDetailArchiveDialog} from "./FolderDetailArchiveDialog";
 import { FolderCardSection } from "./FolderCardSection";
 import { useEffect, useMemo, useRef, useState, type RefObject, type ReactNode } from "react";
@@ -8,6 +10,7 @@ import type { PlannerFolder } from "./planner-data";
 import { plannerStatusPresentation } from "./planner-model";
 import type { PageSessionDefaults } from "./folder-workspace-page-api";
 import {
+  buildRunTree,
   descriptionMarkdown,
   reconcileFolderSessions,
   type RunSessionLoadState,
@@ -15,13 +18,14 @@ import {
 import { FolderDescriptionPanel } from "./FolderDescriptionPanel";
 import { FolderInlineBoard } from "./FolderInlineBoard";
 import { FolderSessionHistory } from "./FolderSessionHistory";
+import { SessionSuccessionModal } from "./SessionSuccessionModal";
+import { buildSuccessionSessionOptions, latestFolderRun } from "./session-succession-model";
 import {
   FolderSectionNavigation,
   type FolderSectionFocusRequest,
   type FolderSectionRefs,
 } from "./FolderSectionNavigation";
 import { FolderPanelHeader } from "./WorkspacePanelHeaders";
-import { FolderTodayToggle } from "./FolderTodayToggle";
 import "./v3-context-succession.css";
 import { useFolderStar } from "./use-folder-star";
 import { buildFolderSessionContextItems } from "./folder-session-context-items";
@@ -53,8 +57,6 @@ export function FolderDetailPane({
   onLoadMoreRuns,
   sessionDefaults,
   onReturnToToday,
-  folderInToday,
-  onToggleFolderToday,
   folderMoveTargets,
   onOpenSession,
   onRenameFolderTitle,
@@ -84,8 +86,6 @@ export function FolderDetailPane({
   onLoadMoreRuns(): Promise<void>;
   sessionDefaults: PageSessionDefaults | null;
   onReturnToToday(): void;
-  folderInToday: boolean;
-  onToggleFolderToday(): Promise<void>;
   folderMoveTargets: readonly PlannerFolder[];
   onOpenSession(session: SessionSummary): void;
   onRenameFolderTitle(title: string): Promise<void>;
@@ -95,11 +95,14 @@ export function FolderDetailPane({
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
   onArchiveFolder?: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const inline = placement === "inline";
   const surfaceRef = useRef<HTMLElement>(null);
   const ownScrollRef = useRef<HTMLDivElement>(null);
   const scrollRef = scrollContainerRef ?? ownScrollRef;
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [chatDialogFolderId, setChatDialogFolderId] = useState<string | null>(null);
+  const startChatRef = useRef<HTMLButtonElement>(null);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const informationSectionRef = useRef<HTMLElement>(null);
   const cardsSectionRef = useRef<HTMLElement>(null);
@@ -116,7 +119,7 @@ export function FolderDetailPane({
     () => descriptionMarkdown(task.page, task.blocks),
     [task.blocks, task.page],
   );
-  const status = plannerStatusPresentation(task.status);
+  const status = plannerStatusPresentation(task.status, t);
   const folderStar = useFolderStar(task.page);
   const api = useMemo(() => createPageApiClient(), []);
   const [folderMenu, setFolderMenu] = useState<V3ContextMenuTarget | null>(null);
@@ -141,13 +144,13 @@ export function FolderDetailPane({
   const effectiveContext = useMemo(() => mergeProjectContextPages([
     ...(inheritedContext.status === "ready" ? inheritedContext.data.pages : []),
     {
-      source: { folderId: task.folderId, folderName: "이 폴더", pageId: task.page.id },
+      source: { folderId: task.folderId, folderName: "이 폴더", pageId: task.page.id }, // i18n-ignore: Current-folder marker compared in folder-session-context-items.ts:47.
       details: folderContext,
     },
   ]), [inheritedContext, task.page.id, folderContext]);
   const contextItems = useMemo(
-    () => buildFolderSessionContextItems(effectiveContext, contextBlocks, task.page.id),
-    [contextBlocks, effectiveContext, task.page.id],
+    () => buildFolderSessionContextItems(effectiveContext, contextBlocks, task.page.id, t),
+    [contextBlocks, effectiveContext, task.page.id, t],
   );
   const sourcedDefaults = effectiveContext.sessionDefaults.at(-1);
   const effectiveSessionDefaults = sourcedDefaults ? {
@@ -157,6 +160,8 @@ export function FolderDetailPane({
     sourcePageId: sourcedDefaults.source.pageId,
     sourceBlockId: sourcedDefaults.blockId,
   } : sessionDefaults;
+  const chatRequested = chatDialogFolderId === task.folderId;
+  const chatPending = chatRequested && inheritedContext.status === "loading";
   const reconciledSessions = useMemo(() => {
     const next = reconcileFolderSessions({
       serverSessionIds: task.sessionIds,
@@ -168,12 +173,18 @@ export function FolderDetailPane({
   }, [createdSessions, sessions, task.sessionIds]);
   const allSessions = reconciledSessions.sessions;
   const allSessionIds = reconciledSessions.sessionIds;
+  const runTreeRef = useRef<ReturnType<typeof buildRunTree>>([]);
+  const runTree = useMemo(() => {
+    runTreeRef.current = retainEqualValue(runTreeRef.current, buildRunTree(allSessionIds, allSessions, runSessionLoadStates));
+    return runTreeRef.current;
+  }, [allSessionIds, allSessions, runSessionLoadStates]);
+  const predecessorOptions = useMemo(() => buildSuccessionSessionOptions(runTree), [runTree]);
   const focusTargetReady = !focusRequest?.sessionId || (
     allSessions.some((session) => session.agentSessionId === focusRequest.sessionId)
       && runSessionLoadStates.get(focusRequest.sessionId) === "ready"
   );
-  const folderStarLabel = `별표 ${folderStar.starred ? "해제" : "추가"}`;
-  const backLabel = parentFolder ? "상위 폴더로 이동" : "오늘 플래너로 돌아가기";
+  const folderStarLabel = t(folderStar.starred ? "folders.common.removeStar" : "folders.common.addStar");
+  const backLabel = parentFolder ? t("folders.workspace.goParent") : t("folders.workspace.backToCards");
   const goBack = () => parentFolder ? onOpenParent(parentFolder) : onReturnToToday();
   const actions = <>
     <DashboardIconCap
@@ -186,12 +197,11 @@ export function FolderDetailPane({
     >
       <Star className="h-4 w-4" fill={folderStar.starred ? "currentColor" : "none"} aria-hidden="true" />
     </DashboardIconCap>
-    <FolderTodayToggle inToday={folderInToday} onToggle={onToggleFolderToday} />
-    <DashboardIconCap label="폴더 메뉴" onClick={(event) => setFolderMenu({ x: event.clientX, y: event.clientY })}>
+    <DashboardIconCap label={t("folders.workspace.menu")} onClick={(event) => setFolderMenu({ x: event.clientX, y: event.clientY })}>
       <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
     </DashboardIconCap>
     <V3ContextMenu target={folderMenu} onClose={() => setFolderMenu(null)} actions={onArchiveFolder ? [{
-      label: "폴더 보관",
+      label: t("folders.archive.action"),
       separatorBefore: true,
       destructive: true,
       onSelect: () => setArchiveOpen(true),
@@ -205,10 +215,35 @@ export function FolderDetailPane({
       data-liquid-glass-webgl={webglActive ? "true" : undefined}
     >
       <FolderPanelHeader title={task.page.title} onRename={onRenameFolderTitle} inline={inline}
+        startChatRef={startChatRef} startChatPending={chatPending}
+        onStartChat={() => setChatDialogFolderId(task.folderId)}
         backLabel={backLabel} onBack={goBack} status={{value:task.status,icon:status.icon,label:status.label}} actions={actions}/>
+      {chatRequested && !chatPending ? (
+        <SessionSuccessionModal
+          startFresh
+          returnFocusRef={startChatRef}
+          folderTitle={task.page.title}
+          folderPageId={task.page.id}
+          folderId={task.folderId}
+          contextItems={contextItems}
+          documentOptions={boardDocuments}
+          contextPending={false}
+          predecessorOptions={predecessorOptions}
+          pageDefaults={effectiveSessionDefaults}
+          currentSession={latestFolderRun(allSessionIds, allSessions)}
+          onClose={() => setChatDialogFolderId(null)}
+          onCreated={(session) => {
+            setCreatedSessions((current) => [
+              ...current.filter((candidate) => candidate.agentSessionId !== session.agentSessionId),
+              session,
+            ]);
+            onOpenSession(session);
+          }}
+        />
+      ) : null}
       <FolderDetailArchiveDialog open={archiveOpen} onOpenChange={setArchiveOpen} title={task.page.title} error={archiveError} onArchive={() => {
         if (!onArchiveFolder) return;
-        void onArchiveFolder().then(() => setArchiveOpen(false)).catch((error: unknown) => setArchiveError(error instanceof Error ? error.message : String(error)));
+        void onArchiveFolder().then(() => setArchiveOpen(false)).catch((error: unknown) => setArchiveError(folderErrorText(t, error)));
       }}/>
       <div ref={ownScrollRef} className="v3-detail-scroll">
         <div className="v3-task-detail-layout">
@@ -221,7 +256,7 @@ export function FolderDetailPane({
           />
           <div className="v3-task-detail-content">
             <section ref={informationSectionRef} className="v3-detail-section" data-task-section="information">
-              <div className="v3-detail-section-head"><h3>정보</h3></div>
+              <div className="v3-detail-section-head"><h3>{t("folders.sections.information")}</h3></div>
               <FolderDescriptionPanel markdown={description} onSave={onSaveDescription} />
               {folderSections}
             </section>
@@ -242,16 +277,7 @@ export function FolderDetailPane({
 
             <div ref={sessionsSectionRef} data-task-section="sessions">
               <FolderSessionHistory
-                folderTitle={task.page.title}
-                folderPageId={task.page.id}
-                folderId={task.folderId}
-                contextItems={contextItems}
-                documentOptions={boardDocuments}
-                contextPending={inheritedContext.status === "loading"}
-                sessionDefaults={effectiveSessionDefaults}
-                sessionIds={allSessionIds}
-                sessions={allSessions}
-                runSessionLoadStates={runSessionLoadStates}
+                tree={runTree}
                 runHistoryTotal={Math.max(
                   runHistoryTotal + reconciledSessions.optimisticOnlyCount,
                   allSessionIds.length,
@@ -262,14 +288,6 @@ export function FolderDetailPane({
                 activeSessionId={activeSessionId}
                 onLoadMoreRuns={onLoadMoreRuns}
                 onOpenSession={onOpenSession}
-
-                onSessionCreated={(session) => {
-                  setCreatedSessions((current) => [
-                    ...current.filter((candidate) => candidate.agentSessionId !== session.agentSessionId),
-                    session,
-                  ]);
-                  onOpenSession(session);
-                }}
               />
             </div>
           </div>

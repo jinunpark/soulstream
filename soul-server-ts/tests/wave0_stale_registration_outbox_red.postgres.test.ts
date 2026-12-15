@@ -8,7 +8,7 @@ import {
   EventIngressRepository,
   type EventIngressSql,
 } from "../../orch-server-ts/src/node/event_ingress_repository.js";
-import { repositoryModelCatalog } from "../../orch-server-ts/tests/helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "../../orch-server-ts/tests/helpers/model_catalog.js";
 import { applyEventSessionEffect } from
   "../../orch-server-ts/src/node/event_session_effect_applier.js";
 import { runnerProcessPaths } from "../src/runner/runner_process_paths.js";
@@ -83,10 +83,10 @@ describe("Wave 0 stale registration outbox contract", () => {
 
     await postgres.sql`
       INSERT INTO sessions (
-        session_id, session_type, status, agent_id, node_id, review_state,
+        created_by_user_id, session_id, session_type, status, agent_id, node_id, review_state,
         execution_registration_id, execution_command_id
       ) VALUES (
-        ${SESSION_ID}, 'codex', 'running', 'agent-wave0', ${NODE_ID}, 'not_required',
+        creation_owner(NULL, NULL), ${SESSION_ID}, 'codex', 'running', 'agent-wave0', ${NODE_ID}, 'not_required',
         ${CURRENT_REGISTRATION_ID}, 'execute-current'
       )
     `;
@@ -94,7 +94,7 @@ describe("Wave 0 stale registration outbox contract", () => {
       { resolveSql: async () => postgres.sql as unknown as EventIngressSql },
       applyEventSessionEffect,
       undefined,
-      { modelCatalog: repositoryModelCatalog() },
+      { modelCatalog: sampleModelCatalogStore() },
     );
     await ingress.commitBatch(NODE_ID, {
       type: "event_append_batch",

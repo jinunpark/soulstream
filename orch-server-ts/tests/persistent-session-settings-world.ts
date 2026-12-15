@@ -8,21 +8,21 @@ import { ModelPresetAvailabilityService } from "../src/model/model_preset_availa
 import { PersistentSessionSettingsService } from "../src/session/persistent_session_settings_service.js";
 import { registerPersistentSessionSettingsRoutes } from "../src/session/persistent_session_settings_routes.js";
 import { executeCreateSessionRoute } from "../src/session/session_command_routes.js";
-import { SessionResourceAccessError } from "../src/session/session_resource_access.js";
+import { SessionResourceAccessError, type SessionResourceAccessProvider } from "../src/session/session_resource_access.js";
 import { createHarnessCore } from "./session-action-command-test-helpers.js";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
 
-const catalog = repositoryModelCatalog();
+const catalog = sampleModelCatalogStore();
 
-export const NODE_ID = "eiaserinnys";
-export const PAS_AGENT = "seosoyoung-pas";
+export const NODE_ID = "node-m";
+export const PAS_AGENT = "agent-s-pas";
 
 const NODE_PRESETS = [
-  { id: "claude-opus", label: "Opus", backend: "claude", available: true, usage_provider: null,
+  { id: "claude-sigma", label: "Opus", backend: "claude", available: true, usage_provider: null,
     supported_efforts: ["low", "medium", "high"], default_effort: "high" },
-  { id: "claude-sonnet", label: "Sonnet", backend: "claude", available: true, usage_provider: null,
+  { id: "claude-tango", label: "Sonnet", backend: "claude", available: true, usage_provider: null,
     supported_efforts: ["low", "medium", "high"], default_effort: "medium" },
-  { id: "codex-6.1-sol", label: "Sol", backend: "codex", available: true, usage_provider: null,
+  { id: "codex-6.1-quebec", label: "Quebec", backend: "codex", available: true, usage_provider: null,
     supported_efforts: ["medium", "high"], default_effort: "high" },
 ];
 
@@ -43,6 +43,7 @@ export function createPersistentSettingsState(): PersistentSettingsState {
 export async function buildPersistentSettingsApp(
   sql: ReturnType<typeof postgres>,
   state: PersistentSettingsState,
+  access?: SessionResourceAccessProvider,
 ): Promise<FastifyInstance> {
   const { metadataWrites, failOnce, createdByRuntime, tasks } = state;
     const worker = await loadWorker();
@@ -55,7 +56,7 @@ export async function buildPersistentSettingsApp(
       node_id: NODE_ID,
       host: "127.0.0.1",
       port: 4105,
-      agents: [{ id: PAS_AGENT, name: "서소영 (PAS)", backend: "claude" }],
+      agents: [{ id: PAS_AGENT, name: "새마음 (PAS)", backend: "claude" }],
       capabilities: { max_concurrent: 4 },
       supported_backends: ["claude", "codex"],
       model_presets: NODE_PRESETS,
@@ -161,10 +162,10 @@ export async function buildPersistentSettingsApp(
       if (folderId === "f-hidden") throw new SessionResourceAccessError("SESSION_ACCESS_DENIED", "Folder access denied", 403);
     };
     const commands = { router, bridge, timeoutMs: 5_000 };
-    const service = new PersistentSessionSettingsService({ defaultExecutionNodeId:"eiaserinnys",
+    const service = new PersistentSessionSettingsService({ defaultExecutionNodeId:()=>"node-a", connectedNodeIds: () => ["node-m"],
       modelCatalog: catalog,
       reads: async () => new SessionReadRepository(sql as unknown as SqlClient),
-      access: {
+      access: access ?? {
         resolveAccess: async () => ({ restricted: false, allowedFolderIds: [] }) as never,
         requireSessionAccess: async ({ sessionId }) => denyHidden(await folderOf(sessionId)),
         requireFolderAccess: async ({ folderId }) => denyHidden(folderId),
@@ -181,7 +182,7 @@ export async function buildPersistentSettingsApp(
       presets,
       profiles: {
         listAgentProfiles: async (nodeId) =>
-          registry.getConnectedNode(nodeId) === undefined ? undefined : { [PAS_AGENT]: { name: "서소영 (PAS)" } },
+          registry.getConnectedNode(nodeId) === undefined ? undefined : { [PAS_AGENT]: { name: "새마음 (PAS)" } },
       },
     });
     const fastify = Fastify();

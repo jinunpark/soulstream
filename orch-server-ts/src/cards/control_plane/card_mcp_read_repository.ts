@@ -1,4 +1,7 @@
 import type { RepositorySql, SqlClient } from "./card_types.js";
+import { createHash } from "node:crypto";
+import { readCardLinks } from "../card_links.js";
+import { readCardDependencies } from "../card_dependencies.js";
 
 export const CARD_MCP_READ_KINDS = [
   "request", "brief", "attachments", "comments", "notes", "reports", "sessions", "now_history", "questions_history",
@@ -100,7 +103,9 @@ export class CardMcpReadRepository {
       LIMIT ${query.all ? null : query.limit + 1}
     `;
     const truncated = !query.all && rows.length > query.limit;
-    return { rows: truncated ? rows.slice(0, query.limit) : rows, truncated };
+    const page = truncated ? rows.slice(0, query.limit) : rows;
+    const dependencies = await readCardDependencies(this.sql, page.map(row => row.id), query.allowedFolderIds);
+    return { rows: page.map(row => ({ ...row, ...(dependencies.has(row.id) ? { dependsOn: dependencies.get(row.id)! } : {}) })), truncated };
   }
 
   async searchCards(query: CardMcpSearchQuery): Promise<{ rows: CardMcpSearchRow[]; truncated: boolean }> {
@@ -210,7 +215,9 @@ export class CardMcpReadRepository {
       LIMIT ${query.limit + 1}
     `;
     const truncated = rows.length > query.limit;
-    return { rows: truncated ? rows.slice(0, query.limit) : rows, truncated };
+    const page = truncated ? rows.slice(0, query.limit) : rows;
+    const dependencies = await readCardDependencies(this.sql, page.map(row => row.id), query.allowedFolderIds);
+    return { rows: page.map(row => ({ ...row, ...(dependencies.has(row.id) ? { dependsOn: dependencies.get(row.id)! } : {}) })), truncated };
   }
 
   async withCardSnapshot<T>(
@@ -226,7 +233,7 @@ export class CardMcpReadRepository {
         throw httpError(404, "Card not found");
       if (allowedFolderIds !== null && !allowedFolderIds.includes(access.folder_id))
         throw httpError(403, "Folder access denied", "FOLDER_ACCESS_DENIED");
-      const current = await this.readCurrent(transaction, cardId);
+      const current = await this.readCurrent(transaction, cardId, allowedFolderIds);
       return read({ sql: transaction, current });
     });
   }
@@ -332,7 +339,7 @@ export class CardMcpReadRepository {
       `);
     }
     return this.readRecordPage(limit, () => sql<RecordCursorRow[]>`
-      SELECT id,payload_json->>'text' AS text,payload_json->>'turn' AS turn,payload_json->'ask' AS ask,
+      SELECT id,payload_json->>'text' AS text,payload_json->>'turn' AS turn,payload_json->'ask' AS ask,payload_json->'system' AS system,
         created_at AS at,created_at::text AS cursor_time,id AS cursor_id
       FROM folder_operations
       WHERE target_kind='card' AND target_id=${cardId} AND operation_type='update_card_now'
@@ -342,19 +349,19 @@ export class CardMcpReadRepository {
     `);
   }
 
-  private async readCurrent(sql: RepositorySql, cardId: string): Promise<CardMcpCurrent> {
+  private async readCurrent(sql: RepositorySql, cardId: string, allowedFolderIds: readonly string[] | null): Promise<CardMcpCurrent> {
     const row = (await sql<{
       id: string; number: number | null; folder_id: string; title: string; status: string; archived: boolean; version: number;
       assignee_kind: string | null; assignee_agent_id: string | null; assignee_session_id: string | null; assignee_user_id: string | null;
-      now: unknown; items: unknown; attachment_refs: unknown; blocked_kind: string | null; blocked_detail: string | null;
+      now: unknown; items: unknown; close_when: string; attachment_refs: unknown; blocked_kind: string | null; blocked_detail: string | null;
       request_available: boolean; brief_available: boolean; attachments_available: boolean;
       comments_count: number; notes_count: number; reports_count: number; sessions_count: number; now_history_count: number;
-      fp_card: string; fp_request: string; fp_brief: string; fp_attachments: string; fp_questions: string;
+      outcome: string | null; fp_card: string; fp_request: string; fp_brief: string; fp_attachments: string; fp_questions: string;
       fp_questions_history: string; fp_comments: string; fp_notes: string; fp_reports: string; fp_sessions: string;
       fp_now_history: string;
     }[]>`
-      SELECT c.id,c.number,c.folder_id,c.title,c.status,c.archived,c.version,
-        c.assignee_kind,c.assignee_agent_id,c.assignee_session_id,c.assignee_user_id,c.now,c.items,c.attachment_refs,c.blocked_kind,c.blocked_detail,
+      SELECT c.id,c.number,c.folder_id,c.title,c.status,c.archived,c.version,c.outcome,
+        c.assignee_kind,c.assignee_agent_id,c.assignee_session_id,c.assignee_user_id,c.now,c.items,c.close_when,c.attachment_refs,c.blocked_kind,c.blocked_detail,
         (c.request<>'') AS request_available,(c.brief<>'') AS brief_available,
         (c.attachments<>'[]'::jsonb) AS attachments_available,
         (SELECT count(*)::int FROM card_comments WHERE card_id=c.id AND kind<>'note') AS comments_count,
@@ -366,7 +373,7 @@ export class CardMcpReadRepository {
           'id',c.id,'number',c.number,'folder_id',c.folder_id,'title',c.title,'status',c.status,'archived',c.archived,
           'version',c.version,'assignee_kind',c.assignee_kind,'assignee_agent_id',c.assignee_agent_id,
           'assignee_session_id',c.assignee_session_id,'assignee_user_id',c.assignee_user_id,'now',c.now,'items',c.items,
-          'attachment_refs',c.attachment_refs,
+          'close_when',c.close_when,'attachment_refs',c.attachment_refs,
           'blocked_kind',c.blocked_kind,'blocked_detail',c.blocked_detail
         )::text) AS fp_card,
         md5(jsonb_build_object('request',c.request,'attachment_refs',c.attachment_refs)::text) AS fp_request,
@@ -406,13 +413,17 @@ export class CardMcpReadRepository {
       FROM cards c WHERE c.id=${cardId}
     `)[0];
     if (!row) throw httpError(404, "Card not found");
+    const dependencies = (await readCardDependencies(sql,[cardId],allowedFolderIds)).get(cardId);
+    const links = await readCardLinks(sql,cardId,allowedFolderIds);
+    const fingerprint = createHash("md5").update(JSON.stringify([row.fp_card,row.outcome,dependencies,links])).digest("hex");
     return {
       card: {
         id: row.id, number: row.number, folder_id: row.folder_id, title: row.title, status: row.status,
-        archived: row.archived, version: row.version, assignee_kind: row.assignee_kind,
+        archived: row.archived, version: row.version, outcome: row.outcome, links, assignee_kind: row.assignee_kind,
         assignee_agent_id: row.assignee_agent_id, assignee_session_id: row.assignee_session_id,
-        assignee_user_id: row.assignee_user_id, now: row.now, items: row.items,
+        assignee_user_id: row.assignee_user_id, now: row.now, items: row.items, close_when: row.close_when,
         blocked_kind: row.blocked_kind, blocked_detail: row.blocked_detail,
+        ...(dependencies ? { dependsOn: dependencies } : {}),
       },
       attachmentRefs: row.attachment_refs,
       available: {
@@ -421,7 +432,7 @@ export class CardMcpReadRepository {
         sessions: row.sessions_count, now_history: row.now_history_count,
       },
       fingerprints: {
-        card: row.fp_card, request: row.fp_request, brief: row.fp_brief, attachments: row.fp_attachments,
+        card: fingerprint, request: row.fp_request, brief: row.fp_brief, attachments: row.fp_attachments,
         questions: row.fp_questions, questions_history: row.fp_questions_history, comments: row.fp_comments,
         notes: row.fp_notes, reports: row.fp_reports, sessions: row.fp_sessions,
         now_history: row.fp_now_history,

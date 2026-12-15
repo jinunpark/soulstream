@@ -7,7 +7,6 @@ import {
   attachmentRouteAuthRequirements,
   createApp,
   loadContractFixtures,
-  parseOrchServerConfig,
   type AttachmentAccessProvider,
   type AttachmentDownloadResult,
   type AttachmentLegacyUploadInput,
@@ -16,12 +15,9 @@ import {
   type AttachmentTransport,
   type AttachmentUploadInput,
 } from "../src/index.js";
+import { createTestOrchConfig } from "./orch_test_config.js";
 
-const config = parseOrchServerConfig({
-  environment: "test",
-  databaseUrl: "postgres://soulstream_test@localhost/soulstream_test",
-  authBearerToken: "test-token",
-});
+const config = createTestOrchConfig();
 
 const node: AttachmentNode = { id: "node-1", host: "127.0.0.1", port: 4105 };
 
@@ -179,6 +175,7 @@ describe("attachment route harness", () => {
       "POST /api/attachments/sessions/multipart/complete": true,
       "POST /api/attachments/sessions/multipart/abort": true,
       "GET /api/attachments/:attachment_id": true,
+      "GET /api/attachments/:attachment_id/playback": true,
       "GET /api/attachments/:attachment_id/content": true,
       "HEAD /api/attachments/:attachment_id/content": true,
       "POST /api/attachments/sessions": true,
@@ -306,11 +303,11 @@ describe("attachment route harness", () => {
   });
 
   it.each([
-    [new AttachmentTransportConnectionError("closed"), 503, "Node temporarily unavailable: closed"],
-    [new AttachmentTransportTimeoutError("slow"), 504, "Node attachment upload timed out: slow"],
-    [new AttachmentRouteError("INVALID_ATTACHMENT_REQUEST", "bad file", 400), 400, "bad file"],
-    [new Error("disk exploded"), 502, "Node attachment upload failed: disk exploded"],
-  ])("maps upload transport error %#", async (error, statusCode, detail) => {
+    [new AttachmentTransportConnectionError("closed"), 503, "Node temporarily unavailable: closed", "cache_unavailable"],
+    [new AttachmentTransportTimeoutError("slow"), 504, "Node attachment upload timed out: slow", "cache_timeout"],
+    [new AttachmentRouteError("INVALID_ATTACHMENT_REQUEST", "bad file", 400), 400, "bad file", "INVALID_ATTACHMENT_REQUEST"],
+    [new Error("disk exploded"), 502, "Node attachment upload failed: disk exploded", "cache_failed"],
+  ])("maps upload transport error %#", async (error, statusCode, detail, code) => {
     const { app } = createHarness({
       uploadAttachment: vi.fn(async () => {
         throw error;
@@ -324,9 +321,24 @@ describe("attachment route harness", () => {
     });
 
     expect(response.statusCode).toBe(statusCode);
-    expect(response.json()).toEqual({ detail });
+    expect(response.json()).toEqual({ detail, code });
 
     await app.close();
+  });
+
+  it("returns the size limit with the original oversized-file detail", async () => {
+    const { app, calls } = createHarness();
+    try {
+      const response = await app.inject({
+        method: "POST", url: "/api/attachments/sessions?nodeId=node-1",
+        ...createUploadBody({ sessionId: "session-abc", content: Buffer.alloc(100 * 1024 ** 2 + 1) }),
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({
+        detail: "파일이 너무 큽니다 (100MB > 100MB)", code: "file_too_large", params: { limit: 100 },
+      });
+      expect(calls).toEqual([]);
+    } finally { await app.close(); }
   });
 
   it("returns 404 for unknown upload, delete, and download target nodes", async () => {
@@ -417,6 +429,36 @@ describe("attachment route harness", () => {
       ["check", { sessionId: "session-abc", accessEmail: null }],
       ["download", { node, path: "/incoming/session-abc/photo.png" }],
     ]);
+
+    await app.close();
+  });
+
+  it.each([
+    ["0123456789", "bytes=0-0", 206, "bytes 0-0/10", "0"],
+    ["0123456789", "bytes=0-9", 206, "bytes 0-9/10", "0123456789"],
+    ["", "bytes=0-0", 416, "bytes */0", null],
+    ["0123456789", undefined, 200, undefined, "0123456789"],
+  ])("serves a node-read file %j with Range %s as %i", async (content, range, statusCode, contentRange, body) => {
+    const { app } = createHarness({
+      downloadAttachment: vi.fn(async (): Promise<AttachmentDownloadResult> => ({
+        content_b64: Buffer.from(content).toString("base64"),
+        filename: "notes.md",
+        content_type: "text/markdown",
+      })),
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/attachments/files?nodeId=node-1&path=/incoming/session-abc/notes.md",
+      headers: range === undefined ? {} : { range },
+    });
+
+    expect(response.statusCode).toBe(statusCode);
+    expect(response.headers["content-range"]).toBe(contentRange);
+    if (body !== null) {
+      expect(response.headers["content-length"]).toBe(String(body.length));
+      expect(response.payload).toBe(body);
+    }
 
     await app.close();
   });
@@ -516,7 +558,7 @@ describe("attachment route harness", () => {
     });
 
     expect(upload.statusCode).toBe(502);
-    expect(upload.json()).toEqual({ detail: "Node returned malformed upload response" });
+    expect(upload.json()).toEqual({ detail: "Node returned malformed upload response", code: "MALFORMED_UPLOAD_RESPONSE" });
     expect(deleted.statusCode).toBe(502);
     expect(deleted.json()).toEqual({ detail: "Node returned malformed delete response" });
     expect(download.statusCode).toBe(502);

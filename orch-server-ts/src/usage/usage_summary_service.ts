@@ -11,6 +11,7 @@ import { supportsAgentLogin, supportsClaudeAccountPool } from "../node/registry_
 import {
   getProviderLimitRejection,
   observeProviderExecution,
+  reconcileProviderLimitRejection,
   type ProviderExecutionEvent,
   type ProviderLimitProvider,
   type ProviderLimitRejection,
@@ -29,6 +30,8 @@ import {
   type ClaudePoolAvailabilityAccount,
 } from "./claude_account_pool_observation.js";
 import { providerRequestKey, resolveProviderOwners } from "./usage_summary_account_groups.js";
+import { errorMessageOf } from "../turn-summary/error_chain.js";
+import { anyStringOrEmpty } from "../http/input_helpers.js";
 
 export const USAGE_SUMMARY_NODE_TIMEOUT_MS = 46_000;
 
@@ -57,7 +60,7 @@ export type UsageSummaryProvider = {
   readonly mode?: "legacy" | "pool";
   readonly accounts?: readonly UsageSummaryClaudeAccount[];
   readonly pool?: UsageSummaryClaudeAccountPool | null;
-  readonly fable_pool?: UsageSummaryClaudeAccountPool | null;
+  readonly scoped_pools?: Readonly<Record<string, UsageSummaryClaudeAccountPool>>;
   /** codex와 antigravity에만 채운다. 그 노드가 agent_login_v1을 알렸는지다. */
   readonly login_supported?: boolean;
   readonly source?: string | null;
@@ -88,6 +91,7 @@ export type UsageSummarySnapshot = {
 
 export type UsageSummaryRegistry = NodeCommandRegistryPort & {
   readonly listConnectedNodes: () => readonly NodeConnectionSnapshot[];
+  readonly isAntigravityEnabled?: () => boolean;
 };
 
 export type UsageSummaryBridge = Pick<SessionCommandTransportBridge, "sendPendingCommand">;
@@ -226,9 +230,13 @@ export class UsageSummaryService {
       const previous = state.snapshot;
       let snapshot: ProviderUsageSnapshot;
       let fetchedAt: string;
+      let fetchedCodex: ProviderLimits;
       if (previous === null) {
-        snapshot = await this.fetchNodeSnapshot(nodeId);
+        snapshot = this.antigravityEnabled()
+          ? await this.fetchNodeSnapshot(nodeId)
+          : await this.fetchSnapshotWithoutAntigravity(node);
         fetchedAt = this.now().toISOString();
+        fetchedCodex = snapshot.providers.codex;
         for (const provider of USAGE_SUMMARY_PROVIDER_NAMES) {
           if (snapshot.providers[provider].status !== "error") {
             state.providerFetchedAt[provider] = fetchedAt;
@@ -243,6 +251,7 @@ export class UsageSummaryService {
             : Promise.resolve(previous.providers.antigravity),
         ]);
         fetchedAt = this.now().toISOString();
+        fetchedCodex = codex;
         const fresh = { claude, codex, antigravity };
         const providers = { ...previous.providers };
         for (const provider of ["claude", "codex", "antigravity"] as const) {
@@ -256,6 +265,7 @@ export class UsageSummaryService {
         };
       }
       state.snapshot = snapshot;
+      this.reconcileCodexRejection(nodeId, fetchedCodex, fetchedAt);
       state.disconnectedSince = null;
       this.collectedAt = fetchedAt;
       this.notifyCollected();
@@ -283,7 +293,7 @@ export class UsageSummaryService {
     nodeId: string,
     provider: ProviderLimitProvider,
     accountId?: string,
-    scope?: "all" | "fable",
+    scope?: string,
   ): ProviderLimitRejection | null {
     return getProviderLimitRejection({
       memory: this.providerLimitRejections,
@@ -418,18 +428,35 @@ export class UsageSummaryService {
         },
       };
       state.snapshot = snapshot;
+      this.reconcileCodexRejection(node.nodeId, fresh.get("codex"), cycleStartedAt);
       if (failedProviders.length > 0) {
         const reasons = failedProviders.join(", ");
         this.onWarning(
           firstError === undefined
             ? `Usage summary collection failed for node ${node.nodeId} (${reasons})`
-            : `Usage summary collection failed for node ${node.nodeId} (${reasons}): ${errorMessage(firstError)}`,
+            : `Usage summary collection failed for node ${node.nodeId} (${reasons}): ${errorMessageOf(firstError)}`,
           firstError,
         );
       }
     }));
     this.collectedAt = this.now().toISOString();
     this.notifyCollected();
+  }
+
+  private reconcileCodexRejection(
+    nodeId: string,
+    codex: ProviderLimits | undefined,
+    fetchedAt: string,
+  ): void {
+    if (codex === undefined || codex.status === "error") return;
+    reconcileProviderLimitRejection({
+      memory: this.providerLimitRejections,
+      sharedAccountGroups: this.sharedAccountGroups,
+      nodeId,
+      provider: "codex",
+      snapshot: { quotas: codex.quotas, observedAt: codex.observedAt ?? fetchedAt },
+      now: this.now(),
+    });
   }
 
   private notifyCollected(): void {
@@ -453,6 +480,7 @@ export class UsageSummaryService {
     const summary = withLoginSupport(
       summarizeNode(state, this.staleAfterMs, this.now()),
       supportsAgentLogin(node?.capabilities),
+      this.antigravityEnabled(),
     );
     if (
       node === undefined
@@ -464,7 +492,7 @@ export class UsageSummaryService {
       mode: _mode,
       accounts: _accounts,
       pool: _pool,
-      fable_pool: _fablePool,
+      scoped_pools: _scopedPools,
       ...legacyClaude
     } = summary.providers.claude;
     return {
@@ -520,6 +548,22 @@ export class UsageSummaryService {
     return requests;
   }
 
+  private antigravityEnabled(): boolean {
+    return this.registry.isAntigravityEnabled?.() !== false;
+  }
+
+  /** The node-side full snapshot would probe Antigravity, so ask for the other providers one by one. */
+  private async fetchSnapshotWithoutAntigravity(node: NodeConnectionSnapshot): Promise<ProviderUsageSnapshot> {
+    const [claude, codex, opencodeGo] = await Promise.all([
+      this.fetchNodeProvider(node.nodeId, "claude"),
+      this.fetchNodeProvider(node.nodeId, "codex"),
+      advertisesOpencodeGoUsage(node)
+        ? this.fetchNodeProvider(node.nodeId, "opencode_go")
+        : Promise.resolve(NOT_CONFIGURED_PROVIDER_LIMITS),
+    ]);
+    return { providers: { claude, codex, antigravity: NOT_CONFIGURED_PROVIDER_LIMITS, opencode_go: opencodeGo } };
+  }
+
   private async fetchNodeSnapshot(nodeId: string): Promise<ProviderUsageSnapshot> {
     const response = await this.sendProviderUsageCommand(nodeId);
     return parseProviderUsageSnapshot(response.data);
@@ -551,20 +595,20 @@ export class UsageSummaryService {
     );
     const response = await this.bridge.sendPendingCommand({ node, command });
     if (response.success !== true) {
-      throw new Error(stringValue(response.error) || `Provider usage failed for node ${nodeId}`);
+      throw new Error(anyStringOrEmpty(response.error) || `Provider usage failed for node ${nodeId}`);
     }
     return response;
   }
 }
 
-function withLoginSupport(summary: UsageSummaryNode, supported: boolean): UsageSummaryNode {
+function withLoginSupport(summary: UsageSummaryNode, supported: boolean, antigravityEnabled: boolean): UsageSummaryNode {
   const { codex, antigravity } = summary.providers;
   return {
     ...summary,
     providers: {
       ...summary.providers,
       codex: codex === null ? null : { ...codex, login_supported: supported },
-      antigravity: antigravity === null ? null : { ...antigravity, login_supported: supported },
+      antigravity: antigravity === null || !antigravityEnabled ? null : { ...antigravity, login_supported: supported },
     },
   };
 }
@@ -629,7 +673,7 @@ function summarizeProvider(
       mode: limits.mode,
       accounts: limits.accounts,
       pool: limits.pool,
-      fable_pool: limits.fable_pool,
+      scoped_pools: limits.scoped_pools,
     }),
     source: limits.source ?? null,
     sourceKind: limits.sourceKind ?? "unknown",
@@ -655,14 +699,6 @@ function advertisesOpencodeGoUsage(node: NodeConnectionSnapshot): boolean {
     typeof preset === "object" && preset !== null
     && (preset as { usage_provider?: unknown }).usage_provider === "opencode_go",
   );
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function assertPositiveInteger(value: number, label: string): void {

@@ -45,13 +45,13 @@ export const RESTRICTED_ENV_BASE_ALLOWED_KEYS = [
   "CODEX_API_KEY",
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
-  "OPENCODE_CONFIG",
   "SOULSTREAM_AGENT_ID",
   "SOULSTREAM_NODE_ID",
   "SCRATCH_WORKSPACE_DIR",
   "AGENT_COMMON_FILES_DIR",
   "LOG_LEVEL",
   "WSL_DISTRO_NAME",
+  "BASH_DEFAULT_TIMEOUT_MS",
 ] as const;
 
 /** 접두어로 허용하는 이름. 아래 금지 조각이 든 이름은 접두어가 맞아도 뺀다. */

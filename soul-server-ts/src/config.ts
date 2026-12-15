@@ -42,7 +42,6 @@ export const EnvSchema = z
       .default("info"),
     DASH_USER_NAME: z.string().default(""),
     DASH_USER_PORTRAIT: z.string().default(""),
-    GOOGLE_CLIENT_ID: z.string().optional(),
     JWT_SECRET: z.string().optional(),
     /** LLM proxy provider keys. Optional — route mounts only for configured providers. */
     LLM_OPENAI_API_KEY: z.string().optional(),
@@ -55,23 +54,15 @@ export const EnvSchema = z
     CODEX_API_KEY: z.string().optional(),
     /**
      * Codex CLI 실행 파일 절대 경로. optional — 미설정 시 main.ts가 PATH와
-     * 사용자 npm 전역 설치 위치를 탐색하고, 그래도 없으면 SDK 기본 경로에 맡긴다.
+     * 사용자 npm 전역 설치 위치를 탐색하고, 그래도 없으면 PATH의 "codex"를 실행한다.
      */
     CODEX_CLI_PATH: z.string().optional(),
     /** Optional account-authenticated Antigravity CLI pin. Resolved without execution. */
     AGY_CLI_PATH: z.string().optional(),
-    /** Optional OpenCode CLI executable; required only when an OpenCode turn runs. */
-    OPENCODE_CLI_PATH: z.string().min(1).optional(),
-    /**
-     * Codex backend adapter 선택. 설정 기본값은 기존 SDK/exec 경로이며,
-     * eias-linegames 운영 환경은 app-server를 명시 설정해 사용 중이다.
-     */
-    CODEX_ADAPTER_MODE: z.enum(["sdk", "app-server"]).default("sdk"),
+    CODEX_ADAPTER_MODE: z.enum(["app-server"], {
+      error: "CODEX_ADAPTER_MODE accepts only app-server; the Codex SDK transport (sdk) is no longer supported",
+    }).default("app-server"),
     /** Dedicated decision executor; absent Codex isolation config means unavailable. */
-    CARD_DECISION_DOCKER_IMAGE: z.string().regex(/^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$/).optional(),
-    CARD_DECISION_CODEX_BINARY_PATH: z.string().refine(isAbsolute, "Native Codex path must be absolute").optional(),
-    CARD_DECISION_CLAUDE_EXECUTABLE_PATH: z.string().refine(isAbsolute, "Claude executable path must be absolute").optional(),
-    CARD_DECISION_TIMEOUT_MS: z.coerce.number().int().positive().default(300000),
     /** JSON-RPC deadline for ordinary Codex app-server requests. */
     CODEX_APP_SERVER_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive()
       .default(DEFAULT_APP_SERVER_REQUEST_TIMEOUT_MS),
@@ -88,7 +79,7 @@ export const EnvSchema = z
     EVENT_OUTBOX_DIR: z.string().min(1, "EVENT_OUTBOX_DIR required"),
     /**
      * 설정 기본값은 in-process TaskRunnerRuntime이다.
-     * eias-linegames 운영 환경은 session-per-process runner를 명시 설정해 사용 중이다.
+     * 운영 노드는 session-per-process runner를 명시 설정해 쓸 수 있다.
      */
     SOUL_RUNNER_PROCESS_ENABLED: z
       .union([z.literal("true"), z.literal("false")])
@@ -107,13 +98,8 @@ export const EnvSchema = z
     /** Retention window before fully ACKed terminal session state is deleted. */
     SOUL_RUNNER_TERMINAL_RETENTION_MS: z.coerce
       .number().int().positive().default(86_400_000),
-    /**
-     * agent_registry yaml 경로 (Phase B-3).
-     * Haniel cwd `services/soulstream/` 기준 상대 경로 default — `.env.soul-server-ts`
-     * dotenv 로딩과 같은 cwd 협약. 운영에서 변경 시 절대 경로 설정.
-     */
     AGENTS_CONFIG_PATH: z.string().default("config/agents.yaml"),
-    /** Last-known-good DB-owned agent profile overlay. */
+    /** Last-known-good central agent profiles. */
     AGENT_PROFILE_CACHE_PATH: z.string().default(".local/cache/agent-profiles.json"),
     /**
      * Comma-separated node opt-in groups from the repository model catalog.
@@ -121,14 +107,14 @@ export const EnvSchema = z
      * against the first catalogue snapshot at startup.
      */
     MODEL_CATALOG_GROUPS: z.string().default(""),
-    /** Empty retains every existing backend, including legacy OpenCode presets. */
+    /** Empty retains every existing backend. */
     SOULSTREAM_BACKENDS: z.string().default("")
       .refine((value) => value.split(",").every((item) =>
         !item.trim() || ["claude", "codex", "antigravity"].includes(item.trim())),
       "SOULSTREAM_BACKENDS contains an unknown backend")
-      .transform((value): Array<"claude" | "codex" | "antigravity" | "opencode"> =>
+      .transform((value): Array<"claude" | "codex" | "antigravity"> =>
         value.trim() ? value.split(",").map((item) => item.trim()).filter(Boolean) as Array<"claude" | "codex" | "antigravity">
-          : ["claude", "codex", "antigravity", "opencode"]),
+          : ["claude", "codex", "antigravity"]),
     /**
      * 세션 첨부 파일 저장 디렉토리. orch가 WS reverse-proxy로 파일을 전달하면
      * TS 노드는 이 경로 아래에 저장하고 Codex에게 절대경로를 넘긴다.
@@ -146,6 +132,8 @@ export const EnvSchema = z
       .transform((v) => v === "true"),
     /** Optional absolute node-local path; defaults to ~/.claude-accounts when the pool is enabled. */
     CLAUDE_ACCOUNTS_DIR: z.string().optional(),
+    /** Optional absolute home whose .claude holds the pool profiles' shared projects and history; defaults to the OS home. */
+    CLAUDE_SHARED_HOME_DIR: z.string().optional(),
     /**
      * Persistent Query + exactly-once delivery runtime.
      * Enabled cluster-wide by default after the migration/canary hardening
@@ -265,6 +253,8 @@ export const EnvSchema = z
     HANIEL_ORCH_TOKEN_FILE: z.string().optional(),
     /** 볼트 출처: VAULT_TOKEN·VAULT_ADDR이 든 dotenv 파일. HANIEL_ORCH_TOKEN_FILE과 택일. */
     HANIEL_ORCH_VAULT_ENV_FILE: z.string().optional(),
+    HANIEL_ORCH_VAULT_SECRET_PATH: z.string().optional(),
+    HANIEL_ORCH_VAULT_SECRET_KEY: z.string().optional(),
   })
   .superRefine((env, ctx) => {
     const internalMcpPort = env.MCP_INTERNAL_PORT ?? env.PORT + 1;
@@ -325,19 +315,19 @@ export const EnvSchema = z
           "MCP_ALLOWED_HOSTS or MCP_REQUIRE_AUTH required when HOST is non-loopback and MCP_ENABLED",
       });
     }
-    if (env.GOOGLE_CLIENT_ID && !env.JWT_SECRET) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["JWT_SECRET"],
-        message: "JWT_SECRET is required when GOOGLE_CLIENT_ID enables dashboard auth",
-      });
-    }
     if (env.CLAUDE_ACCOUNT_POOL_ENABLED) {
       if (env.CLAUDE_ACCOUNTS_DIR !== undefined && !isAbsolute(env.CLAUDE_ACCOUNTS_DIR)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["CLAUDE_ACCOUNTS_DIR"],
           message: "CLAUDE_ACCOUNTS_DIR must be an absolute path when account pool is enabled",
+        });
+      }
+      if (env.CLAUDE_SHARED_HOME_DIR !== undefined && !isAbsolute(env.CLAUDE_SHARED_HOME_DIR)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["CLAUDE_SHARED_HOME_DIR"],
+          message: "CLAUDE_SHARED_HOME_DIR must be an absolute path when account pool is enabled",
         });
       }
     }

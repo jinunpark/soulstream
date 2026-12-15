@@ -1,78 +1,88 @@
-import { describe, expect, it } from "vitest";
+/** @vitest-environment jsdom */
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { SessionNotice } from "@soulstream/wire-schema/session-feed-contract";
 
-import type { ErrorEvent } from "../shared/types";
-import { formatNotification } from "./useNotification";
+import { useDashboardStore } from "../stores/dashboard-store";
+import { registerBrowserNoticeOpener } from "./browser-notices";
+import { useNotification } from "./useNotification";
 
-describe("formatNotification", () => {
-  it("reports retryable error as reconnect history", () => {
-    const event: ErrorEvent = {
-      type: "error",
-      message: "Reconnecting... 2/2",
-      fatal: false,
-      will_retry: true,
-    };
+class FakeNotification {
+  static permission: NotificationPermission = "granted";
+  static requestPermission = vi.fn(async () => "granted" as NotificationPermission);
+  static instances: FakeNotification[] = [];
+  onclick: ((event: Event) => void) | null = null;
+  close = vi.fn();
+  constructor(public title: string, public options: NotificationOptions) {
+    FakeNotification.instances.push(this);
+  }
+}
 
-    expect(formatNotification(event)).toEqual({
-      title: "⚠️ 자동 재연결 발생",
-      body: "응답 연결이 끊겨 같은 작업에 자동 재연결이 발생했습니다. Reconnecting... 2/2",
-    });
-  });
+const notice: SessionNotice = {
+  id: "session-1:7",
+  sourceEventId: 7,
+  sessionId: "session-1",
+  kind: "terminal",
+  title: "세션 완료",
+  body: "대상 세션이 완료됐습니다.",
+  createdAt: "2026-12-13T00:00:00Z",
+};
 
-  it.each([
-    ["false", false],
-    ["missing", undefined],
-  ])("keeps %s retry flag error notification unchanged", (_label, willRetry) => {
-    const event: ErrorEvent = {
-      type: "error",
-      message: "Something went wrong",
-      ...(willRetry === undefined ? {} : { will_retry: willRetry }),
-    };
+let host: HTMLDivElement;
+let root: Root;
+let focus: ReturnType<typeof vi.fn>;
 
-    expect(formatNotification(event)).toEqual({
-      title: "❌ Session Error",
-      body: "Something went wrong",
-    });
-  });
+function Harness() {
+  useNotification(true);
+  return null;
+}
 
-  it("adds rate-limit details to Codex error alerts only when fields are present", () => {
-    const event: ErrorEvent & { timestamp: number } = {
-      type: "error",
-      fatal: true,
-      will_retry: false,
-      error_code: "codex_usage_limit_exceeded",
-      message: "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Sep 26th, 2026 5:23 PM.",
-      error_info: "usageLimitExceeded",
-      additional_details: null,
-      rate_limit_type: "seven_day",
-      resets_at: "2026-09-26T08:23:50.000Z",
-      timestamp: 1790042511.846,
-    };
+async function showQueuedNotice() {
+  useDashboardStore.setState({ pendingNotifications: [notice] });
+  await act(async () => root.render(createElement(Harness)));
+  expect(FakeNotification.instances).toHaveLength(1);
+}
 
-    const notice = formatNotification(event);
-    expect(notice.body).toContain("주간 한도");
-    expect(notice.body).toContain("해제 시각");
-    expect(notice.body).toContain("이미 해제됨");
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  FakeNotification.instances = [];
+  FakeNotification.permission = "granted";
+  vi.stubGlobal("Notification", FakeNotification);
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+  focus = vi.fn();
+  Object.defineProperty(window, "focus", { configurable: true, value: focus });
+  useDashboardStore.getState().reset();
+  useDashboardStore.setState({ pendingNotifications: [], activeSessionKey: null });
+  window.history.replaceState(null, "", "/");
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
 
-    const withoutRateLimitFields = { ...event };
-    delete withoutRateLimitFields.rate_limit_type;
-    delete withoutRateLimitFields.resets_at;
-    expect(formatNotification(withoutRateLimitFields).body).toBe(event.message);
-  });
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  delete (document as { hidden?: boolean }).hidden;
+  delete (window as { focus?: unknown }).focus;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+});
 
-  it("adds known rate-limit details to terminal error alerts", () => {
-    const event: ErrorEvent = {
-      type: "error",
-      message: "The session stopped at a rate limit.",
-      error_code: "claude_rate_limit_stop_failure",
-      rate_limit_type: "five_hour",
-      resets_at: "2999-09-26T03:12:00.000Z",
-    };
+it("focuses the window and keeps the screen when no screen registered an opener", async () => {
+  await showQueuedNotice();
+  await act(async () => FakeNotification.instances[0].onclick?.({} as Event));
+  expect(focus).toHaveBeenCalledTimes(1);
+  expect(window.location.pathname).toBe("/");
+  expect(useDashboardStore.getState().activeSessionKey).toBeNull();
+});
 
-    const notice = formatNotification(event);
-
-    expect(notice.title).toBe("❌ Session Error");
-    expect(notice.body).toContain("5시간 한도");
-    expect(notice.body).toContain("해제 시각");
-    expect(notice.body).toContain("남음");
-  });
+it("hands the target session to the opener registered by the mounted screen", async () => {
+  const open = vi.fn();
+  const unregister = registerBrowserNoticeOpener(open);
+  await showQueuedNotice();
+  await act(async () => FakeNotification.instances[0].onclick?.({} as Event));
+  expect(open).toHaveBeenCalledWith({ sessionId: "session-1" });
+  expect(focus).toHaveBeenCalledTimes(1);
+  unregister();
 });

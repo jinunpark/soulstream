@@ -1,44 +1,51 @@
 import { useMemo } from 'react';
+import { useTranslation } from 'react-i18next';
 import { StyleSheet, Text, View } from 'react-native';
 import { AppGlassPressable } from '../AppGlassCard';
-import type { SearchScope } from '../../store/searchStore';
+import type { SurfaceRoleName } from '../../theme/surfaceRoles';
+import type { SearchScope } from '../../../../packages/search-contract/src/search_model';
 import { useTokens, type DesignTokens } from '../../theme';
 
-const OPTIONS: Array<{ value: SearchScope; label: string }> = [
-  { value: 'all', label: '전체' },
-  { value: 'sessions', label: '세션' },
-  { value: 'messages', label: '대화내용' },
+const OPTIONS: Array<{ value: SearchScope; labelKey: string }> = [
+  { value: 'all', labelKey: 'cards:all' },
+  { value: 'sessions', labelKey: 'app-sessions:search.sessionsScope' },
+  { value: 'messages', labelKey: 'app-sessions:search.messagesScope' },
 ];
 
 export function SearchScopeSegment({
   value,
   onChange,
+  inactiveSurfaceRole = 'glassSoft',
 }: {
   value: SearchScope;
   onChange(value: SearchScope): void;
+  /** 유리 패널 안에서는 같은 역할의 유리를 겹치지 않도록 낮은 표면을 고른다. */
+  inactiveSurfaceRole?: SurfaceRoleName;
 }) {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t), [t]);
   return (
     <View
       style={styles.container}
       accessibilityRole="tablist"
-      accessibilityLabel="검색 범위"
+      accessibilityLabel={translate('app-sessions:search.scope')}
     >
       {OPTIONS.map((option) => {
         const active = option.value === value;
+        const label = translate(option.labelKey);
         return (
           <AppGlassPressable
             key={option.value}
-            role={active ? 'glassDense' : 'glassSoft'}
+            role={active ? 'glassDense' : inactiveSurfaceRole}
             style={[styles.option, active && styles.active]}
             contentStyle={styles.optionContent}
             accessibilityRole="tab"
-            accessibilityLabel={`${option.label} 검색`}
+            accessibilityLabel={translate('app-sessions:search.searchIn', { label })}
             onPress={() => onChange(option.value)}
           >
             <Text style={[styles.label, active && styles.activeLabel]}>
-              {option.label}
+              {label}
             </Text>
           </AppGlassPressable>
         );

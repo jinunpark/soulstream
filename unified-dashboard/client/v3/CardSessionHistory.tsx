@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useTranslation } from "react-i18next";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useDashboardStore, useSessionMenu, type SessionSummary } from "@seosoyoung/soul-ui";
 import type {CardLinkedSession} from "@seosoyoung/soul-ui/cards/card-types";
 import {useCardSessionPages,projectCardSessionHistory} from "./useCardSessionPages";
@@ -7,6 +8,9 @@ import { SessionRunList } from "./SessionRunList";
 
 export interface CardSessionSelection {source:'automatic'|'user'}
 
+// Chrome holds scroll events back for up to about half a second during key repeat, so rows must already exist when Tab reaches them.
+const KEYBOARD_TAB_PRERENDER_PX = 800;
+
 export function CardSessionHistory({ sessionIds, linkedSessions=[], onOpenSession, assigneeSessionId, initialSessionId }: {
   sessionIds: readonly string[];
   linkedSessions?:readonly CardLinkedSession[];
@@ -14,12 +18,14 @@ export function CardSessionHistory({ sessionIds, linkedSessions=[], onOpenSessio
   initialSessionId?: string | null;
   onOpenSession(session: SessionSummary, selection?:CardSessionSelection): void;
 }) {
+ const {t}=useTranslation();
   const openMenu = useSessionMenu();
   // CardDetailPane keys this history by cardId: one initial choice per card opening.
   const sessionChosen = useRef(false);
   const catalog = useDashboardStore(state => state.catalog);
   const activeSessionId = useDashboardStore(state => state.activeSessionKey);
   const targeted=useCardSessionPages(sessionIds,linkedSessions);
+  const [listHeight, setListHeight] = useState(0);
   const resolved=useMemo(()=>projectCardSessionHistory(sessionIds,linkedSessions,catalog?.sessionList??[],targeted),[sessionIds,linkedSessions,catalog?.sessionList,targeted.sessions,targeted.loading,targeted.hasMore]);
   const tree=resolved.tree;
   const rows=useMemo(()=>{
@@ -36,25 +42,26 @@ export function CardSessionHistory({ sessionIds, linkedSessions=[], onOpenSessio
   },[rows.length,targeted.loading,targeted.hasMore,targeted.error,targeted.loadMore]);
   useEffect(() => {
     if (sessionChosen.current) return;
-    const preferredSessionId = initialSessionId ?? assigneeSessionId;
+    const preferredSessionId = initialSessionId;
     if (!preferredSessionId) return;
     const preferred = resolved.sessions.find(session => session.agentSessionId === preferredSessionId);
     if (!preferred) return;
     sessionChosen.current = true;
     onOpenSession(preferred,{source:'automatic'});
-  }, [assigneeSessionId, initialSessionId, resolved.sessions, onOpenSession]);
+  }, [initialSessionId, resolved.sessions, onOpenSession]);
   const openSession = (session: SessionSummary) => {
     sessionChosen.current = true;
     onOpenSession(session,{source:'user'});
   };
   return <>
-    {sessionIds.length === 0 ? <p className="v3-detail-empty">아직 세션이 없습니다.</p> : null}
+    {sessionIds.length === 0 ? <p className="v3-detail-empty">{t("cards.noSessions")}</p> : null}
     {targeted.error?<p role="alert" className="v3-detail-empty">{targeted.error}</p>:null}
-    <div className="v3-card-session-virtual" data-testid="card-session-virtual" role="region" aria-label="카드 세션 목록">
-     {rows.length > 0 ? <CardSessionVirtualList data={rows} style={{height:"100%"}} className="v3-session-panel-scroll" initialItemCount={1}
-      computeItemKey={(_,row)=>row.node.session.agentSessionId} endReached={loadMore}
+    <div className="v3-card-session-virtual" data-testid="card-session-virtual" role="region" aria-label={t("cards.cardSessions")}
+      style={rows.length ? {blockSize: listHeight || "var(--v3-control-height)"} : undefined}>
+     {rows.length > 0 ? <CardSessionVirtualList data={rows} style={{height:"100%"}} className="v3-session-panel-scroll" initialItemCount={1} minOverscanItemCount={2} increaseViewportBy={KEYBOARD_TAB_PRERENDER_PX}
+      computeItemKey={(_,row)=>row.node.session.agentSessionId} endReached={loadMore} totalListHeightChanged={setListHeight}
       itemContent={(_,row)=>Array.from({length:row.depth}).reduce<import("react").ReactNode>(child=><div className="v3-run-children">{child}</div>,<SessionRunList size="small" tree={[row.node]} activeSessionId={activeSessionId} onOpenSession={openSession} onContextMenu={(session,event)=>openMenu(session.agentSessionId,event)}/>)}/>
-      : null}
+      : targeted.loading ? <div className="v3-chronicle-session-skeleton" role="status" aria-label={t("cards.loading")}/> : null}
     </div>
   </>;
 }

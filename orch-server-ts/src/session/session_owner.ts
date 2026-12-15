@@ -4,8 +4,10 @@ import type { DashboardUserRepository } from "../runtime/live_dashboard_access_p
 export type SessionOwner = { ownerEmail: string; callerInfo: Record<string, unknown> };
 export type SessionOwnerResolver = (sessionId: string) => Promise<SessionOwner | null>;
 export function createSessionOwnerResolver(options: {
+  findOwnerEmail?: (userId: string) => Promise<string | null>;
   getSession(id: string): Promise<Record<string, unknown> | null>;
   findUserByEmail: DashboardUserRepository["findUserByEmail"];
+  resolveOwnerAlias?: (email: string) => Promise<string | null>;
   findExternalAgent(id: string): Promise<{ id: string; ownerEmail: string } | null>;
   findCardExecutionUser?: (sessionId: string) => Promise<string | null>;
 }): SessionOwnerResolver {
@@ -16,6 +18,10 @@ export function createSessionOwnerResolver(options: {
       visited.add(id);
       const session = await options.getSession(id);
       if (!session) return null;
+      if (typeof session.created_by_user_id === "string" && options.findOwnerEmail) {
+        const email = await options.findOwnerEmail(session.created_by_user_id);
+        return email ? {ownerEmail:email,callerInfo:{source:"browser",email}} : null;
+      }
       const metadata = session.metadata;
       const callers = Array.isArray(metadata)
         ? metadata.filter(isRecord).filter(e => e.type === "caller_info").map(e => e.value)
@@ -24,18 +30,20 @@ export function createSessionOwnerResolver(options: {
         if (!isRecord(caller) || typeof caller.email !== "string") continue;
         const email = caller.email.trim().toLowerCase();
         if (!email) continue;
+        const canonicalEmail = await options.resolveOwnerAlias?.(email) ?? email;
         const externalId = caller.external_agent_id ?? (caller.source === "external-llm" ? caller.agent_id : undefined);
         if (externalId !== undefined) {
           if (typeof externalId !== "string") continue;
           const agent = await options.findExternalAgent(externalId);
-          if (!agent || agent.ownerEmail !== email) continue;
+          if (!agent || agent.ownerEmail !== canonicalEmail) continue;
         } else if (!["browser", "soul-app", "slack", "agent", "system"].includes(String(caller.source))) continue;
-        const user = await options.findUserByEmail(email);
+        const user = await options.findUserByEmail(canonicalEmail);
         if (user) return { ownerEmail: user.email, callerInfo: { ...caller, email: user.email } };
       }
       const executionEmail = await options.findCardExecutionUser?.(id);
       if (executionEmail) {
-        const user = await options.findUserByEmail(executionEmail);
+        const canonicalEmail = await options.resolveOwnerAlias?.(executionEmail) ?? executionEmail;
+        const user = await options.findUserByEmail(canonicalEmail);
         if (user) return { ownerEmail: user.email, callerInfo: { source: "browser", email: user.email } };
       }
       for (const relation of [session.caller_session_id, session.predecessor_session_id]) {

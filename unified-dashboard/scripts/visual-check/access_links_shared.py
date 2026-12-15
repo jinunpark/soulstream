@@ -24,7 +24,7 @@ try:
         ctx.route('**/api/auth/config', lambda r: r.fulfill(json={'authEnabled': True, 'devModeEnabled': False}))
         ctx.route('**/api/auth/status', lambda r: r.fulfill(json={'authenticated': True, 'user': {'email': 'qa@example.test', 'name': 'QA', 'isAdmin': True}}))
         ctx.route('**/api/health', lambda r: r.fulfill(json={'healthy': True, 'ready': True, 'draining': False, 'build_id': 'dev'}))
-        ctx.route('**/api/nodes', lambda r: r.fulfill(json={'nodes': [{'nodeId': 'eiaserinnys', 'status': 'connected', 'host': 'localhost', 'port': 3105, 'capabilities': {}, 'connectedAt': 0, 'sessionCount': 1}]}))
+        ctx.route('**/api/nodes', lambda r: r.fulfill(json={'nodes': [{'nodeId': 'node-m', 'status': 'connected', 'host': 'localhost', 'port': 3105, 'capabilities': {}, 'connectedAt': 0, 'sessionCount': 1}]}))
         ctx.route('**/api/nodes/stream', lambda r: r.fulfill(content_type='text/event-stream', body='event: snapshot\ndata: []\n\n'))
         def slow_recurring_fixture(route):
             response = route.fetch()
@@ -45,7 +45,7 @@ try:
                     if attempt == 29: raise
                     time.sleep(1)
         go('')
-        page.get_by_role('button', name='내 에이전트', exact=True).click(timeout=30000)
+        page.get_by_role('button', name='외부 에이전트', exact=True).click(timeout=30000)
         page.get_by_role('button', name='기존 연결 등록').click()
         page.get_by_role('button', name='새 키 발급').click()
         page.get_by_text('새 연결 키', exact=True).wait_for()

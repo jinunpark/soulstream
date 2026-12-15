@@ -3,7 +3,7 @@ import { collectDecisionReads } from './card-decision-evidence.js';
 import { readLimitAutoResumeAt } from '../src/cards/card_limit_auto_resume.js';
 import { claimableCardSessions } from '../src/cards/card_assignee.js';
 import { createFolderContentSqlAdapter } from '../src/board/folder_content_sql.js';
-import type { CardMachineWorld } from './card-machine-world.js';
+import { directorId, type CardMachineWorld } from './card-machine-world.js';
 
 const methods = ['createCard', 'setCardStatus', 'requestCardReview', 'resumeBlockedCardOnHumanInput',
   'askQuestion', 'answerQuestion', 'withdrawQuestion', 'addComment', 'startCardWork',
@@ -50,7 +50,6 @@ export function observeCardDecisions(world: CardMachineWorld) {
         owner,
         decisionReads: await collectDecisionReads(world, p, id, transaction ? sql : undefined),
         claimableSessions: actor.sessionId && before ? await claimableCardSessions(adapter, before.id, actor.sessionId) : [],
-        dispatches: before ? await sql`SELECT * FROM card_orchestration_dispatches WHERE card_id=${before.id} ORDER BY run_id,card_id` : [],
         executionRequests: before ? await sql`SELECT * FROM card_execution_requests WHERE card_id=${before.id} ORDER BY id` : [],
       };
       if (method === 'blockCardForLimit' && owner) evidence.limitAutoResumeAt = await readLimitAutoResumeAt(adapter, owner as any);
@@ -86,7 +85,9 @@ export function normalizeDecisionObservation(r: DecisionObservation) {
   add(r.before?.assignee_session_id, 'previous.session');
   for (const row of [r.before, r.after]) add(row?.id, `card${[...ids.values()].filter(v => v.startsWith('card')).length + 1}`);
   for (const [i, q] of [...r.beforeQuestions, ...r.afterQuestions].entries()) add(q.id, `question${i + 1}`);
-  const command = r.command;
+  const command = r.method === 'resumeVerificationCard'
+    ? { expectedVersion: r.before?.version, generation: null, ...r.command }
+    : r.command;
   const stamp = (value: unknown) => value == null ? null : String(value);
   // Relations are taken only against the same row before the call (card row, or the same question row).
   // Timestamps of other rows are generated independently, so equality with them is timing, not behavior.
@@ -96,11 +97,20 @@ export function normalizeDecisionObservation(r: DecisionObservation) {
     : Object.values(command).some(v => stamp(v) === stamp(value)) ? 'command.time' : base ? 'new.time' : 'time';
   const session = (v: unknown) => v == null ? null : ids.get(String(v)) ?? 'other.session';
   const walk = (v: any, key = '', base: Base = null): any => {
+    if (v === directorId) return 'director'; // The pinned observations predate UUID assignees.
     const previous = base ?? {};
     if (v == null) return v;
     if (key === 'now' && typeof v === 'number') return 'command.clock';
-    if (Array.isArray(v)) return v.map(x => walk(x, key, base));
-    if (typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, value]) => [k, walk(value, k, base)]));
+    if (Array.isArray(v)) return v.map(x => walk(x, key === 'cards' ? 'card' : key, base));
+    if (typeof v === 'object') {
+      // The baseline predates cards.outcome. Migration gives these rows a null outcome.
+      const fields = key === 'card' ? { outcome: null, verification_condition: null, verification_generation: null, ...v } : v;
+      return Object.fromEntries(Object.entries(fields)
+        // Only the known fixture owner or an unowned legacy row can match the old evidence.
+        .filter(([k, value]) => k !== 'created_by_user_id' || (value !== null && value !== directorId))
+        .filter(([k, value]) => k !== 'termination_detail' || value !== null)
+        .map(([k, value]) => [k, walk(value, k, base)]));
+    }
     if (/session_?id$/i.test(key) || key === 'sessionId') return session(v);
     if (/event_?id$/i.test(key) || key === 'eventId' || key === 'baseline_event_id') return v === previous[key] ? 'previous.event' : 'event';
     if (key === 'number' || key === 'card_numbers') return 'card.number';
@@ -120,8 +130,8 @@ export function normalizeDecisionObservation(r: DecisionObservation) {
   const columns = ['status', 'blocked_kind', 'blocked_detail', 'archived', 'assignee_kind', 'assignee_session_id',
     'assignee_agent_id', 'assignee_user_id', 'limit_resume_session_id', 'limit_resume_at', 'wake_at', 'waiting_for',
     'completed_kind', 'completed_session_id', 'completed_user_id', 'completed_event_id', 'completed_at',
-    'queue_position_key', 'status_changed_at', 'version', 'now'];
-  const pick = (row: Record<string, unknown>) => Object.fromEntries(columns.map(k => [k, row[k]]));
+    'queue_position_key', 'status_changed_at', 'version', 'now', 'outcome'];
+  const pick = (row: Record<string, unknown>) => Object.fromEntries(columns.map(k => [k, k === 'outcome' ? (row[k] ?? null) : row[k]]));
   const row = (value: Record<string, unknown> | null) => value === null ? null : walk(pick(value), '', r.before ? pick(r.before) : null);
   const questionKeys = ['id', 'session_id', 'text', 'options', 'answer', 'answered_at', 'answered_by', 'withdrawn_at', 'withdrawn_by_session_id', 'withdrawal_reason'];
   const qs = (value: Record<string, unknown>[]) => value.map(q => walk(Object.fromEntries(questionKeys.map(k => [k, q[k]])), '',

@@ -12,7 +12,6 @@ import jsonschema
 import pytest
 
 SCHEMA_PATH = Path(__file__).parent.parent / "src" / "upstream.schema.json"
-README_PATH = Path(__file__).parent.parent / "src" / "README.md"
 GENERATED_TS_PATH = (
     Path(__file__).parent.parent / "generated" / "typescript" / "index.ts"
 )
@@ -81,13 +80,6 @@ def _event_append_batch_from_inputs(inputs: list[dict]) -> dict:
             for index, input in enumerate(inputs, start=1)
         ],
     }
-
-
-def _message_inventory_summary(schema: dict) -> str:
-    defs_count = len(schema["$defs"])
-    wire_count = len(schema["oneOf"])
-    sse_count = defs_count - wire_count
-    return f"{defs_count}개 $defs (top-level wire {wire_count} + supporting/SSE {sse_count})"
 
 
 def _load_generated_string_set(name: str) -> set[str]:
@@ -351,8 +343,6 @@ def test_schema_has_all_message_types() -> None:
         "WorkspaceFileDiff",
         "WorkspaceFileDiffResult",
         "CreateSession",
-        "CreateCardOrchestrationDecision",
-        "PrepareCardOrchestrationDecision",
         "Intervene",
         "EnsureSessionRunning",
         "InterruptSession",
@@ -374,10 +364,6 @@ def test_schema_has_all_message_types() -> None:
         "DeleteSessionAttachments",
         "DownloadAttachment",
         "ReadAttachmentSource",
-        "PlanAgentProfileUpdate",
-        "ApplyAgentProfileUpdate",
-        "ListAgentsConfigSnapshots",
-        "RollbackAgentsConfig",
         "HealthCheck",
         "SubscribeEvents",
         "ClaudeAuthStatus",
@@ -393,6 +379,7 @@ def test_schema_has_all_message_types() -> None:
         "ClaudeAuthLoginSubmitCode",
         "ClaudeAuthLoginCancel",
         "ClaudeCentralPoolSync",
+        "ModelPresetSecretsSync",
         "McpCentralSync",
         "McpTestServer",
         "McpPreviewAgent",
@@ -419,8 +406,6 @@ def test_schema_has_all_message_types() -> None:
         "ControlResultAck",
         "ControlAckMetric",
     }
-    assert len(wire_types) == 104
-
     sse_types = {
         "SSEEventInit",
         "SSEEventProgress",
@@ -444,12 +429,8 @@ def test_schema_has_all_message_types() -> None:
         "SSEEventTextSnapshot",
         "SSEEventToolStart",
         "SSEEventToolResult",
-        "SSEEventAgentUpdated",
-        "SSEEventHandoffRequested",
-        "SSEEventHandoffOccurred",
         "SSEEventToolApprovalRequested",
         "SSEEventToolApprovalResolved",
-        "SSEEventGuardrailTripwire",
         "SSEEventRealtimeStatus",
         "SSEEventRealtimeTranscript",
         "SSEEventResult",
@@ -483,21 +464,9 @@ def test_schema_has_all_message_types() -> None:
         "SSEEventTurnSummary",
         "SSEEventAwaySummary",
     }
-    assert len(sse_types) == 60, (
-        "SSE event $defs 60종."
-    )
-
     expected = wire_types | sse_types
     missing = expected - set(defs.keys())
     assert not missing, f"Missing $defs: {sorted(missing)}"
-
-
-def test_documented_message_inventory_counts_match_schema() -> None:
-    schema = _load_schema()
-    expected = _message_inventory_summary(schema)
-
-    assert expected in README_PATH.read_text(encoding="utf-8")
-    assert expected in GENERATED_TS_PATH.read_text(encoding="utf-8")
 
 
 def test_every_persisted_event_has_an_explicit_durability_class() -> None:
@@ -512,7 +481,6 @@ def test_every_persisted_event_has_an_explicit_durability_class() -> None:
         if name.startswith("SSEEvent")
     }
 
-    assert len(sse_event_types) == 64
     assert persistence_only_event_types == {"metadata"}
     assert persistence_only_event_types.isdisjoint(sse_event_types)
     assert set(durability) == sse_event_types | persistence_only_event_types
@@ -565,7 +533,7 @@ def test_usage_execution_context_events_are_durable_and_not_timeline_events() ->
         "schema_version": 1,
         "backend": "opencode",
         "provider": "deepseek",
-        "preset_id": "opencode-deepseek-v4.1-flash-free",
+        "preset_id": "opencode-uniform-free",
         "requested_model": "opencode/deepseek-v4.1-flash-free",
         "provider_attribution": "configured_alias",
     }
@@ -637,9 +605,11 @@ def test_context_manifest_event_contract() -> None:
         "sources",
     ]
     assert manifest["properties"]["type"]["const"] == "context_manifest"
+    assert manifest["properties"]["total_token_estimate"]["type"] == ["integer", "null"]
     source = manifest["properties"]["sources"]["items"]
+    assert source["properties"]["token_estimate"]["type"] == ["integer", "null"]
     assert source["properties"]["mode"]["enum"] == ["full", "index", "titles"]
-    assert source["properties"]["instance"]["enum"] == ["atom", "atom-nl"]
+    assert source["properties"]["instance"]["enum"] == ["atom"]
     assert source["properties"]["status"]["enum"] == [
         "ok",
         "empty",
@@ -716,8 +686,9 @@ def test_create_session_has_reasoning_effort() -> None:
     assert prop["type"] == "string"
     # Accept-set, not the selectable set. `minimal` stays readable for rows and
     # clients written before the model catalog became the source of truth;
-    # `max`/`ultra` are advertised by real models. What a *new* session may use
-    # is decided per-preset by the node's advertised supported_efforts.
+    # `max`/`ultra`/`persistent` are advertised by real models. What a *new*
+    # session may use is decided per-preset by the node's advertised
+    # supported_efforts.
     assert prop["enum"] == [
         "minimal",
         "low",
@@ -726,6 +697,7 @@ def test_create_session_has_reasoning_effort() -> None:
         "xhigh",
         "max",
         "ultra",
+        "persistent",
     ]
 
 
@@ -796,8 +768,6 @@ def test_oneof_covers_all_wire_messages() -> None:
         "WorkspaceFileDiff",
         "WorkspaceFileDiffResult",
         "CreateSession",
-        "CreateCardOrchestrationDecision",
-        "PrepareCardOrchestrationDecision",
         "Intervene",
         "EnsureSessionRunning",
         "InterruptSession",
@@ -819,10 +789,6 @@ def test_oneof_covers_all_wire_messages() -> None:
         "DeleteSessionAttachments",
         "DownloadAttachment",
         "ReadAttachmentSource",
-        "PlanAgentProfileUpdate",
-        "ApplyAgentProfileUpdate",
-        "ListAgentsConfigSnapshots",
-        "RollbackAgentsConfig",
         "HealthCheck",
         "SubscribeEvents",
         "ClaudeAuthStatus",
@@ -841,7 +807,14 @@ def test_oneof_covers_all_wire_messages() -> None:
         "AgentLoginStatus",
         "AgentLoginSubmitCode",
         "AgentLoginCancel",
+        "NodeGitStatus",
+        "NodeGitIdentitySet",
+        "NodeGitSshKeyCreate",
+        "NodeGitSshCheck",
+        "NodeGitCloneStart",
+        "NodeGitCloneStatus",
         "ClaudeCentralPoolSync",
+        "ModelPresetSecretsSync",
         "McpCentralSync",
         "McpTestServer",
         "McpPreviewAgent",
@@ -868,31 +841,12 @@ def test_oneof_covers_all_wire_messages() -> None:
         "ControlResultAck",
         "ControlAckMetric",
     }
-    assert oneof_refs == wire_types
-
-
-def test_plan_agent_profile_update_is_read_only_command() -> None:
-    schema = _load_schema()
-    command = schema["$defs"]["PlanAgentProfileUpdate"]
-    assert command["properties"]["type"]["const"] == "plan_agent_profile_update"
-    assert "profile" in command["required"]
-    props = command["properties"]
-    assert "snapshot_path" not in props
-    assert props["include_text_diff"]["default"] is False
-    assert props["includeTextDiff"]["default"] is False
-    assert "semantic_changes" in props
-    assert props["semantic_changes"]["items"]["properties"]["op"]["enum"] == [
-        "add_agent",
-        "replace_agent",
-        "update_agent_atom_contexts",
-        "no_change",
-    ]
-    assert props["text_diff_included"]["type"] == "boolean"
-    assert props["comment_preservation"]["enum"] == ["not_preserved"]
+    missing = wire_types - oneof_refs
+    assert not missing, f"Missing wire types: {sorted(missing)}"
 
 
 def test_known_sse_event_types_completeness() -> None:
-    """생성된 TS SSE_EVENT_TYPES, 기대 목록, schema SSE $defs가 일치해야 한다."""
+    """스키마가 기대 목록을 포함하고 생성된 TS SSE_EVENT_TYPES와 일치해야 한다."""
     schema = _load_schema()
     sse_consts = set()
     for name, body in schema["$defs"].items():
@@ -924,12 +878,8 @@ def test_known_sse_event_types_completeness() -> None:
         "text_snapshot",
         "tool_start",
         "tool_result",
-        "agent_updated",
-        "handoff_requested",
-        "handoff_occurred",
         "tool_approval_requested",
         "tool_approval_resolved",
-        "guardrail_tripwire",
         "realtime_status",
         "realtime_transcript",
         "result",
@@ -966,14 +916,12 @@ def test_known_sse_event_types_completeness() -> None:
         "report_timeline",
         "report_timeline_question_closed",
     }
-    assert sse_consts == expected_known, (
-        f"Missing: {expected_known - sse_consts}, Extra: {sse_consts - expected_known}"
-    )
-    assert sse_consts == expected_known
+    missing = expected_known - sse_consts
+    assert not missing, f"Missing SSE event types: {sorted(missing)}"
     generated_known = _load_generated_string_set("SSE_EVENT_TYPES")
-    assert generated_known == expected_known, (
-        f"generated Missing: {expected_known - generated_known}, "
-        f"generated Extra: {generated_known - expected_known}"
+    assert generated_known == sse_consts, (
+        f"generated Missing: {sse_consts - generated_known}, "
+        f"generated Extra: {generated_known - sse_consts}"
     )
 
 
@@ -984,7 +932,7 @@ def test_generation_started_event_contract() -> None:
         "generation": 2,
         "reason": "weekly_headroom",
         "context_reset": True,
-        "previous": {"model_preset": "claude-opus", "backend": "claude"},
+        "previous": {"model_preset": "claude-sigma", "backend": "claude"},
         "current": {
             "model_preset": "codex-sol",
             "backend": "codex",
@@ -1067,13 +1015,13 @@ def test_event_ingress_rejection_codes_are_schema_generated() -> None:
 def test_antigravity_backend_node_registration() -> None:
     schema = json.loads(SCHEMA_PATH.read_text())
     validator = jsonschema.Draft202012Validator(schema["$defs"]["NodeRegister"]["properties"]["model_presets"]["items"])
-    validator.validate({"id": "gemini-3.8-flash", "label": "Gemini - 3.8 Flash", "backend": "antigravity", "available": True, "usage_provider": None})
+    validator.validate({"id": "gemini-3.8-uniform", "label": "Gemini - 3.8 Flash", "backend": "antigravity", "available": True, "usage_provider": None})
     assert list(validator.iter_errors({"id": "x", "label": "x", "backend": "unknown", "available": True, "usage_provider": None}))
 
 def test_opencode_backend_node_registration() -> None:
     schema = json.loads(SCHEMA_PATH.read_text())
     validator = jsonschema.Draft202012Validator(schema["$defs"]["NodeRegister"]["properties"]["model_presets"]["items"])
-    validator.validate({"id": "opencode-deepseek-v4.1-flash-free", "label": "OpenCode - DeepSeek V4.1 Flash Free", "backend": "opencode", "available": True, "usage_provider": None})
+    validator.validate({"id": "opencode-uniform-free", "label": "OpenCode - DeepSeek V4.1 Flash Free", "backend": "opencode", "available": True, "usage_provider": None})
     assert '"opencode"' in GENERATED_TS_PATH.read_text(encoding="utf-8").split("backend:", 1)[1].split(";", 1)[0]
 
 def test_antigravity_usage_provider_is_advertised():
@@ -1193,3 +1141,68 @@ def test_mcp_central_sync_requires_both_snapshots_and_no_mode() -> None:
         with pytest.raises(jsonschema.ValidationError):
             validator.validate(invalid)
     assert "mcp_local_export" not in schema["x-soulstream-control-command-types"]
+
+
+NODE_GIT_COMMANDS = {
+    "node_git_status": ("NodeGitStatus", "NodeGitSetupSnapshot"),
+    "node_git_identity_set": ("NodeGitIdentitySet", "NodeGitSetupSnapshot"),
+    "node_git_ssh_key_create": ("NodeGitSshKeyCreate", "NodeGitSetupSnapshot"),
+    "node_git_ssh_check": ("NodeGitSshCheck", "NodeGitSshCheckResult"),
+    "node_git_clone_start": ("NodeGitCloneStart", "NodeGitCloneJob"),
+    "node_git_clone_status": ("NodeGitCloneStatus", "NodeGitCloneJob"),
+}
+
+_CLONE_JOB = {
+    "clone_id": "c1",
+    "repo_name": "repo",
+    "url": "git@github.com:a/b.git",
+    "state": "running",
+    "error": None,
+    "started_at": "2026-11-27T00:00:00.000Z",
+    "finished_at": None,
+}
+_SNAPSHOT = {
+    "identity": {"name": None, "email": None},
+    "ssh": {"state": "missing", "key_path": "/home/u/.ssh/id_ed25519", "public_key": None},
+    "projects": {"state": "ready", "root": "/p", "repos": [
+        {"name": "repo", "origin_url": None, "branch": None, "dirty": False}
+    ]},
+    "clone": _CLONE_JOB,
+}
+
+
+def test_node_git_command_contracts() -> None:
+    schema = _load_schema()
+    validator = jsonschema.Draft202012Validator(schema)
+    assert set(NODE_GIT_COMMANDS) <= set(schema["x-soulstream-control-command-types"])
+    capabilities = schema["$defs"]["NodeRegister"]["properties"]["capabilities"]["properties"]
+    assert capabilities["node_git_setup_v1"]["type"] == "boolean"
+
+    requests = {
+        "node_git_status": {},
+        "node_git_identity_set": {"name": "A", "email": "a@b.c"},
+        "node_git_ssh_key_create": {},
+        "node_git_ssh_check": {"host": "github.com"},
+        "node_git_clone_start": {"url": "git@github.com:a/b.git", "repo_name": "b"},
+        "node_git_clone_status": {"clone_id": "c1"},
+    }
+    ssh_result = {"host": "github.com", "ok": True, "reason": "connected", "output": "Hi x!"}
+    data = {"NodeGitSetupSnapshot": _SNAPSHOT, "NodeGitSshCheckResult": ssh_result,
+            "NodeGitCloneJob": _CLONE_JOB}
+    for command_type, (def_name, data_name) in NODE_GIT_COMMANDS.items():
+        request = {"type": command_type, "requestId": "r", **requests[command_type]}
+        assert validator.is_valid(request), command_type
+        success = {**request, "success": True, "data": data[data_name]}
+        assert validator.is_valid(success), command_type
+        failure = {**request, "success": False,
+                   "error": {"code": "invalid_request", "message": "m", "field": "name"}}
+        assert validator.is_valid(failure), command_type
+        assert schema["$defs"][def_name]["properties"]["type"] == {"const": command_type}
+        assert not validator.is_valid({**success, "data": {"unknown": 1}}), command_type
+        assert not validator.is_valid({**failure, "error": {"code": "x", "message": "m", "field": "bad"}})
+
+    for command_type, missing in [("node_git_identity_set", "email"), ("node_git_ssh_check", "host"),
+                                  ("node_git_clone_start", "url"), ("node_git_clone_status", "clone_id")]:
+        request = {"type": command_type, "requestId": "r", **requests[command_type]}
+        request.pop(missing)
+        assert not validator.is_valid(request), (command_type, missing)

@@ -3,7 +3,7 @@
 // ?guidesState=normal(기본) | loading | failure | empty | noreport | nolint | verifying | conflict | bodyfail | overviewslow | overviewfail | noprofiles | verifyfail
 import { assemblyPreview } from "./agent-profile-assembly-fixture";
 import { buildOverview, guideCatalogs, guideReport, guideSkills } from "./guides-fixture";
-import type { OverviewDocument } from "../lib/skill-guides";
+import type { OverviewDocument } from "../../../packages/wire-schema/src/skill_guides";
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
@@ -21,8 +21,6 @@ const BODY_LINES = [
 const bodyFor = (name: string) => `# ${name}\n\n${BODY_LINES.join("\n\n")}\n\n${"견본 문장을 되풀이해 본문을 길게 만든다. ".repeat(60)}`;
 
 let verifyAsked = false;
-
-export function resetGuidesSample(): void { verifyAsked = false; }
 
 export async function guidesSampleRoute(path: string, method: string, init: RequestInit | undefined, state: string): Promise<Response | null> {
   const isGuides = path === "/api/skill-guides" || path.startsWith("/api/skill-guides/");

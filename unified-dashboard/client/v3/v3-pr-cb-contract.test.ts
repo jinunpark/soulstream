@@ -5,11 +5,11 @@ import { describe, expect, it } from "vitest";
 const read = (file: string) => readFileSync(path.resolve(import.meta.dirname, file), "utf8");
 
 describe("PR-CB visual contracts", () => {
-  it("keeps daily headings and task cards inside one responsive column", () => {
-    const view = read("./PlannerViews.tsx");
+  it("keeps card home inside a responsive column", () => {
+    const home = read("./CardHome.tsx");
     const css = read("./v3-planner.css");
 
-    expect(view).toContain('<div className="v3-planner-column v3-planner-column--daily">');
+    expect(home).toContain('className="v3-planner-column v3-planner-column--daily v3-card-home"');
     expect(css).toMatch(/\.v3-planner-scroll > \*\s*\{[\s\S]*max-width:\s*892px;[\s\S]*margin-inline:\s*auto;/);
   });
 
@@ -24,17 +24,15 @@ describe("PR-CB visual contracts", () => {
     const workspace = read("./FolderWorkspace.tsx");
     const sessionColumn = read("./WorkspaceSessionColumn.tsx");
     const sharedHeaders = read("./WorkspacePanelHeaders.tsx");
-    const documentOverlay = read("./FolderDocumentOverlay.tsx");
     const css = read("./v3-folder-workspace.css");
 
     expect(workspace.match(/<SessionPanelHeader\b/g)).toHaveLength(2);
     expect(workspace).not.toContain("function runLabel(");
     expect(sessionColumn).toContain("<SessionPanelHeader session={activeSession}");
     expect(sharedHeaders).toContain('import { sessionPanelTitle } from "./v3-session-panel-model";');
-    expect(sharedHeaders).toContain("sessionPanelTitle(session)");
+    expect(sharedHeaders).toContain("sessionPanelTitle(session, t)");
     expect(sharedHeaders).toContain("<SessionModelPresetBadge session={session}/>");
     expect(workspace).not.toContain("{projectTitle} › {visibleTitle}");
-    expect(documentOverlay).toContain("{projectTitle} › {folderTitle}");
     expect(css).toMatch(/\.v3-chat-session-title\s*\{[\s\S]*align-items:\s*center;[\s\S]*font-size:\s*var\(--font-size-base\);/);
   });
 });

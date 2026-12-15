@@ -3,6 +3,7 @@ import type { ControlCommandType } from "@soulstream/wire-schema";
 import { mapNodeCommandError } from "../http/api_errors.js";
 
 import {
+  PendingNodeCommandRejectedError,
   PendingNodeCommandTimeoutError,
   type NodeCommandResponse,
 } from "../node/pending_commands.js";
@@ -17,6 +18,7 @@ import type {
   InterruptNodeCommandPayload,
   InterveneNodeCommandPayload,
 } from "./session_action_command_payloads.js";
+import type { InterventionVerdict } from "./session_action_command_delivery.js";
 import type { SessionReviewAcknowledgeFallback } from "./session_review_acknowledge_fallback.js";
 
 export type SessionActionCommandDispatchOptions = {
@@ -46,23 +48,15 @@ export async function sendActionCommand<
 
 export type SessionActionResponse = { status: number; body: unknown };
 
-export async function sendInterveneCommand(
-  reply: FastifyReply,
-  options: SessionActionCommandDispatchOptions,
-  payload: InterveneNodeCommandPayload,
-  durableDeliveryId?: string,
-): Promise<FastifyReply> {
-  const result = await executeInterveneCommand(options, payload, durableDeliveryId);
-  return reply.code(result.status).send(result.body);
-}
-
 export async function executeInterveneCommand(
   options: SessionActionCommandDispatchOptions,
   payload: InterveneNodeCommandPayload,
   durableDeliveryId?: string,
+  settleDelivery?: (verdict: InterventionVerdict) => Promise<void>,
 ): Promise<SessionActionResponse> {
   try {
-    const response = await dispatchActionCommand(options, payload);
+    const { deliveryLedgerDeferred, ...response } = await dispatchActionCommand(options, payload);
+    if (deliveryLedgerDeferred === true) await settleDelivery?.({ deferredAck: response });
     if (isAckStatusError(response)) {
       return genericStatusErrorResponse(response);
     }
@@ -70,6 +64,11 @@ export async function executeInterveneCommand(
       ? response
       : { ...response, deliveryId: durableDeliveryId } };
   } catch (error) {
+    if (isResumeRejected(error)) {
+      // 노드가 영구로 거절했다. durable로 접수됐어도 사용자는 다음 턴을 기다릴 필요가 없다.
+      await settleDelivery?.({ resumeRejected: stringField(error.response.message, "Node command failed") });
+      return genericStatusErrorResponse(error.response);
+    }
     if (durableDeliveryId !== undefined) {
       return { status: 200, body: {
         type: "intervene_ack",
@@ -185,12 +184,13 @@ export function invalidRequest(reply: FastifyReply, message: string): FastifyRep
   });
 }
 
-export function sendGenericStatusError(
-  reply: FastifyReply,
-  response: NodeCommandResponse,
-): FastifyReply {
-  const result = genericStatusErrorResponse(response);
-  return reply.code(result.status).send(result.body);
+const RESUME_REJECTED_CODE = "RESUME_REJECTED";
+
+function isResumeRejected(
+  error: unknown,
+): error is PendingNodeCommandRejectedError & { response: NodeCommandResponse } {
+  return error instanceof PendingNodeCommandRejectedError
+    && error.response?.code === RESUME_REJECTED_CODE;
 }
 
 function genericStatusErrorResponse(response: NodeCommandResponse): SessionActionResponse {

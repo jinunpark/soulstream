@@ -1,3 +1,4 @@
+import { dashboardAdmin, dashboardHeaders } from "./helpers/dashboard-member-fixture.js";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
@@ -7,9 +8,9 @@ import {
   type LiveDbSqlResolver,
   type LivePostgresSql,
 } from "../src/index.js";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
 
-const catalog = repositoryModelCatalog();
+const catalog = sampleModelCatalogStore();
 
 type TestWebSocket = {
   send: (data: string) => void;
@@ -46,7 +47,7 @@ describe("production create-session route", () => {
           method: "POST",
           url: "/api/sessions",
           headers: harness.authHeaders,
-          payload: { prompt: "hello", profile: "roselin_codex", container },
+          payload: { prompt: "hello", profile: "agent-q_codex", container },
         });
         expect(response.statusCode).toBe(422);
         expect(response.json()).toMatchObject({ error: { code: "INVALID_REQUEST" } });
@@ -57,19 +58,51 @@ describe("production create-session route", () => {
     }
   });
 
+  it.each([
+    { node: false, token: "system", mode: "off" },
+    { node: true, token: "system", mode: "off" },
+    { node: false, token: "production-service-token", mode: "on" },
+  ] as const)("creates an unbound session with node header $node and switch $mode", async ({ node, token, mode }) => {
+    const harness = await createProductionHarness(mode);
+    try {
+      await connectNode(harness, { nodeId: "node-a", agents: [{ id: "agent-q_codex", backend: "claude" }], supportedBackends: ["claude"] });
+      const service = { ...harness, authHeaders: { authorization: "Bearer " + token, ...(node && { "x-soulstream-node-id": "node-a" }) } };
+      const result = await requestCreateSession(service, { prompt: "hello", folderId: "folder-a", profile: "agent-q_codex", ...(token === "system" && { caller_info: { source: "agent" } }) });
+      expect(result.response.statusCode).toBe(201);
+      expect(result.command).toMatchObject({ caller_info: { source: "system" } });
+    } finally {
+      await closeHarness(harness);
+    }
+  });
+
+  it.each([true, false])("refuses an ownerless service bearer with node header %s", async (node) => {
+    const harness = await createProductionHarness();
+    try {
+      await connectNode(harness, { nodeId: "node-a", agents: [{ id: "agent-q_codex", backend: "claude" }], supportedBackends: ["claude"] });
+      const service = { ...harness, authHeaders: { authorization: "Bearer production-service-token", ...(node && { "x-soulstream-node-id": "node-a" }) } };
+      for (const caller_info of [undefined, { email: dashboardAdmin.email }]) {
+        const result = await requestCreateSession(service, { prompt: "hello", folderId: "folder-a", profile: "agent-q_codex", caller_info });
+        expect(result.response.statusCode).toBe(403);
+        expect(result.command).toBeUndefined();
+      }
+    } finally {
+      await closeHarness(harness);
+    }
+  });
+
   it("generates one immutable agentSessionId before dispatching create_session", async () => {
     const harness = await createProductionHarness();
     try {
       await connectNode(harness, {
         nodeId: "node-a",
-        agents: [{ id: "roselin_codex", backend: "claude" }],
+        agents: [{ id: "agent-q_codex", backend: "claude" }],
         supportedBackends: ["claude"],
       });
 
       const result = await requestCreateSession(harness, {
         prompt: "hello from dashboard",
-        agentId: "roselin_codex",
-        profile: "roselin_codex",
+        agentId: "agent-q_codex",
+        profile: "agent-q_codex",
         folderId: "folder-a",
       });
 
@@ -79,14 +112,12 @@ describe("production create-session route", () => {
       expect(result.command).toMatchObject({
         type: "create_session",
         prompt: "hello from dashboard",
-        profile: "roselin_codex",
+        profile: "agent-q_codex",
         folderId: "folder-a",
         caller_info: {
-          source: "system",
-          agent_node: "",
-          display_name: "Soulstream",
-          user_id: null,
-          avatar_url: "/api/system/portraits/system",
+          source: "browser",
+          display_name: "Dashboard User",
+          user_id: "dashboard@example.com",
         },
       });
       expect(result.command).not.toHaveProperty("agentId");
@@ -106,18 +137,18 @@ describe("production create-session route", () => {
     try {
       await connectNode(harness, {
         nodeId: "a-default-node",
-        agents: [{ id: "seosoyoung", backend: "claude" }],
+        agents: [{ id: "agent-s", backend: "claude" }],
         supportedBackends: ["claude"],
       });
       await connectNode(harness, {
         nodeId: "z-requested-node",
-        agents: [{ id: "seosoyoung", backend: "claude" }],
+        agents: [{ id: "agent-s", backend: "claude" }],
         supportedBackends: ["claude"],
       });
 
       const result = await requestCreateSession(harness, {
         prompt: "route to the requested node",
-        profile: "seosoyoung",
+        profile: "agent-s",
         nodeId: "z-requested-node",
       });
 
@@ -135,23 +166,23 @@ describe("production create-session route", () => {
     const harness = await createProductionHarness();
     try {
       await connectNode(harness, {
-        nodeId: "eias-linegames",
+        nodeId: "node-k",
         agents: [
-          { id: "seosoyoung_codex", backend: "codex" },
-          { id: "writer-seosoyoung-opus", backend: "claude" },
+          { id: "agent-s_codex", backend: "codex" },
+          { id: "writer-agent-s-opus", backend: "claude" },
         ],
         supportedBackends: ["codex", "claude"],
       });
 
       const result = await requestCreateSession(harness, {
         prompt: "start the selected writer",
-        agentId: "writer-seosoyoung-opus",
-        nodeId: "eias-linegames",
+        agentId: "writer-agent-s-opus",
+        nodeId: "node-k",
       });
 
-      expect(result.routedNodeId).toBe("eias-linegames");
+      expect(result.routedNodeId).toBe("node-k");
       expect(result.command).toMatchObject({
-        profile: "writer-seosoyoung-opus",
+        profile: "writer-agent-s-opus",
       });
       expect(result.command).not.toHaveProperty("agentId");
       expect(result.response.statusCode).toBe(201);
@@ -165,23 +196,23 @@ describe("production create-session route", () => {
     try {
       await connectNode(harness, {
         nodeId: "a-codex-node",
-        agents: [{ id: "seosoyoung_codex", backend: "codex" }],
+        agents: [{ id: "agent-s_codex", backend: "codex" }],
         supportedBackends: ["codex"],
       });
       await connectNode(harness, {
         nodeId: "z-writer-node",
-        agents: [{ id: "writer-seosoyoung-opus", backend: "claude" }],
+        agents: [{ id: "writer-agent-s-opus", backend: "claude" }],
         supportedBackends: ["claude"],
       });
 
       const result = await requestCreateSession(harness, {
         prompt: "find the selected writer",
-        agentId: "writer-seosoyoung-opus",
+        agentId: "writer-agent-s-opus",
       });
 
       expect(result.routedNodeId).toBe("z-writer-node");
       expect(result.command).toMatchObject({
-        profile: "writer-seosoyoung-opus",
+        profile: "writer-agent-s-opus",
       });
       expect(result.command).not.toHaveProperty("agentId");
       expect(result.response.statusCode).toBe(201);
@@ -195,13 +226,13 @@ describe("production create-session route", () => {
     try {
       await connectNode(harness, {
         nodeId: "node-a",
-        agents: [{ id: "seosoyoung", backend: "claude" }],
+        agents: [{ id: "agent-s", backend: "claude" }],
         supportedBackends: ["claude"],
       });
 
       const result = await requestCreateSession(harness, {
         prompt: "missing target",
-        profile: "seosoyoung",
+        profile: "agent-s",
         nodeId: "ghost-node",
       });
 
@@ -226,7 +257,7 @@ describe("production create-session route", () => {
 
       const result = await requestCreateSession(harness, {
         prompt: "missing profile",
-        profile: "seosoyoung",
+        profile: "agent-s",
         nodeId: "node-a",
       });
 
@@ -236,7 +267,7 @@ describe("production create-session route", () => {
         error: {
           code: "PROFILE_NOT_FOUND",
           nodeId: "node-a",
-          profile: "seosoyoung",
+          profile: "agent-s",
         },
       });
     } finally {
@@ -249,18 +280,18 @@ describe("production create-session route", () => {
     try {
       await connectNode(harness, {
         nodeId: "a-compatible-node",
-        agents: [{ id: "seosoyoung", backend: "codex" }],
+        agents: [{ id: "agent-s", backend: "codex" }],
         supportedBackends: ["codex"],
       });
       await connectNode(harness, {
         nodeId: "z-incompatible-node",
-        agents: [{ id: "seosoyoung", backend: "codex" }],
+        agents: [{ id: "agent-s", backend: "codex" }],
         supportedBackends: ["claude"],
       });
 
       const result = await requestCreateSession(harness, {
         prompt: "reject incompatible target",
-        profile: "seosoyoung",
+        profile: "agent-s",
         nodeId: "z-incompatible-node",
       });
 
@@ -282,12 +313,12 @@ describe("production create-session route", () => {
     try {
       const busyNode = await connectNode(harness, {
         nodeId: "a-busy-node",
-        agents: [{ id: "seosoyoung", backend: "claude" }],
+        agents: [{ id: "agent-s", backend: "claude" }],
         supportedBackends: ["claude"],
       });
       await connectNode(harness, {
         nodeId: "z-idle-node",
-        agents: [{ id: "seosoyoung", backend: "claude" }],
+        agents: [{ id: "agent-s", backend: "claude" }],
         supportedBackends: ["claude"],
       });
       busyNode.ws.send(JSON.stringify({
@@ -299,7 +330,7 @@ describe("production create-session route", () => {
 
       const result = await requestCreateSession(harness, {
         prompt: "choose the idle node",
-        profile: "seosoyoung",
+        profile: "agent-s",
       });
 
       expect(result.routedNodeId).toBe("z-idle-node");
@@ -334,9 +365,10 @@ describe("production create-session route", () => {
   });
 });
 
-async function createProductionHarness() {
+async function createProductionHarness(mode: "on" | "off" = "off") {
   const sql = Object.assign(
-    vi.fn(async () => []),
+    vi.fn(async (strings: TemplateStringsArray) => strings.join(" ").includes("FROM users") ? [dashboardAdmin] : strings.join(" ").includes("FROM system_settings") && strings.join(" ").includes("model_catalog")
+      ? [{ value: catalog.snapshot(), version: 1 }] : []),
     {
       listen: vi.fn(),
       json: (value: unknown) => value,
@@ -349,17 +381,15 @@ async function createProductionHarness() {
     close: vi.fn(async () => undefined),
   };
   const application = await createLiveProductionApplication(
-    loadOrchServerEnvironment(minimalEnvironment()),
+    loadOrchServerEnvironment({ ...minimalEnvironment(), LEGACY_SERVICE_ACCESS: mode, SYSTEM_BEARER_TOKEN: "system" }),
     { warn: vi.fn() },
-    { modelCatalog: catalog,
+    {
     sqlResolver },
   );
   await application.app.ready();
   return {
     application,
-    authHeaders: {
-      authorization: "Bearer production-service-token",
-    },
+    authHeaders: await dashboardHeaders(minimalEnvironment()) as Record<string, string>,
     nodes: [] as RegisteredTestNode[],
   };
 }
@@ -376,7 +406,7 @@ async function connectNode(
 ): Promise<RegisteredTestNode> {
   const ws = await (
     harness.application.app as typeof harness.application.app & WebSocketInjectableApp
-  ).injectWS("/ws/node", { headers: harness.authHeaders });
+  ).injectWS("/ws/node", { headers: { authorization: "Bearer production-service-token" } });
   const node = { nodeId: registration.nodeId, ws };
   harness.nodes.push(node);
   ws.send(JSON.stringify({
@@ -510,11 +540,12 @@ function minimalEnvironment(): Record<string, string> {
     HOST: "127.0.0.1",
     SOULSTREAM_PUBLIC_URL: "https://dashboard.example.test",
     DATABASE_URL: "postgres://unused@localhost/unused",
+    LEGACY_SERVICE_ACCESS: "off",
     ENVIRONMENT: "production",
     DASHBOARD_DIR: fileURLToPath(new URL("./fixtures/dashboard-build", import.meta.url)),
     CORS_ALLOWED_ORIGINS: "http://127.0.0.1",
     AUTH_BEARER_TOKEN: "production-service-token",
-    GOOGLE_CLIENT_ID: "dashboard-google-client",
+    DASHBOARD_ADMIN_PASSWORD: "test-password",
     JWT_SECRET: "production-jwt-secret",
     CLAUDE_OAUTH_CLIENT_ID: "test-client",
     CLAUDE_OAUTH_CALLBACK_URL: "http://127.0.0.1/claude/callback",

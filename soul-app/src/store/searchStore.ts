@@ -2,46 +2,54 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import * as SecureStore from 'expo-secure-store';
 import { subscribeAuthScope } from '../lib/auth-scope';
+import {
+  isRestoringSearchDeskFocus,
+  rememberSearchDeskFocus,
+} from '../lib/searchDeskFocus';
 import { withDiagnosticStateStorage } from './diagnosticStateStorage';
+import {
+  DEFAULT_SEARCH_FILTERS,
+  rememberRecentQuery,
+  rememberRecentSession,
+  removeRecentQuery,
+  type SearchFilters,
+  type SearchScope,
+} from '../../../packages/search-contract/src/search_model';
+import {
+  isSearchEventCategory,
+  type SearchEventCategory,
+} from '../../../packages/search-contract/src/search_core';
+import {
+  reconcileSearchResults,
+  type SearchResultContext,
+} from '../../../packages/search-contract/src/search_result_context';
+import type { SessionSearchRow } from '../../../packages/search-contract/src/session_search_rows';
 import { isRecord } from '../../../packages/wire-schema/src/json_record';
 
-export type SearchScope = 'all' | 'sessions' | 'messages';
-export type SearchPeriod = 'today' | '7d' | '30d' | 'all';
-export type HumanSearchEventCategory =
-  | 'messages'
-  | 'responses'
-  | 'thinking';
+const SEARCH_STORE_VERSION = 2;
 
-export interface SearchFilters {
-  folderId: string | null;
-  nodeId: string | null;
-  statuses: string[];
-  backends: string[];
-  period: SearchPeriod;
-  eventCategories: HumanSearchEventCategory[];
-  includeTurnSummaries: boolean;
-  includeHighlight: boolean;
-  includeStory: boolean;
+/** 검색 결과에서 대화로 들어올 때의 도착 정보. 앱을 다시 열어도 남기지 않는다. */
+export interface SearchArrival {
+  sessionId: string;
+  eventId: number | null;
+  eventType: string;
+  query: string;
+  requestId: number;
 }
 
-export const DEFAULT_SEARCH_FILTERS: SearchFilters = {
-  folderId: null,
-  nodeId: null,
-  statuses: [],
-  backends: [],
-  period: 'all',
-  eventCategories: ['messages', 'responses'],
-  includeTurnSummaries: false,
-  includeHighlight: false,
-  includeStory: false,
-};
+/** 검색 결과를 눌러 대화에 들어온 뒤, 그 검색의 결과 목록 위에서 움직이는 상태. 저장하지 않는다. */
+export interface SearchExploration {
+  query: string;
+  flowId: string | null;
+  context: SearchResultContext;
+}
 
-const SEARCH_STORE_VERSION = 2;
-const HUMAN_SEARCH_EVENT_CATEGORIES = [
-  'messages',
-  'responses',
-  'thinking',
-] as const satisfies readonly HumanSearchEventCategory[];
+/** 검색대 오른쪽 칸에 열린 대화. 회전해도 남도록 저장소에 둔다. */
+export interface SearchConversation {
+  sessionId: string;
+  focusEventId: number | null;
+  storyOpenRequestId: number | null;
+}
 
 interface SearchState {
   query: string;
@@ -52,21 +60,41 @@ interface SearchState {
   tabletActive: boolean;
   focusRequestId: number;
   activationRequestId: number;
-  selectedResultIndex: number;
-  resultCount: number;
+  selectedRowSessionId: string | null;
+  expandedRowSessionIds: string[];
+  resultSessionIds: string[];
+  scrollSelectionRequestId: number;
+  arrival: SearchArrival | null;
+  arrivalRequestId: number;
+  searchExploration: SearchExploration | null;
+  conversation: SearchConversation | null;
+  searchInputFocused: boolean;
+  filterModalOpen: boolean;
   setQuery(query: string): void;
   setScope(scope: SearchScope): void;
   setFilters(filters: Partial<SearchFilters>): void;
   resetFilters(): void;
   rememberQuery(query: string): void;
+  removeRecentQuery(query: string): void;
   clearRecentQueries(): void;
   rememberSession(sessionId: string): void;
   openTabletSearch(): void;
   closeTabletSearch(): void;
   requestSearchFocus(): void;
   requestActivateSelection(): void;
-  setSelectedResultIndex(index: number): void;
-  setResultCount(count: number): void;
+  selectRowSession(sessionId: string | null): void;
+  requestSelectionScroll(): void;
+  toggleRowSessionExpanded(sessionId: string): void;
+  setResultSessionIds(sessionIds: string[]): void;
+  startSearchExploration(exploration: SearchExploration): void;
+  reconcileSearchExploration(rows: readonly SessionSearchRow[]): void;
+  endSearchExploration(): void;
+  setArrival(arrival: Omit<SearchArrival, 'requestId'>): void;
+  clearArrival(sessionId?: string): void;
+  openSearchConversation(conversation: SearchConversation): void;
+  closeSearchConversation(): void;
+  setSearchInputFocused(focused: boolean): void;
+  setSearchFilterModalOpen(open: boolean): void;
   reset(): void;
 }
 
@@ -81,8 +109,16 @@ const runtimeInitial = {
   tabletActive: false,
   focusRequestId: 0,
   activationRequestId: 0,
-  selectedResultIndex: 0,
-  resultCount: 0,
+  selectedRowSessionId: null as string | null,
+  expandedRowSessionIds: [] as string[],
+  resultSessionIds: [] as string[],
+  scrollSelectionRequestId: 0,
+  arrival: null as SearchArrival | null,
+  arrivalRequestId: 0,
+  searchExploration: null as SearchExploration | null,
+  conversation: null as SearchConversation | null,
+  searchInputFocused: false,
+  filterModalOpen: false,
 };
 
 export function migrateSearchPersistedState(
@@ -97,7 +133,7 @@ export function migrateSearchPersistedState(
     filters: {
       ...DEFAULT_SEARCH_FILTERS,
       ...persistedFilters,
-      eventCategories: normalizeHumanSearchEventCategories(
+      eventCategories: normalizePersistedSearchEventCategories(
         persistedFilters.eventCategories,
       ),
       includeTurnSummaries: persistedFilters.includeTurnSummaries === true,
@@ -109,48 +145,120 @@ export function migrateSearchPersistedState(
 
 export const useSearchStore = create<SearchState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       ...runtimeInitial,
       scope: 'all',
       filters: { ...DEFAULT_SEARCH_FILTERS },
       recentQueries: [],
       recentSessionIds: [],
-      setQuery: (query) => set({ query, selectedResultIndex: 0 }),
-      setScope: (scope) => set({ scope, selectedResultIndex: 0 }),
+      setQuery: (query) => set({
+        query,
+        selectedRowSessionId: null,
+        expandedRowSessionIds: [],
+        conversation: null,
+        arrival: null,
+      }),
+      setScope: (scope) => set({
+        scope,
+        selectedRowSessionId: null,
+        expandedRowSessionIds: [],
+        conversation: null,
+        arrival: null,
+      }),
       setFilters: (filters) => set((state) => ({
         filters: { ...state.filters, ...filters },
-        selectedResultIndex: 0,
+        selectedRowSessionId: null,
+        expandedRowSessionIds: [],
+        conversation: null,
+        arrival: null,
       })),
       resetFilters: () => set({
         filters: { ...DEFAULT_SEARCH_FILTERS },
-        selectedResultIndex: 0,
+        selectedRowSessionId: null,
+        expandedRowSessionIds: [],
+        conversation: null,
+        arrival: null,
       }),
-      rememberQuery: (query) => set((state) => {
-        const normalized = query.trim();
-        if (!normalized) return state;
-        return {
-          recentQueries: moveToFront(state.recentQueries, normalized, 8),
-        };
-      }),
+      rememberQuery: (query) => set((state) => ({
+        recentQueries: rememberRecentQuery(state.recentQueries, query),
+      })),
+      removeRecentQuery: (query) => set((state) => ({
+        recentQueries: removeRecentQuery(state.recentQueries, query),
+      })),
       clearRecentQueries: () => set({ recentQueries: [] }),
       rememberSession: (sessionId) => set((state) => ({
-        recentSessionIds: moveToFront(state.recentSessionIds, sessionId, 5),
+        recentSessionIds: rememberRecentSession(state.recentSessionIds, sessionId),
       })),
-      openTabletSearch: () => set({ tabletActive: true }),
+      openTabletSearch: () => {
+        if (isRestoringSearchDeskFocus()) return;
+        if (!get().tabletActive) rememberSearchDeskFocus();
+        set({ tabletActive: true });
+      },
       closeTabletSearch: () => set({
         tabletActive: false,
         query: '',
-        selectedResultIndex: 0,
+        selectedRowSessionId: null,
+        expandedRowSessionIds: [],
+        conversation: null,
+        arrival: null,
+        searchInputFocused: false,
+        filterModalOpen: false,
       }),
-      requestSearchFocus: () => set((state) => ({
-        tabletActive: true,
-        focusRequestId: state.focusRequestId + 1,
-      })),
+      requestSearchFocus: () => {
+        if (!get().tabletActive) rememberSearchDeskFocus();
+        set((state) => ({
+          tabletActive: true,
+          focusRequestId: state.focusRequestId + 1,
+        }));
+      },
       requestActivateSelection: () => set((state) => ({
         activationRequestId: state.activationRequestId + 1,
       })),
-      setSelectedResultIndex: (selectedResultIndex) => set({ selectedResultIndex }),
-      setResultCount: (resultCount) => set({ resultCount }),
+      selectRowSession: (selectedRowSessionId) => set((state) => (
+        selectedRowSessionId === null
+          || state.conversation?.sessionId === selectedRowSessionId
+          ? { selectedRowSessionId }
+          : { selectedRowSessionId, conversation: null, arrival: null }
+      )),
+      requestSelectionScroll: () => set((state) => ({
+        scrollSelectionRequestId: state.scrollSelectionRequestId + 1,
+      })),
+      toggleRowSessionExpanded: (sessionId) => set((state) => ({
+        expandedRowSessionIds: state.expandedRowSessionIds.includes(sessionId)
+          ? state.expandedRowSessionIds.filter((id) => id !== sessionId)
+          : [...state.expandedRowSessionIds, sessionId],
+      })),
+      setResultSessionIds: (resultSessionIds) => set({ resultSessionIds }),
+      startSearchExploration: (searchExploration) => set({ searchExploration }),
+      reconcileSearchExploration: (rows) => set((state) => {
+        const exploration = state.searchExploration;
+        if (exploration === null) return state;
+        const currentSessionId =
+          exploration.context.rows[exploration.context.rowIndex]?.session_id;
+        if (!rows.some((row) => row.session_id === currentSessionId)) {
+          return state;
+        }
+        return {
+          searchExploration: {
+            ...exploration,
+            context: reconcileSearchResults(exploration.context, rows),
+          },
+        };
+      }),
+      endSearchExploration: () => set({ searchExploration: null }),
+      setArrival: (arrival) => set((state) => ({
+        arrival: { ...arrival, requestId: state.arrivalRequestId + 1 },
+        arrivalRequestId: state.arrivalRequestId + 1,
+      })),
+      clearArrival: (sessionId) => set((state) => (
+        sessionId !== undefined && state.arrival?.sessionId !== sessionId
+          ? state
+          : { arrival: null }
+      )),
+      openSearchConversation: (conversation) => set({ conversation }),
+      closeSearchConversation: () => set({ conversation: null, arrival: null }),
+      setSearchInputFocused: (searchInputFocused) => set({ searchInputFocused }),
+      setSearchFilterModalOpen: (filterModalOpen) => set({ filterModalOpen }),
       reset: () => set({
         ...runtimeInitial,
         scope: 'all',
@@ -179,24 +287,25 @@ subscribeAuthScope(() => {
   useSearchStore.setState({
     query: '',
     tabletActive: false,
-    selectedResultIndex: 0,
+    selectedRowSessionId: null,
+    expandedRowSessionIds: [],
+    arrival: null,
+    searchExploration: null,
+    conversation: null,
+    searchInputFocused: false,
+    filterModalOpen: false,
   });
 });
 
-function moveToFront(values: string[], value: string, limit: number): string[] {
-  return [value, ...values.filter((item) => item !== value)].slice(0, limit);
-}
-
-function normalizeHumanSearchEventCategories(
+function normalizePersistedSearchEventCategories(
   value: unknown,
-): HumanSearchEventCategory[] {
+): SearchEventCategory[] {
   if (!Array.isArray(value)) {
     return [...DEFAULT_SEARCH_FILTERS.eventCategories];
   }
   const categories = value.filter(
-    (item): item is HumanSearchEventCategory =>
-      typeof item === 'string'
-      && HUMAN_SEARCH_EVENT_CATEGORIES.includes(item as HumanSearchEventCategory),
+    (item): item is SearchEventCategory =>
+      typeof item === 'string' && isSearchEventCategory(item),
   );
   const uniqueCategories = [...new Set(categories)];
   return uniqueCategories.length > 0

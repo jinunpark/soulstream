@@ -1,20 +1,23 @@
+import { translate } from '../../i18n/appI18n';
 import { ActionSheetIOS, Alert, Platform } from 'react-native';
 import type { PlannerContextMenuAction } from '../../lib/planner-context-menu-model';
 
 export function showAppContextMenu(
   actions: readonly PlannerContextMenuAction[],
   title?: string,
+  anchor?: number,
 ) {
   if (Platform.OS === 'ios') {
     const options = [
       ...actions.map((action) => action.disabled && action.disabledReason
         ? `${action.label} — ${action.disabledReason}`
         : action.label),
-      '취소',
+      translate('ui:common.cancel'),
     ];
     const cancelButtonIndex = options.length - 1;
     ActionSheetIOS.showActionSheetWithOptions({
       title,
+      ...(anchor === undefined ? {} : { anchor }),
       options,
       cancelButtonIndex,
       destructiveButtonIndex: actions
@@ -30,17 +33,17 @@ export function showAppContextMenu(
     return;
   }
 
-  Alert.alert(title ?? '메뉴', undefined, [
+  Alert.alert(title ?? translate('app-shell:appContextMenu.menu'), undefined, [
     ...actions.map((action) => ({
       text: action.disabled && action.disabledReason
         ? `${action.label} — ${action.disabledReason}`
         : action.label,
       style: action.destructive ? 'destructive' as const : 'default' as const,
       onPress: action.disabled
-        ? () => Alert.alert(action.disabledReason ?? '현재 실행할 수 없습니다.')
+        ? () => Alert.alert(action.disabledReason ?? translate('app-shell:appContextMenu.thisActionIsUnavailable'))
         : () => { void action.onSelect(); },
     })),
-    { text: '취소', style: 'cancel' as const },
+    { text: translate('ui:common.cancel'), style: 'cancel' as const },
   ]);
 }
 

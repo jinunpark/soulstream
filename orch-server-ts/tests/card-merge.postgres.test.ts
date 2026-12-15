@@ -115,7 +115,7 @@ describe("merge_cards", () => {
       const source = (await cards.getCard(sourceId))!.card;
       expect(source.status).toBe("cancelled");
       expect(source.queue_position_key).toBeNull();
-      expect(source.now).toMatchObject({ text: `#${numbers.get(targetId)} 카드에 합쳐 닫았습니다`, turn: "outside", sessionId: "pas" });
+      expect(source.now).toMatchObject({ text: `#${numbers.get(targetId)} 카드에 합쳐 닫았습니다`, turn: "outside", sessionId: "pas", system: { code: "merged", params: { cardLabel: `#${numbers.get(targetId)}` } } });
       expect((await notes(sourceId)).map(row => row.body)).toContain(
         `이 카드는 #${numbers.get(targetId)} 「합칠 대상」에 합쳐 닫았다`);
     }
@@ -132,7 +132,7 @@ describe("merge_cards", () => {
     const source1Id = source1.operation.target_id;
     await seedComment(source1Id, { authorKind: "user", kind: "comment", body: "남아야 하는 의견" });
     const ineligible = await cards.createCard({ ...actor, folderId: "merge-b", title: "사람 담당 원천", request: "원천",
-      assignee: { kind: "human", userId: "director" }, idempotencyKey: key("source2") });
+      assignee: { kind: "human", userId: (await h.sql`SELECT id FROM users WHERE is_admin LIMIT 1`)[0]!.id }, idempotencyKey: key("source2") });
     const ineligibleId = ineligible.operation.target_id;
     const snapshot = async () => ({
       target: (await cards.getCard(targetId))!.card,

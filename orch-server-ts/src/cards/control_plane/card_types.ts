@@ -1,4 +1,4 @@
-import type { CardAssigneeKind, FolderStatus, FolderOperationActorKind, FolderCompletionKind } from "@soulstream/mcp-contract";
+import type { CardVerificationCondition, CardAssigneeKind, FolderStatus, FolderOperationActorKind, FolderCompletionKind } from "@soulstream/mcp-contract";
 import type { CardAttachment } from "@soulstream/wire-schema/card-attachments";
 import type {
   FolderContentQuerySql,
@@ -12,11 +12,7 @@ export type SqlClient = RepositorySql & {
 import type { CardStatus } from "@soulstream/wire-schema";
 import type { CardColor } from "@soulstream/wire-schema/card-colors";
 import type { CardItem, CardNow } from "../card_item_rules.js";
-
-/** PAS 판에 장을 남기지 않는 상태. 보류는 끝나지 않았지만 사용자가 내린 카드다. */
-export function isCardOffBoard(status: CardStatus): boolean {
-  return status === "done" || status === "cancelled" || status === "on_hold";
-}
+import type { CardDependency } from "../card_dependencies.js";
 
 export type FolderOperationTargetKind = "folder" | "section" | "card";
 
@@ -49,6 +45,7 @@ export interface FolderRow extends Record<string, unknown> {
 }
 
 export interface CardRow extends CardAssigneeFields {
+  outcome?: string | null;
   id: string;
   number: number | null;
   color: CardColor;
@@ -58,18 +55,23 @@ export interface CardRow extends CardAssigneeFields {
   request: string;
   attachments: CardAttachment[];
   items: CardItem[];
+  close_when: "review" | "machine";
   now: CardNow | null;
   queue_position_key: string | null;
   brief: string;
   blocked_kind: "limit" | "question" | "no_report" | null;
   blocked_detail: string | null;
   wake_at: Date | null;
+  verification_condition?: CardVerificationCondition | null;
+  verification_generation?: string | null;
   waiting_for: string | null;
   limit_resume_session_id: string | null;
   limit_resume_at: Date | null;
+  snoozed_until: Date | null;
   node_id: string | null;
   model_preset: string | null;
   status: CardStatus;
+  dependsOn?: CardDependency[];
   archived: boolean;
   version: number;
   created_session_id: string | null;
@@ -83,6 +85,7 @@ export interface CardRow extends CardAssigneeFields {
   completed_at: Date | null;
   created_at: Date;
   updated_at: Date;
+  status_changed_at?: Date;
 }
 
 export interface FolderOperationRow extends Record<string, unknown> {
@@ -126,8 +129,6 @@ export interface CardMutationSnapshot {
   folder: FolderRow;
   card: ProjectedCard | null;
 }
-
-export type FolderListRow = FolderRow;
 
 export interface FolderActorParams {
   actorKind?: FolderOperationActorKind;

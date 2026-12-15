@@ -24,17 +24,13 @@ export interface DashboardHttpAuthInput {
 
 export interface DashboardAuthModeEnv {
   readonly ENVIRONMENT: "development" | "production";
-  readonly GOOGLE_CLIENT_ID?: string | undefined;
   readonly JWT_SECRET?: string | undefined;
 }
 
 /**
- * Dashboard cookie auth is on when Google login is configured, or outside
- * development when JWT_SECRET is set (password and Tailscale installs share
- * the orchestrator's HS256 cookie but have no GOOGLE_CLIENT_ID).
+ * Dashboard cookie auth is on outside development when JWT_SECRET is set.
  */
 export function resolveDashboardAuthEnabled(env: DashboardAuthModeEnv): boolean {
-  if (env.GOOGLE_CLIENT_ID) return true;
   return env.ENVIRONMENT !== "development" && Boolean(env.JWT_SECRET);
 }
 
@@ -132,4 +128,11 @@ function base64UrlEncode(value: Buffer): string {
     .replace(/=/g, "")
     .replace(/\+/g, "-")
     .replace(/\//g, "_");
+}
+
+export function requireCatalogBearer({ requestHeaders, config }: DashboardHttpAuthInput): void {
+  const token = firstHeaderValue(requestHeaders.authorization)?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token || !config.authBearerToken || !constantTimeStringEqual(token, config.authBearerToken)) {
+    throw new Error("Service bearer required");
+  }
 }

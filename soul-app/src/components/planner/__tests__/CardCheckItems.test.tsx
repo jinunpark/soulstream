@@ -1,5 +1,4 @@
 import { act, fireEvent, render, waitFor, renderHook } from '@testing-library/react-native';
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 import type { CardCheckItem } from '../../../api/cardTypes';
 import { summarizeCardItems } from '../../../lib/card-check-item-summary';
 import { CardCheckItems as CardCheckItemsComponent } from '../CardCheckItems';
@@ -26,6 +25,9 @@ afterEach(() => {
 jest.mock('../../../lib/attachment-image-size', () => ({
   getAttachmentImageSize: jest.fn(() => new Promise(() => {})),
 }));
+jest.mock('react-native-enriched-markdown', () => ({
+  EnrichedMarkdownText: (props: any) => require('react').createElement(require('react-native').Text, props, props.markdown),
+}));
 
 function item(id: number, display: CardCheckItem['display'], overrides: Partial<CardCheckItem> = {}): CardCheckItem {
   const state = display === 'doing' ? 'doing' : display === 'dropped' ? 'dropped' : display === 'reported' || display === 'changed' ? 'done' : 'todo';
@@ -34,6 +36,14 @@ function item(id: number, display: CardCheckItem['display'], overrides: Partial<
     fixOpen: display === 'fix' ? 2 : 0, reopened: display === 'changed' ? '다시 확인한 이유' : null,
     from: null, createdAt: '', reportedAt: null, display, ...overrides };
 }
+
+test('결과와 바뀐 이유는 한국어 낱말 단위로 줄을 바꾼다', () => {
+  const screen = render(<CardCheckItems items={[item(1, 'changed')]}
+    pendingConfirmations={{}} initiallyConfirmedIds={[]} newlyConfirmedIds={[]}
+    onConfirm={jest.fn()} onSetTarget={jest.fn()} onRecentConfirmation={jest.fn()} paneWidth={375} />);
+  expect(screen.getByText('확인할 결과').props.lineBreakStrategyIOS).toBe('hangul-word');
+  expect(screen.getByText('다시 확인한 이유').props.lineBreakStrategyIOS).toBe('hangul-word');
+});
 
 test('서버 display 일곱 값을 그대로 표시하고 확인·고칠 점 조작을 항목에 연결한다', async () => {
   const onConfirm = jest.fn().mockResolvedValue(true);
@@ -56,7 +66,8 @@ test('서버 display 일곱 값을 그대로 표시하고 확인·고칠 점 조
   fireEvent.press(screen.getByLabelText('1 항목 1 확인'));
   expect(onConfirm).toHaveBeenCalledWith(1, true);
   fireEvent.press(screen.getByLabelText('4 항목 4 고칠 점 남기기'));
-  expect(onSetTarget).toHaveBeenCalledWith(expect.objectContaining({ id: 4 }));
+  // 두 번째 인자는 입력창을 닫은 뒤 초점을 돌려놓을 「고칠 점 남기기」 단추다.
+  expect(onSetTarget).toHaveBeenCalledWith(expect.objectContaining({ id: 4 }), expect.anything());
 });
 
 test('확인 항목의 상태 기호와 근거 기호는 Ionicons로 렌더링한다', () => {
@@ -254,9 +265,39 @@ test('URL-only legacy HTML evidence resolves metadata then reads the document bo
   expect(fetch).toHaveBeenCalledWith(
     'https://chat.test/api/attachments/files?nodeId=node-1&path=%2Fincoming%2Freport.html',
     expect.objectContaining({ method: 'HEAD' }));
-  const bodyCall = fetch.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method !== 'HEAD')!;
+  const bodyCall = fetch.mock.calls.find(([url, init]) => String(url).includes('/api/attachments/files') && (init as RequestInit | undefined)?.method !== 'HEAD')!;
   expect(bodyCall[0]).toContain('/api/attachments/files?');
   expect(new Headers((bodyCall[1] as RequestInit).headers).get('range')).toBe('bytes=0-1048575');
+});
+
+test('keeps evidence Markdown open when the card detail changes without changing evidence', async () => {
+  useSettingsStore.setState({ serverUrl: 'https://cards.test' });
+  const fetch = jest.spyOn(global, 'fetch').mockResolvedValue({
+    ok: true, status: 200, headers: { get: () => null }, text: async () => '# 읽던 근거',
+  } as unknown as Response);
+  fetch.mockClear();
+  try {
+    const evidence: CardCheckItem['evidence'] = [{
+      type: 'link', label: '근거.md', url: '/api/attachments/doc/content', attachment_id: 'doc',
+      descriptor: { attachment_id: 'doc', name: '근거.md', mime_type: 'text/markdown', byte_size: 12,
+        checksum_sha256: null, width: null, height: null, preview_kind: 'text', preview_mime_type: 'text/plain' },
+      read_context: { type: 'card', id: 'card-test' }, previewUrl: '/api/attachments/doc/content', originalUrl: '/api/attachments/doc/content',
+    }];
+    const checkItem = item(1, 'reported', { evidence });
+    const props = { items: [checkItem], pendingConfirmations: {}, initiallyConfirmedIds: [], newlyConfirmedIds: [],
+      onConfirm: jest.fn(), onSetTarget: jest.fn(), onRecentConfirmation: jest.fn(), paneWidth: 428 };
+    const screen = render(<CardCheckItems {...props} />);
+    fireEvent.press(screen.getByTestId('card-check-item-1-link'));
+    await waitFor(() => expect(screen.getByTestId('attachment-preview-markdown')).toBeTruthy());
+    expect(screen.getByText('# 읽던 근거')).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    screen.rerender(<CardCheckItems {...props} items={[{ ...checkItem }]} />);
+    expect(screen.getByTestId('attachment-preview-markdown')).toBeTruthy();
+    expect(screen.getByText('# 읽던 근거')).toBeTruthy();
+    expect(screen.queryByTestId('attachment-preview-loading')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally { fetch.mockRestore(); }
 });
 
 test('확인 항목의 결과, 못 본 것과 변경 까닭은 모두 선택할 수 있다', () => {

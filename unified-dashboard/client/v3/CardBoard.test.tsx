@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { CardBoard, boardColumns } from "./CardBoard";
 import { reviewCard } from "./components-review-fixtures";
 
-it("keeps nine columns in order and hides done and cancelled together", () => {
+it("keeps columns in order and hides done and cancelled together", () => {
   const cards = [...boardColumns.map(({status}) => ({...reviewCard,id:status,status})),
     {...reviewCard,id:"archived",archived:true}];
   const render = (includeCompleted?: boolean) => renderToStaticMarkup(createElement(CardBoard, {
@@ -12,7 +12,8 @@ it("keeps nine columns in order and hides done and cancelled together", () => {
     completion: includeCompleted === undefined ? undefined : {includeCompleted,onChange:()=>undefined},
   }));
   const full = render();
-  expect([...full.matchAll(/data-board-column="([^"]+)"/g)].map(match => match[1])).toEqual(["todo","queued","running","blocked","awaiting_verification","review","on_hold","done","cancelled"]);
+  expect([...full.matchAll(/data-board-column="([^"]+)"/g)].map(match => match[1])).toEqual(["todo","queued","running","blocked","awaiting_verification","supervisor_review","review","on_hold","done","cancelled"]);
+  expect(full).toContain("감독 검수"); expect(full).toContain('data-sample="supervisor_review"');
   expect(full).toContain("드래프트"); expect(full).toContain("검증 대기"); expect(full).toContain("검수 대기");
   expect(full).toContain('data-sample="awaiting_verification"');
   expect(full).toContain('data-sample="cancelled"'); expect(full).not.toContain('data-sample="archived"');
@@ -60,4 +61,21 @@ it("shows one empty-board message when every lane is hidden", () => {
   expect([...html.matchAll(/class="v3-card-board-empty"/g)]).toHaveLength(1);
   expect(html).toContain("카드가 없습니다");
   expect(html).not.toMatch(/data-board-column=/);
+});
+
+it("puts the most recently changed review card first and keeps queued cards in queue order", () => {
+  const cards = [
+    {...reviewCard,id:"review-old",status:"review" as const,positionKey:"a",statusChangedAt:"2026-10-01T00:00:00Z"},
+    {...reviewCard,id:"review-new",status:"review" as const,positionKey:"c",statusChangedAt:"2026-10-05T00:00:00Z"},
+    {...reviewCard,id:"review-mid",status:"review" as const,positionKey:"b",statusChangedAt:"2026-10-03T00:00:00Z"},
+    {...reviewCard,id:"queued-b",status:"queued" as const,queuePositionKey:"b",statusChangedAt:"2026-10-09T00:00:00Z"},
+    {...reviewCard,id:"queued-a",status:"queued" as const,queuePositionKey:"a",statusChangedAt:"2026-10-02T00:00:00Z"},
+  ];
+  const html = renderToStaticMarkup(createElement(CardBoard, {cards, renderCard: card => createElement("span", {"data-sample":card.id}, card.id)}));
+  const lane = (status: string) => {
+    const section = html.split(`data-board-column="${status}"`)[1].split("</section>")[0];
+    return [...section.matchAll(/data-sample="([^"]+)"/g)].map(match => match[1]);
+  };
+  expect(lane("review")).toEqual(["review-new","review-mid","review-old"]);
+  expect(lane("queued")).toEqual(["queued-a","queued-b"]);
 });

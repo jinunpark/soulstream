@@ -1,3 +1,4 @@
+import { createI18n, dictionaries } from "@soulstream/i18n";
 import { SessionFilesFolderReviewSample } from "./SessionFilesFolderReviewSample";
 import { SessionFilesPanel } from "./SessionFilesPanel";
 import { SessionFilesDiffReviewSample } from "./SessionFilesDiffReviewSample";
@@ -14,7 +15,8 @@ import { InterventionMessage } from "@seosoyoung/soul-ui/components/chat/Interve
 import type { ChatMessage } from "@seosoyoung/soul-ui/lib/flatten-tree";
 import { FolderPanelHeader, SessionPanelHeader } from "./WorkspacePanelHeaders";
 import { Button, DashboardIconCap, Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle, formatAssignedCardContextSnapshot } from "@seosoyoung/soul-ui";
-import { Folder, Layers, LayoutDashboard, MessageSquare, MoreHorizontal, Plus, RotateCcw, SendHorizontal, SquarePen, Star } from "lucide-react";
+import { Folder, Layers, LayoutDashboard, List, MessageSquare, MoreHorizontal, Plus, RotateCcw, SendHorizontal, SquarePen, Star } from "lucide-react";
+import { CardDetailPane } from "./CardDetailPane";
 import { CardRowView } from "./CardRow";
 import { RichSessionRow } from "./RichSessionRow";
 import { PlannerFolderCardView } from "./PlannerFolderCard";
@@ -22,17 +24,29 @@ import { InlineMarkdownCard } from "./InlineMarkdownCard";
 import { CardTimeline } from "./CardTimeline";
 import { CardHandoffSample } from "./CardHandoffSample";
 import { FolderDescriptionPanel } from "./FolderDescriptionPanel";
-import { FolderTodayToggle } from "./FolderTodayToggle";
 import { ComponentsReviewControls } from "./ComponentsReviewControls";
 import { ProjectNavigationTree } from "./ProjectNavigationTree";
 import { reviewCard, reviewCardItems, reviewDeliveryFailureMessages, reviewDetail, reviewFolder, reviewFolders, reviewNow, reviewSession, reviewSessionFiles, reviewTitle } from "./components-review-fixtures";
 import "./components-review.css";
 import { PostItCardSamples } from "./PostItCardSamples";
+import { CardDependencySamples } from "./CardDependencySamples";
 import { ReadOnlyCardListSample } from "./ReadOnlyCardListSample";
-import { CardOrchestrationSettingsSample } from "./CardOrchestrationSettingsSample";
 import { PersistentDefaultsSettingsReviewSample } from "./PersistentDefaultsSettingsReviewSample";
+import { ArchiveStorageReviewSample } from "./ArchiveStorageReviewSample";
+import { SummarySettingsReviewSample } from "./SummarySettingsReviewSample";
+import { LoginSettingsReviewSample } from "./LoginSettingsReviewSample";
 import { CardBoardSamples } from "./CardBoardSamples";
+import { ChronicleNowSamples } from "./CardChronicleNowSamples";
+import { ChronicleStreamSamples } from "./chronicle/stream/chronicle-stream-samples";
+import { MobilePlannerTabsReviewSample } from "./MobilePlannerTabsReviewSample";
+import { useMobilePlannerMode } from "./MobilePlannerTabs";
+import { CardEvidenceSamples } from "./CardEvidenceSamples";
+import { CardDecideSamples } from "./CardDecideSamples";
+import { CardRailSamples } from "./CardRailSamples";
+import { CardQuestionPartsSample } from './CardQuestionPartsReviewSample';
+import { ChronicleQuestionSamples } from "./chronicle/question/ChronicleQuestionSamples";
 import { CardCheckItemsSamples } from "./CardCheckItemsSamples";
+import { ChronicleItemsSamples } from "./chronicle/items/ChronicleItemsSamples";
 import { V3_SESSION_PANEL_DEFAULT_WIDTH_PX } from "./v3-layout-metrics";
 import { PersistentChatDisplayReviewSample } from "./PersistentChatDisplayReviewSample";
 import { PersistentManuscriptChatReviewSample } from "./PersistentManuscriptChatReviewSample";
@@ -53,14 +67,14 @@ import { V3ErrorNotice } from "./V3ErrorNotice";
 import { DashboardIconCapBareReviewSample } from "./DashboardIconCapBareReviewSample";
 import { ChatInputAccessoriesReviewSample, ChatUiMessageReviewSample } from "./ChatUiPartsReviewSample";
 import { ChatUiReviewSample } from './ChatUiReviewSample';
-import { PersistentReportReviewSample } from './PersistentReportReviewSample';
-import { CardQuestionPartsSample, CardQuestionReviewSample, type CardQuestionScene } from './CardQuestionReviewSample';
 import { PersistentSessionWeeklyUsageReviewSample } from './PersistentSessionWeeklyUsageReviewSample';
 import { ReportTimelineRow } from './ReportTimelineRow';
 import type { ReportTimelineRowLine, ReportTimelineRowStatus } from '../../../packages/wire-schema/src/persistent_report';
 import { exhaustiveList } from '@shared/exhaustive';
 import { CENTRAL_REVIEW_SCENES, ClaudeAccountPoolReviewSample, ClaudeCentralPoolReviewSample, ClaudePoolPasReviewSample, isCentralReviewScene } from './ClaudeAccountPoolReviewSample';
-import { AgentLoginSheetReviewSamples, CodingAgentRowReviewSamples, CodingAgentsTabReviewSample, PersistentEmptyStateReviewSamples, PersistentSessionsTabReviewSample, SettingsToolbarReviewSamples } from "./SettingsToolbarReviewSamples";
+import { GitReposTabReviewSample } from "./GitReposTabReviewSample";
+import { FolderContextSummaryReviewSample } from "./FolderContextSummaryReviewSample";
+import { AgentLoginSheetReviewSamples, AntigravityBackendReviewSamples, CodingAgentRowReviewSamples, CodingAgentsTabReviewSample, PersistentEmptyStateReviewSamples, PersistentSessionsTabReviewSample, SettingsToolbarReviewSamples } from "./SettingsToolbarReviewSamples";
 import { UsageShareRow } from "../components/usage-stats/UsageShareRow";
 import "../components/usage-stats/usage-stats.css";
 
@@ -76,7 +90,7 @@ const sections = [
 ];
 
 const reportTimelineSampleStatuses = exhaustiveList<ReportTimelineRowStatus>()([
-  "todo", "queued", "running", "awaiting_verification", "review", "blocked", "question",
+  "todo", "queued", "running", "awaiting_verification", "supervisor_review", "review", "blocked", "question",
   "done", "cancelled", "on_hold", "report", "answered", "withdrawn",
 ]);
 
@@ -89,7 +103,7 @@ const assignedCardPreview = formatAssignedCardContextSnapshot({
     latestCommentAt: "2026-10-02T00:55:00.000Z",
     latestReportAt: "2026-10-02T00:40:00.000Z",
   }],
-});
+}, createI18n("ko").t, "ko");
 
 function Sample({ name, state, children }: { name: string; state: string; children: ReactNode }) {
   return <div className="v3-components-sample" data-component={name}>
@@ -108,7 +122,7 @@ function UsageShareRowsSample({ rows }: { rows: readonly UsageShareRowSampleItem
 function ExternalSenderSamples({ presentation }: { presentation: "default" | "manuscript" }) {
   const rows: ChatMessage[] = [
     { id: "director", role: "user", treeNodeId: "director", treeNodeType: "user_message", content: "이 내용을 확인해 주세요.", callerInfo: { source: "browser", display_name: "디렉터" } },
-    { id: "agent", role: "user", treeNodeId: "agent", treeNodeType: "user_message", content: "조사 결과를 전합니다.", callerInfo: { source: "agent" }, agentInfo: { source: "agent", agent_node: "eiaserinnys", agent_id: "roselin", agent_name: "로젤린" } },
+    { id: "agent", role: "user", treeNodeId: "agent", treeNodeType: "user_message", content: "조사 결과를 전합니다.", callerInfo: { source: "agent" }, agentInfo: { source: "agent", agent_node: "node-m", agent_id: "agent-q", agent_name: "라온빈" } },
     { id: "link", role: "user", treeNodeId: "link", treeNodeType: "user_message", content: "접속 링크로 요청했습니다.", callerInfo: { source: "external", transport: "access_link", display_name: "외부 작업자" } },
     { id: "webhook", role: "intervention", treeNodeId: "webhook", treeNodeType: "intervention", content: "웹훅에서 추가한 메시지입니다.", callerInfo: { source: "external", transport: "webhook", display_name: "알림 서비스" } },
     { id: "long", role: "user", treeNodeId: "long", treeNodeType: "user_message", content: "긴 이름을 확인합니다.", callerInfo: { source: "external", transport: "access_link", display_name: "가".repeat(80) } },
@@ -133,10 +147,10 @@ function DeliveryFailureSamples() {
 }
 
 export function ComponentsReviewPage() {
+  const mobileMode = useMobilePlannerMode();
   const [title, setTitle] = useState("컴포넌트 검수");
   const [notice, setNotice] = useState("샘플을 눌러 비교합니다. 입력과 버튼은 이 페이지 안에서만 동작합니다.");
   const [starred, setStarred] = useState(false);
-  const [inToday, setInToday] = useState(false);
   const [documentExpanded, setDocumentExpanded] = useState(false);
   const [documentBody, setDocumentBody] = useState("# 문서 샘플\n\n운영 문서 행과 같은 표시와 여백을 사용합니다.");
   const [inputSampleVersion, setInputSampleVersion] = useState(0);
@@ -155,16 +169,19 @@ export function ComponentsReviewPage() {
     setNotice("샘플 메시지를 페이지의 말풍선에 추가했습니다.");
   };
   const reset = () => {
-    setStarred(false); setInToday(false); setDocumentExpanded(false); setInputSampleVersion(value=>value+1);
+    setStarred(false); setDocumentExpanded(false); setInputSampleVersion(value=>value+1);
     setFolder(reviewFolders[0]); setComments([]); setNotice("샘플 상태를 초기화했습니다.");
   };
   const folderProps = {
-    sessions: [reviewSession], nodeConnectivity: { ready: true, connectedNodeIds: new Set(["eiaserinnys"]) },
-    isInToday: inToday, folderStar, onComplete: async () => open("폴더 완료"),
-    onToggleToday: async () => setInToday(value => !value), onMoveToParent: () => open("상위 폴더 이동"),
+    sessions: [reviewSession], nodeConnectivity: { ready: true, connectedNodeIds: new Set(["node-m"]) },
+    folderStar, onComplete: async () => open("폴더 완료"),
+    onMoveToParent: () => open("상위 폴더 이동"),
   };
 
   const sampleParams = new URLSearchParams(window.location.search);
+  if (sampleParams.get('sample') === 'review-board') return <div className="v3-detail-pane v3-detail-pane--inline"><CardBoardSamples /></div>;
+  if (sampleParams.get('sample') === 'system-card-now') return <div className="v3-detail-pane v3-detail-pane--inline"><CardBoardSamples systemNow /></div>;
+  if (sampleParams.get('sample') === 'git-repos') return <div className="v3-detail-pane v3-detail-pane--inline"><GitReposTabReviewSample scene={sampleParams.get('scene')} delayMs={Number(sampleParams.get('delay') ?? 0)} /></div>;
   if (sampleParams.get('sample') === 'mcp') return <McpReviewSample />;
   if (sampleParams.get('sample') === 'session-files-folder') return <SessionFilesFolderReviewSample/>;
   if (sampleParams.get('sample') === 'runtime-loading') return <RuntimeLoadingReviewSample />;
@@ -177,7 +194,7 @@ export function ComponentsReviewPage() {
   if (sampleParams.get('sample') === 'claude-accounts') return <div className="v3-detail-pane v3-detail-pane--inline" data-testid="claude-accounts-review">
     <p className="v3-components-label">NodeProvidersPanel · 실제 노드 패널 · 가짜 API</p>
     <ClaudeAccountPoolReviewSample
-      state={sampleParams.get('state') as 'pool' | 'legacy' | 'codex' | null}
+      state={sampleParams.get('state') as 'pool' | 'legacy' | 'codex' | 'none' | null}
       loading={sampleParams.get('loading') === '1'}
     />
   </div>;
@@ -192,22 +209,6 @@ export function ComponentsReviewPage() {
     <p className="v3-components-label">PersistentSessionWeeklyUsage · Claude 계정 풀 · 가짜 요약</p>
     <ClaudePoolPasReviewSample availableCount={Number(sampleParams.get('count') ?? 2)} />
   </div>;
-  if (sampleParams.get('sample') === 'pas-card') return <div className="v3-detail-pane v3-detail-pane--inline"><p className="v3-components-label">PAS 카드 펼친 장</p><PersistentReportReviewSample cardPreview bubble before={sampleParams.get('before') === '1'} /></div>;
-  if (sampleParams.get('sample') === 'card-question') {
-    const scenes: CardQuestionScene[] = ['ga', 'na', 'da', 'ra', 'legacy'];
-    const requested = sampleParams.get('scene') as CardQuestionScene | null;
-    return <div className="v3-detail-pane v3-detail-pane--inline" data-testid="card-question-review">
-      <p className="v3-components-label">카드 질문 장 · {requested ?? 'ga'} · {sampleParams.get('surface') === 'card' ? '카드 상세' : 'PAS 판'}</p>
-      <CardQuestionReviewSample scene={requested && scenes.includes(requested) ? requested : 'ga'}
-        surface={sampleParams.get('surface') === 'card' ? 'card' : 'pas'}
-        bubble={sampleParams.get('bubble') !== '0'} narrow={sampleParams.get('narrow') === '1'} />
-    </div>;
-  }
-  const completionState = sampleParams.get('state');
-  if (sampleParams.get('sample') === 'pas-completion' && ['review', 'blocked', 'undo', 'undo-only'].includes(completionState ?? '')) {
-    return <div className="v3-detail-pane v3-detail-pane--inline"><p className="v3-components-label">PAS 완료·되돌리기 · {completionState}</p>
-      <PersistentReportReviewSample completionScenario={completionState as 'review' | 'blocked' | 'undo' | 'undo-only'} bubble={sampleParams.get('bubble') === '1'} /></div>;
-  }
   return <SessionMenuProvider sessions={[reviewSession]}
     onRename={async()=>open("세션 이름 변경")} onDelete={async()=>open("세션 삭제")}
     onMove={async(_id,target)=>open(`폴더 이동 · ${target.page.title}`)} onCreated={()=>open("세션 승계")}>
@@ -228,11 +229,19 @@ export function ComponentsReviewPage() {
           <Button variant="link" render={<a href="/dialogues"/>}>다이얼로그 비교</Button>
           <p role="status" className="v3-components-label">{notice}</p>
           <section id="components-board" className="v3-detail-section">
+            <Sample name="MobilePlannerTabs" state="360px"><MobilePlannerTabsReviewSample/></Sample>
             <p className="v3-components-label">CardWorkspace / CardDetailPane · 확인 항목·커멘트·세션·노트 탭 · 짧은·긴 대화 · 하단 입력창</p>
             <CardBoardSamples/>
-            <Sample name="CardNowPanel / CardCheckItems / CardNotes" state="실제 항목 상태 · 확인함 묶음 · 상황판 이력 · 노트 접기">
+            <Sample name="ChronicleNow" state="실행 · 세션 없음 · 내 차례 · 긴 문구"><ChronicleNowSamples/></Sample>
+            <Sample name="CardCheckItems / CardNotes" state="실제 항목 상태 · 확인함 묶음 · 노트 접기">
               <CardCheckItemsSamples/>
             </Sample>
+            <Sample name="ChronicleItems" state="3판과 비교 · 판정 칩 · 긴 주의 · 증거 없음 · 그림 일곱 장의 +N · 링크 증거 · 확인함 접힘 · 진행 중">
+              <ChronicleItemsSamples/>
+            </Sample>
+            <Sample name="CardEvidenceStrip / CardSessionLine" state="작업 이력 · 증거 띠 · 확인됨 묶음 · 세션 줄"><CardEvidenceSamples/></Sample>
+            <Sample name="CardDecideBar / CardCommentInput" state="검수 대기 · 실행 중 · 세션 재개 필요 · 그 밖 · 질문 · 부탁 · 미루기 메뉴 · 미뤄 둠 · 되돌리기 줄 · 펼친 입력창"><CardDecideSamples/></Sample>
+            <Sample name="CardRail / CardRailDrawer" state="4묶음 · 안 읽음 · 미뤄 둠 · 보류 · 서랍 단추와 서랍"><CardRailSamples/></Sample>
           </section>
           <section id="components-rows" className="v3-detail-section">
             <div className="v3-detail-section-head"><h3>목록 행</h3></div>
@@ -264,6 +273,15 @@ export function ComponentsReviewPage() {
                   <RichSessionRow session={{ ...reviewSession, displayName: reviewTitle }} affiliation={reviewTitle} preview={reviewTitle} onOpen={() => open("운영 폭 세션")}/>
                 </div>
               </Sample>
+              <Sample name="RichSessionRow / RunRowFrame" state="기록 보관됨 · 긴 제목">
+                <div className="v3-run-list"><RichSessionRow session={{ ...reviewSession, agentSessionId: "components-archived", displayName: reviewTitle, historyArchived: true }} onOpen={() => open("기록 보관됨 세션")}/></div>
+              </Sample>
+              <Sample name="RichSessionRow" state="기록 보관됨 · 작은 행(칩 없음 · 높이 같음)">
+                <div className="v3-run-list">
+                  <RichSessionRow size="small" session={{ ...reviewSession, agentSessionId: "components-archived-small", displayName: reviewTitle, historyArchived: true }} onOpen={() => open("작은 기록 보관됨 세션")}/>
+                  <RichSessionRow size="small" session={{ ...reviewSession, agentSessionId: "components-plain-small", displayName: reviewTitle }} onOpen={() => open("작은 일반 세션")}/>
+                </div>
+              </Sample>
               <Sample name="CardRowView / RunRowFrame" state="기본 · 여러 항목 · 긴 한국어 제목">
                 <div className="v3-run-list">{[reviewCard.title, reviewTitle].map((label, index) => <CardRowView key={label}
                   card={{ ...reviewCard, ...(index===0?{items:reviewCardItems,now:reviewNow}:{}), id: `components-card-${index}`, title: label }} assignee={reviewSession} detail={reviewDetail} onOpen={() => open("카드")}/>)}</div>
@@ -280,6 +298,7 @@ export function ComponentsReviewPage() {
               <Sample name="PostItCardView / PostItGrid" state="채팅 글자 비율 · 상태/색상 메뉴 표면 · 사유 입력 · 질문 · 로컬 샘플">
                 <PostItCardSamples onOpen={open}/>
               </Sample>
+              <Sample name="선행 카드" state="대기·취소·상세·시작 확인"><CardDependencySamples/></Sample>
               <Sample name="PostItCardView / PostItGrid readonly" state="승인된 iframe 5그룹 · 태그 없음 · 비대화형 카드 · 필터와 새로고침">
                 <ReadOnlyCardListSample/>
               </Sample>
@@ -313,15 +332,14 @@ export function ComponentsReviewPage() {
                 return <section key={scene} className="v3-detail-pane v3-session-files-pane border border-glass-border glass-strong glass-chrome lg-rim" data-session-files-scene={scene}><SessionFilesPanel sessionId="components-session" data={data} loading={scene === "loading"} error={scene === "error"} onRefresh={() => {}} onClose={() => {}}/></section>;
               })}<SessionFilesDiffReviewSample/></div>
             </Sample>
-            <Sample name="FolderPanelHeader / SessionPanelHeader" state="운영 머리와 첫 본문 · 긴 제목 · 모델 · 상태 · 스토리">
+            <Sample name="FolderPanelHeader / SessionPanelHeader / CardDetailPane" state="운영 머리와 첫 본문 · 긴 제목 · 모델 · 상태 · 스토리">
               <div className="v3-components-panel-pair" data-testid="components-panel-headers">
                 <article className="v3-detail-pane">
                   <FolderPanelHeader title={reviewTitle} onRename={async () => open("폴더 이름")}
                     backLabel="샘플 뒤로" onBack={() => open("뒤로")}
-                    status={{value:"in_progress",icon:"○",label:"Open"}} actions={<>
+                    onStartChat={() => open("새 세션")}
+                    status={{value:"in_progress",icon:"○",label:dictionaries.en.folders.planner.inProgress}} actions={<>
                       <DashboardIconCap label="샘플 폴더 별표" onClick={() => setStarred(value => !value)}><Star className="h-4 w-4"/></DashboardIconCap>
-                      <FolderTodayToggle inToday={inToday} onToggle={async () => setInToday(value => !value)}/>
-                      <DashboardIconCap label="샘플 폴더 보드" onClick={() => open("보드")}><LayoutDashboard className="h-4 w-4"/></DashboardIconCap>
                       <DashboardIconCap label="샘플 폴더 메뉴" onClick={() => open("메뉴")}><MoreHorizontal className="h-4 w-4"/></DashboardIconCap>
                     </>}/>
                   <div className="v3-detail-scroll"><div className="v3-task-detail-content"><section className="v3-detail-section">
@@ -335,6 +353,10 @@ export function ComponentsReviewPage() {
                   <div className="v3-chat-content"><AssistantMessage portraitUrl="/system-portrait.png"
                     msg={{id:"header-first-message",role:"assistant",treeNodeId:"header-first-message",treeNodeType:"text",content:"머리 아래 첫 채팅입니다. 구분선 양쪽 여백을 함께 확인합니다."}}/></div>
                 </section>
+                <CardDetailPane cardId={reviewCard.id} folders={reviewFolders} onClose={() => open("닫기")}
+                  onOpenSession={() => open("세션")} sampleDetail={{...reviewDetail,card:{...reviewCard,title:reviewTitle}}}
+                  leadingAction={<DashboardIconCap data-card-list-toggle label="카드 목록" onClick={() => open("카드 목록")}><List className="h-4 w-4"/></DashboardIconCap>}
+                  trailingAction={!mobileMode ? <DashboardIconCap data-card-chat-toggle label="세션 채팅" onClick={() => open("세션 채팅")}><MessageSquare className="h-4 w-4"/></DashboardIconCap> : undefined}/>
               </div>
             </Sample>
             <Sample name="섹션 머리" state="실제 다음 항목 · small 캡">
@@ -344,9 +366,8 @@ export function ComponentsReviewPage() {
             </div>
             <div className="v3-run-list"><RichSessionRow size="small" session={reviewSession} onOpen={() => open("섹션 항목")}/></div>
             </div></Sample>
-            <Sample name="FolderTodayToggle / DashboardIconCap" state="기본 · 선택 · 포커스">
+            <Sample name="DashboardIconCap" state="기본 · 선택 · 포커스">
               <div className="v3-folder-header-actions">
-                <FolderTodayToggle inToday={inToday} onToggle={async () => setInToday(value => !value)}/>
                 <DashboardIconCap label="샘플 별표" aria-pressed={starred} onClick={() => setStarred(value => !value)}>
                   <Star className="h-4 w-4" fill={starred ? "currentColor" : "none"}/>
                 </DashboardIconCap>
@@ -359,16 +380,12 @@ export function ComponentsReviewPage() {
             <div className="v3-detail-section-head"><h3>말풍선과 첨부</h3></div>
             <Sample name="외부 발신자" state="기본과 원고"><ExternalSenderSamples presentation="default" /><ExternalSenderSamples presentation="manuscript" /></Sample>
             <Sample name="전달 실패 말풍선" state="긴 문장 · ??? · 전달됨"><DeliveryFailureSamples /></Sample>
-            <Sample name="PAS 카드 펼친 장" state="카드와 질문"><PersistentReportReviewSample cardPreview bubble /></Sample>
-            <Sample name="PAS 카드 완료" state="검수 대기 · 완료 버튼"><PersistentReportReviewSample completionScenario="review" bubble /></Sample>
-            <Sample name="PAS 막힘 카드" state="확인했어 유지"><PersistentReportReviewSample completionScenario="blocked" bubble /></Sample>
-            <Sample name="PAS 완료 되돌리기" state="완료 후 되돌리기 줄"><PersistentReportReviewSample completionScenario="undo" bubble /></Sample>
-            <Sample name="PAS 완료 되돌리기" state="마지막 장 완료 · 되돌리기 줄만"><PersistentReportReviewSample completionScenario="undo-only" bubble /></Sample>
-            <Sample name="PersistentReportDeck" state="PAS 보고 · 넘김 · 답 · 확인했어"><PersistentReportReviewSample /></Sample>
-            <Sample name="PersistentReportDeck" state="PAS 말풍선 · 1440"><PersistentReportReviewSample bubble /></Sample>
             <Sample name="CardTimeline / UserMessage / AssistantMessage" state="보고 · 이미지 확대 · 첨부 열기">
               <CardTimeline card={reviewCard} detail={{ ...reviewDetail, comments }} portraitUrl="/system-portrait.png" userPortraitUrl={null}
                 onAnswer={() => open("질문 응답")} pending={false}/>
+            </Sample>
+            <Sample name="CardTimeline / 크로니클 장" state="장 접힘·펼침 · 수행자 오류 · 이전 기록 이음매">
+              <ChronicleStreamSamples />
             </Sample>
             <Sample name="AssistantMessage contentLayout" state="일반 · structured · PAS">
               <ChatUiMessageReviewSample />
@@ -449,16 +466,7 @@ export function ComponentsReviewPage() {
             <div className="v3-detail-section-head"><h3>카드 질문 장</h3></div>
             <div className="v3-components-samples">
             <Sample name="CardQuestionBlock / choice 단추 · InputRequestOptionContent" state="새 질문 · 권함 · 볼 것 · 글타래 · 기다림 · 받은 답 · 카드 부탁 했어"><CardQuestionPartsSample/></Sample>
-            <Sample name="PAS 질문 장" state="접힘 → 펼침 · 선택 답 · 다르게 답하기 · 되묻기"><CardQuestionReviewSample scene="ga" surface="pas" bubble/></Sample>
-            <Sample name="PAS 질문 장" state="받은 답 · 덧붙이기 · 대상 줄"><CardQuestionReviewSample scene="na" surface="pas" bubble/></Sample>
-            <Sample name="PAS 질문 장" state="고친 질문 · 답을 기다리는 중"><CardQuestionReviewSample scene="da" surface="pas" bubble/></Sample>
-            <Sample name="PAS 질문 장" state="카드 부탁 · 했어"><CardQuestionReviewSample scene="ra" surface="pas" bubble/></Sample>
-            <Sample name="PAS 질문 장" state="옛 질문 원문 전체"><CardQuestionReviewSample scene="legacy" surface="pas" bubble/></Sample>
-            <Sample name="카드 상세 질문 장" state="가 새 선택 질문 · 볼 것 · 권함"><CardQuestionReviewSample scene="ga" surface="card"/></Sample>
-            <Sample name="카드 상세 질문 장" state="나 받은 답 · 덧붙이기 대상 줄"><CardQuestionReviewSample scene="na" surface="card"/></Sample>
-            <Sample name="카드 상세 질문 장" state="바 고친 질문 · 글타래 · 기다림"><CardQuestionReviewSample scene="da" surface="card"/></Sample>
-            <Sample name="카드 상세 질문 장" state="라 카드 부탁 · 했어 · 되묻기"><CardQuestionReviewSample scene="ra" surface="card"/></Sample>
-            <Sample name="카드 상세 질문 장" state="마 옛 질문 원문 전체"><CardQuestionReviewSample scene="legacy" surface="card"/></Sample>
+            <Sample name="ChronicleQuestionCard / QuestionDockHeader / QuestionInputTargetChip" state="열린 질문 둘 · 답한 질문 접힘과 펼침 · 철회 · 긴 본문 · 되묻기 대기 · 질문 전환과 초안 점 · 항목·질문 대상 칩"><ChronicleQuestionSamples/></Sample>
             </div>
           </section>
           <section id="components-input" className="v3-detail-section">
@@ -485,7 +493,8 @@ export function ComponentsReviewPage() {
                 })} onSelect={setFolder} onContextMenu={() => open("폴더 메뉴")} onReorder={async () => open("폴더 순서")}/></div>
             </Sample>
             <ComponentsReviewControls/>
-            <Sample name="PersistentSessionDetails / PersistentSessionMonitoring" state="표시 필드 · 판단 있음/없음 · 값 있음 · 기록 없음 · 불러오는 중 · 조회 실패"><PersistentSessionSettingsReviewSample/></Sample>
+            <Sample name="FolderContextSummary / ContextSourceMark" state="직접 정한 값 · 물려받은 값과 출처 · 빈 폴더"><FolderContextSummaryReviewSample onOpenSettings={() => open("폴더 설정")}/></Sample>
+            <Sample name="PersistentSessionDetails / PersistentSessionMonitoring" state="계정과 모델 · 표시와 모션 · 다른 노드의 기본 모델 · 추론 강도 없는 모델 · 판단 있음/없음 · 값 있음 · 기록 없음 · 불러오는 중 · 조회 실패"><PersistentSessionSettingsReviewSample/></Sample>
             <Sample name="MCP 아이콘과 값 단위" state="타일 · 고르기 · 서버 아이콘 줄 · 참조"><McpReviewSample /></Sample>
             <Sample name="GuideParts 배지와 연결 칩" state="오류 · 경고 · 정보 · 보고에 없음 · 연결 칩 말줄임과 +N · 초상 없는 프로필 · 실린 방식"><GuideBadgesReviewSample/></Sample>
             <Sample name="ProfileOverviewMatrix (한눈에)" state="프로필 18칸 · 조건부 줄 · 오류 열 · 눕힌 열 머리 · 가로 스크롤과 붙은 줄 이름"><GuideMatrixReviewSample/></Sample>
@@ -495,10 +504,12 @@ export function ComponentsReviewPage() {
             <Sample name="V3GlobalToolbar" state="PAS 창 툴바와 기존 대시보드 툴바 · atom 단추 있음/없음"><SettingsToolbarReviewSamples/></Sample>
             <Sample name="NodeProvidersPanel · 코딩 에이전트 행" state="연결 안 됨(연결) · 연결됨(다시 연결) · 단추 없음(login_supported 거짓)"><CodingAgentRowReviewSamples/></Sample>
             <Sample name="AgentLoginSheet" state="Codex 주소와 코드 · Antigravity 코드 입력칸 · 확인 중 · 연결됨 · 실패(device_code_disabled, invalid_code)"><AgentLoginSheetReviewSamples/></Sample>
-            <Sample name="CodingAgentsTab" state="노드 하나를 고른 채 열림 · 공급자 행"><CodingAgentsTabReviewSample/></Sample>
+            <Sample name="AntigravityBackendRow / AntigravityConsentDialog" state="꺼짐 · 켜짐 · 확인 대화상자 · 저장 실패"><AntigravityBackendReviewSamples/></Sample>
+            <Sample name="CodingAgentsTab" state="맨 위 Antigravity 줄 · 노드 하나를 고른 채 열림 · 공급자 행"><CodingAgentsTabReviewSample/></Sample>
+            <Sample name="GitReposTab" state="준비 · 미설정과 키 없음 · 공개키 파일 없음 · 폴더 미설정과 없음 · 로딩 · 읽기 실패 · 노드 끊김과 구버전 · 가져오는 중과 실패 · 연결 확인 성공과 실패 · 최악 데이터"><GitReposTabReviewSample/></Sample>
             <Sample name="PersistentSessionEmptyState" state="만들기 단추 · 연결 필요(관리자/아님) · 만드는 중 · 실패와 다시 시도"><PersistentEmptyStateReviewSamples/></Sample>
             <Sample name="PersistentSessionsTab 상세" state="지속 지시 · 계정과 모델 · 표시와 모션 · 기록 · 세션 스토리"><PersistentSessionsTabReviewSample/></Sample>
-            <Sample name="NodePanel · 중앙 풀 / 중앙 풀 받기" state="중앙 빈 상태 · 계정 셋 · 로그인 · 목록 로딩/실패 · 받기 켬/끔/대기/실패">
+            <Sample name="NodePanel · 중앙 풀 / 중앙 풀 받기" state="중앙 빈 상태 · 계정 셋 · 로그인 · 목록 로딩/실패 · 받기 켬/끔/대기/실패 · 받은 계정 읽기 전용(received-mixed)">
               <div className="space-y-3">
                 {CENTRAL_REVIEW_SCENES.map((scene) => <div key={scene} data-review-scene={scene}>
                   <p className="v3-components-label">{scene}</p>
@@ -508,8 +519,10 @@ export function ComponentsReviewPage() {
             </Sample>
             <Sample name="PersistentSessionInstructions" state="빈 목록 · 항목 여럿 · 편집 중 · 상한 안내"><PersistentSessionInstructionsReviewSample/></Sample>
             <Sample name="PersistentSessionPortraitToggle" state="표시 · 숨김"><PersistentSessionPortraitToggleReviewSample/></Sample>
-            <Sample name="CardOrchestrationSettingsForm / Input / Button" state="실제 설정 폼 · 모델 순서 · 저장 · 로컬 샘플"><CardOrchestrationSettingsSample/></Sample>
             <Sample name="PersistentDefaultsSettingsForm" state="카탈로그 · 저장된 설정 · 충돌"><PersistentDefaultsSettingsReviewSample/></Sample>
+            <Sample name="ArchiveStorageSection / ArchiveRunSection" state="저장소: 사용하지 않음 · 로컬 · S3 · 시험 통과 · 시험 실패 · 실행: 꺼짐 · 내장 · 외부 · 실패 경고 · 검증 경고 · 검증 실패 · 빈 목록 · 불러오는 중 · 불러오기 오류 · 저장 충돌 · 저장 실패 · 잘못된 입력"><ArchiveStorageReviewSample/></Sample>
+            <Sample name="SummarySettingsForm" state="기본 꺼짐 · 운영 순서 · 충돌 · 서버 거절"><SummarySettingsReviewSample/></Sample>
+            <Sample name="LoginSettingsTab" state="OIDC 제공자 목록 · 추가와 수정"><LoginSettingsReviewSample/></Sample>
             </div>
           </section>
           <section id="components-surfaces" className="v3-detail-section">

@@ -1,9 +1,7 @@
-import { readFileSync } from "node:fs";
 import postgres from "postgres";
 import Fastify, { type FastifyRequest } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { startPostgresTestContainer } from "../../packages/db-schema/scripts/postgres-test-container.mjs";
-import { waitForPostgres } from "./persistent-session-settings-world.js";
+import { openIsolatedPostgres } from "./isolated_postgres_harness.js";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
 import { CardControlPlaneService } from "../src/cards/card_control_plane_service.js";
 import { CardDispatchRepository } from "../src/cards/card_dispatch_repository.js";
@@ -16,28 +14,22 @@ import type { FolderRouteOptions } from "../src/folders/folder_routes.js";
 
 // Same disposable production-schema fixture as card-question-create-edit.postgres.test.ts.
 describe("card question answer kinds and delivery to the current assignee", () => {
-  let sql: ReturnType<typeof postgres>, stop: () => void;
+  let sql: ReturnType<typeof postgres>, stop: () => Promise<void>;
   let cards: CardControlPlaneService, reports: PersistentReportService, dispatcher: CardDispatcher;
   let reader: {
     getCard: (cardId: string, input: CardMcpGetInput, allowedFolderIds: readonly string[] | null) => Promise<Record<string, any>>;
   };
   const human = { actorKind: "user" as const, actorSessionId: null, actorUserId: "director" };
-  const messages = vi.fn(async (_sessionId: string, _text: string, _admission?: unknown,
+  const messages = vi.fn(async (_sessionId: string, _text: string,
     _delivery?: { deliveryId: string }) => {});
   const warn = vi.fn();
   let sequence = 0;
   const key = () => `answer-test:${++sequence}`;
 
   beforeAll(async () => {
-    const container = startPostgresTestContainer({
-      user: "question_answer_test", password: "question_answer_test", database: "question_answer_test_db",
-    });
-    stop = container.stop;
-    sql = postgres(`postgres://question_answer_test:question_answer_test@127.0.0.1:${container.port}/question_answer_test_db`, {
-      max: 4, onnotice: () => {},
-    });
-    await waitForPostgres(sql);
-    await sql.unsafe(readFileSync(new URL("../../packages/db-schema/sql/schema.sql", import.meta.url), "utf8"));
+    const db = await openIsolatedPostgres({ max: 4 });
+    sql = db.sql;
+    stop = db.cleanup;
     expect(Number((await sql`SELECT COUNT(*) AS n FROM sessions`)[0]!.n)).toBe(0);
     await sql`INSERT INTO folders(id,name) VALUES('answer-folder','질문 답')`;
     const adapted = createFolderContentSqlAdapter(sql as never);
@@ -46,7 +38,7 @@ describe("card question answer kinds and delivery to the current assignee", () =
       return rows[0]!.id;
     } }, undefined, change => dispatcher.acceptMutation(change), () => {}, warn);
     reports = new PersistentReportService(adapted, () => {});
-    dispatcher = new CardDispatcher({ defaultNodeId:"eiaserinnys", repository: new CardDispatchRepository(async () => adapted), cards: async () => cards,
+    dispatcher = new CardDispatcher({ defaultNodeId:()=>"node-a", repository: new CardDispatchRepository(async () => adapted), cards: async () => cards,
       resolveTarget: () => ({ nodeId: "node", agentId: "worker", modelPreset: null, available: false, reason: "test" }),
       launch: async () => {}, sendMessage: messages, notify: async () => {}, deliveryExists: async () => false,
       abandonDelivery: async () => {}, warn });
@@ -77,7 +69,7 @@ describe("card question answer kinds and delivery to the current assignee", () =
     messages.mockClear();
     warn.mockClear();
   });
-  afterAll(async () => { await dispatcher?.drain(); await sql?.end({ timeout: 2 }); stop?.(); });
+  afterAll(async () => { await dispatcher?.drain(); await stop?.(); });
 
   async function createCard(title: string, sessionId: string): Promise<string> {
     const result = await cards.createCard({
@@ -274,7 +266,7 @@ describe("card question answer kinds and delivery to the current assignee", () =
       expect(messages.mock.calls[0]![0]).toBe("old-fallback");
       expect(messages.mock.calls[0]![1]).toBe(answerNotice(
         "담당 없음", fallbackCard, fallbackQuestion, ["고른 안: 진행", "덧붙임: 없음"], "실행 중", "어느 쪽?"));
-      expect(messages.mock.calls[0]![3]).toMatchObject({
+      expect(messages.mock.calls[0]![2]).toMatchObject({
         deliveryId: expect.stringMatching(new RegExp(`^card:${fallbackCard}:answer:[^:]+:old-fallback$`)),
       });
       expect(String((await sql<{ session_id: string }[]>`SELECT session_id FROM card_questions WHERE id=${fallbackQuestion}`)[0]!.session_id))

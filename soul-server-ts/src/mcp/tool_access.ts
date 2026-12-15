@@ -1,4 +1,6 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { authorizeLocalTool } from "./worker_scope.js";
+import { withVisibleWorktrees } from "./request_context.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { callWithReferenceTranslation, type CallToolResult, errorResult } from "@soulstream/mcp-contract";
 import { isRecord } from "@soulstream/wire-schema/json-record";
 import type { McpRuntime } from "./runtime.js";
@@ -15,13 +17,14 @@ import type {
 } from "../security/session_isolation_contract.js";
 
 const CONFIG_MUTATION_TOOL_NAMES = new Set([
-  "update_agent_profile",
-  "set_agent_mcp_profile",
-  "rollback_agents_config",
-  "apply_remote_agent_profile_update",
-  "rollback_remote_agents_config",
-  "set_agent_atom_contexts",
   "set_folder_system_prompt",
+]);
+const ownerCheckedTools = new Set([
+  "create_agent_session", "send_message_to_session", "set_session_persistent",
+  "request_session_generation_rollover", "list_persistent_instructions",
+  "add_persistent_instruction", "update_persistent_instruction",
+  "list_worktrees", "create_worktree", "remove_worktree", "delete_worktree_branch",
+  "register_attachment",
 ]);
 const REGISTERED_TOOL_NAMES_BY_RUNTIME = new WeakMap<McpRuntime, Set<string>>();
 
@@ -39,6 +42,8 @@ export interface McpToolAccess {
   policy?: IsolationPolicy;
   /** 세션 프로필이 금지한 소울스트림 도구의 맨 이름. */
   disallowedTools?: ReadonlySet<string>;
+  /** 세션 프로필이 처음부터 싣도록 지정한 소울스트림 도구의 맨 이름. */
+  alwaysLoadTools?: ReadonlySet<string>;
   /**
    * 프로필 조회를 tools/call 직전까지 미뤘거나 조회가 실패했을 때의 조회기.
    * 있으면 모든 도구 처리기 앞에 세워, 이 호출 하나만 닫거나 금지 도구를 거른다.
@@ -56,6 +61,7 @@ export function createInventoryMcpServer(
   server: McpServer,
   runtime: McpRuntime,
   access?: McpToolAccess,
+  registeredTools?: Map<string, RegisteredTool>,
 ): McpServer {
   const restrictedAccess = restrictedPolicyAccess(access);
   const profileCall = access?.profileCall;
@@ -63,10 +69,21 @@ export function createInventoryMcpServer(
     if (prop !== "registerTool") return Reflect.get(target, prop, receiver);
     return (name: string, config: unknown, handler: (...args: unknown[]) => unknown) => {
       const destructive = isDestructiveMcpTool(name, config);
-      const registeredConfig = destructive ? withDestructiveHint(config) : config;
+      const hinted = destructive ? withDestructiveHint(config) : config;
+      const registeredConfig = access?.alwaysLoadTools?.has(name) ? withAlwaysLoad(hinted) : hinted;
+      const checked = ownerCheckedTools.has(name) ? async (args: unknown, extra: unknown) => {
+        const scope = isRecord(args) && await authorizeLocalTool(runtime, name, args);
+        if (!scope) {
+          return errorResult("Worker access denied");
+        }
+        if (name === "list_worktrees" && !scope.admin) {
+          return withVisibleWorktrees(scope.worktreeIds ?? [], () => handler(args, extra));
+        }
+        return handler(args, extra);
+      } : handler;
       const restricted = restrictedAccess
-        ? restrictedToolHandler(restrictedAccess, runtime, name, config, handler)
-        : handler;
+        ? restrictedToolHandler(restrictedAccess, runtime, name, config, checked)
+        : checked;
       const translated = translateCardReferences(runtime, config, restricted, destructive);
       const registered = target.registerTool(
         name,
@@ -76,6 +93,7 @@ export function createInventoryMcpServer(
           : translated) as never,
       );
       recordRegisteredTool(runtime, name);
+      registeredTools?.set(name, registered);
       if (access && !isToolAllowed(access, name)) {
         registered.disable();
       }
@@ -224,6 +242,12 @@ function recordRegisteredTool(runtime: McpRuntime, toolName: string): void {
     REGISTERED_TOOL_NAMES_BY_RUNTIME.set(runtime, names);
   }
   names.add(toolName);
+}
+
+function withAlwaysLoad(config: unknown): unknown {
+  if (!isRecord(config)) return config;
+  const meta = isRecord(config._meta) ? config._meta : {};
+  return { ...config, _meta: { ...meta, "anthropic/alwaysLoad": true } };
 }
 
 function withDestructiveHint(config: unknown): unknown {

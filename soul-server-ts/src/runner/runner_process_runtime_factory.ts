@@ -1,5 +1,7 @@
 import { homedir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { runnerProcessPaths } from "./runner_process_paths.js";
 
 import type { Logger } from "pino";
 
@@ -14,22 +16,16 @@ import type {
   ClaudeAccountSelectionOptions,
 } from "../claude_accounts/types.js";
 import type {
-  EngineRunStateSnapshot,
-  EngineSessionItemsSnapshot,
 } from "../engine/protocol.js";
 import type { AttachmentDescriptor } from "@soulstream/wire-schema/attachments";
 import { restoreRunnerEngineEventMetadata } from "./engine_event_stream.js";
 import {
   buildRunnerClaudeRuntimeObservationResult,
 } from "./runner_claude_runtime_observation.js";
-import type { CodexCliPathResolution } from "@soulstream/executable-path";
-import type { AntigravityCliPathResolution } from "../engine/antigravity_cli_path.js";
+import type { AntigravityCliPathResolution, CodexCliPathResolution } from "@soulstream/executable-path";
 import type { McpConfigService } from "../mcp_config_service.js";
 import { localInternalMcpUrl } from "../mcp/endpoint_paths.js";
-import type {
-  RunnerProcessRuntimeFactory,
-  RunnerSnapshotPersistence,
-} from "../task/task_executor.js";
+import type { RunnerProcessRuntimeFactory } from "../task/task_executor.js";
 import type { Task } from "../task/task_models.js";
 import type { ExecutionRegistration } from "../task/execution_registration.js";
 import type { EventOutboxPumpMux } from "../upstream/event_outbox_pump_mux.js";
@@ -73,7 +69,6 @@ type RunnerEnv = Pick<Env,
   | "SOUL_RUNNER_LEASE_TIMEOUT_MS"
   | "INCOMING_FILE_DIR"
   | "SOULSTREAM_NODE_ID"
-  | "CODEX_ADAPTER_MODE"
   | "CODEX_DETACHED_RESULT_RETENTION_MS"
   | "CODEX_APP_SERVER_REQUEST_TIMEOUT_MS"
   | "CODEX_APP_SERVER_STARTUP_TIMEOUT_MS"
@@ -85,7 +80,7 @@ type RunnerEnv = Pick<Env,
   | "CLAUDE_ACCOUNTS_DIR"
   | "MCP_INTERNAL_PORT"
   | "MCP_PATH"
-> & Partial<Pick<Env, "OPENCODE_CLI_PATH" | "AUTH_BEARER_TOKEN">>;
+> & Partial<Pick<Env, "AUTH_BEARER_TOKEN">>;
 
 /**
  * 호스트가 restricted(격리) 선택을 부를 때만 쓰는 확장 계약. 이 옵션은
@@ -152,7 +147,6 @@ export function createRunnerProcessRuntimeFactory(
     task: Task,
     agent: import("@soulstream/agent-profile-contract").AgentProfile,
     backend: import("../engine/protocol.js").BackendId,
-    snapshots: RunnerSnapshotPersistence,
     spawn: SpawnRunnerProcessInput | Promise<SpawnRunnerProcessInput>,
     runnerProcess: SpawnedRunnerProcess | Promise<SpawnedRunnerProcess> | null,
     recoveryMode?: "adopt" | "replay" | "offline",
@@ -171,7 +165,6 @@ export function createRunnerProcessRuntimeFactory(
       handleHostCall: async (call, registerPostResponse) => await applyRunnerHostCall(
         call,
         task,
-        snapshots,
         options,
         registerPostResponse,
         call.service === "claude_accounts"
@@ -190,8 +183,10 @@ export function createRunnerProcessRuntimeFactory(
     return createTaskRunnerRuntime(engine, dispatcher, "runner");
   };
 
-  const factory = ((task, agent, backend, snapshots) => {
-    const runtimeMcpConfig = resolveRuntimeMcpConfig(options, agent);
+  const factory = ((task, agent, backend) => {
+    if (backend === "opencode") {
+      throw new Error(`Agent ${agent.id}: the OpenCode backend ("opencode") is no longer supported`);
+    }
     const childProcessEnv = options.buildChildProcessEnv();
     const codexHome = backend === "codex"
       ? childProcessEnv.CODEX_HOME?.trim() || join(homedir(), ".codex")
@@ -211,12 +206,9 @@ export function createRunnerProcessRuntimeFactory(
       runtimeEnvIdentity: agentRuntimeEnvIdentity(agent),
       ...(options.modelCatalogPath ? { modelCatalogPath: options.modelCatalogPath } : {}),
       snapshotPath: release.runnerModuleRoot,
-      codexAdapterMode: options.env.CODEX_ADAPTER_MODE,
+      codexAdapterMode: "app-server" as const,
       codexCliPath: options.codexCliPath?.path,
       antigravityCliPath: options.antigravityCliPath?.path,
-      ...(backend === "opencode" && options.env.OPENCODE_CLI_PATH
-        ? { opencodeCliPath: options.env.OPENCODE_CLI_PATH }
-        : {}),
       codexDetachedResultRetentionMs:
         options.env.CODEX_DETACHED_RESULT_RETENTION_MS,
       codexAppServerRequestTimeoutMs:
@@ -237,7 +229,7 @@ export function createRunnerProcessRuntimeFactory(
       claudeRuntimeTurnTimeoutMs: options.env.CLAUDE_SESSION_RUNTIME_TURN_TIMEOUT_MS,
       runnerLeaseTimeoutMs: options.env.SOUL_RUNNER_LEASE_TIMEOUT_MS,
       incomingFileDir: options.env.INCOMING_FILE_DIR,
-      ...runtimeMcpConfig,
+      ...resolveRuntimeMcpConfig(options, agent),
       codexHome,
       rolloutRoot: codexHome ? join(codexHome, "sessions") : null,
       childProcessEnv,
@@ -255,21 +247,20 @@ export function createRunnerProcessRuntimeFactory(
     });
     const spawnedProcess = spawnInput.then(async (input) => await spawner.spawn(input));
     void spawnedProcess.catch(() => undefined); // 준비 실패 시 디스패처가 못 받는 거부를 관측만 한다.
-    return createRuntime(task, agent, backend, snapshots, spawnInput, spawnedProcess);
+    return createRuntime(task, agent, backend, spawnInput, spawnedProcess);
   }) as RunnerProcessRuntimeFactory;
   // Adoption, live terminal replay, and offline replay reuse the registered
   // child/config rather than resolving current profile MCP settings.
   factory.recover = (
     task,
     registration,
-    snapshots,
     mode = "adopt",
     phaseObservation,
   ) => {
     const config = registration.config;
     const spawnInput = spawnInputFromConfig(
       stateDirectory,
-      config,
+      { ...config, modelCatalogPath: options.modelCatalogPath },
       options.env.SOUL_RUNNER_LEASE_TIMEOUT_MS,
       options.releasePool,
       storedRuntimeMcpConfig(config),
@@ -286,7 +277,6 @@ export function createRunnerProcessRuntimeFactory(
       task,
       config.agent,
       config.backend,
-      snapshots,
       spawnInput,
       mode === "offline"
         ? null
@@ -297,6 +287,14 @@ export function createRunnerProcessRuntimeFactory(
     ), config.isolation);
   };
   factory.isolationSupported = options.isolationHost !== undefined; // host가 주입됐을 때만
+  factory.antigravityWorkspace = sessionId => {
+    const directory = runnerProcessPaths(stateDirectory, sessionId).sessionDirectory;
+    let conversationId: string | undefined;
+    try { conversationId = readFileSync(join(directory, "antigravity-default-conversation"), "utf8"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    return { conversationId, instructionsPresent: existsSync(join(directory, "antigravity-workspace", "instructions", "chunk-000000.txt")) };
+  };
   return factory;
 }
 
@@ -369,10 +367,9 @@ export function spawnInputFromConfig(
     ...(config.runtimeEnvIdentity ? { runtimeEnvIdentity: config.runtimeEnvIdentity } : {}),
     ...(config.modelCatalogPath ? { modelCatalogPath: config.modelCatalogPath } : {}),
     snapshotPath: config.snapshotPath,
-    codexAdapterMode: config.codexAdapterMode,
+    codexAdapterMode: "app-server",
     ...(config.codexCliPath ? { codexCliPath: config.codexCliPath } : {}),
     ...(config.antigravityCliPath ? { antigravityCliPath: config.antigravityCliPath } : {}),
-    ...(config.opencodeCliPath ? { opencodeCliPath: config.opencodeCliPath } : {}),
     codexDetachedResultRetentionMs: config.codexDetachedResultRetentionMs,
     ...(config.codexAppServerRequestTimeoutMs === undefined
       ? {}
@@ -452,16 +449,6 @@ async function resolveRestrictedClaudeAccountContext(
 export async function applyRunnerHostCall(
   call: RunnerHostCall,
   task: Task,
-  snapshots: {
-    persistRunState(
-      snapshot: EngineRunStateSnapshot,
-      idempotencyKey?: string,
-    ): Promise<void>;
-    persistSessionItems(
-      snapshot: EngineSessionItemsSnapshot,
-      idempotencyKey?: string,
-    ): Promise<void>;
-  },
   options: RunnerProcessRuntimeFactoryOptions,
   registerPostResponse: (continuation: () => Promise<void>) => void = () => undefined,
   restrictedClaudeAccount?: RestrictedClaudeAccountContext,
@@ -542,23 +529,6 @@ export async function applyRunnerHostCall(
   const sessionId = asString(call.args[0], "runner host session id");
   if (sessionId !== expectedSessionId) {
     throw new Error(`runner host session mismatch: ${sessionId}`);
-  }
-  if (call.service === "snapshot") {
-    if (call.operation === "persistRunState") {
-      await snapshots.persistRunState(
-        call.args[1] as EngineRunStateSnapshot,
-        call.correlationId,
-      );
-      return null;
-    }
-    if (call.operation === "persistSessionItems") {
-      await snapshots.persistSessionItems(
-        call.args[1] as EngineSessionItemsSnapshot,
-        call.correlationId,
-      );
-      return null;
-    }
-    throw new Error(`unsupported snapshot host operation: ${call.operation}`);
   }
   const event = call.args[1] as ClaudeClientEvent;
   restoreRunnerEngineEventMetadata(event, call.args[2]);

@@ -1,5 +1,5 @@
 import { CHAT_UI_LIMITS, type ValidationIssue } from "./types.js";
-import { addIssue, codePointLength, hasOwn, inspectJsonValue, isPlainObject, MAX_ISSUES, utf8ByteLength, type UnknownRecord } from "./validate_utils.js";
+import { addIssue, checkDisplayStructure, codePointLength, displayNodeSpecs, hasOwn, inspectJsonValue, isPlainObject, MAX_ISSUES, utf8ByteLength, type UnknownRecord } from "./validate_utils.js";
 
 const KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const DIMENSION_PATTERN = /^[A-Za-z][A-Za-z0-9_:]{0,31}$/;
@@ -302,6 +302,21 @@ function checkExpr(value: unknown, path: string, depth: number, issues: Validati
   args.forEach((arg, index) => checkExpr(arg, `${path}.args[${index}]`, depth + 1, issues));
 }
 
+const nodeSpecs: Record<string, { allowed: string[]; required: string[] }> = {
+  heading: { allowed: ["level", "parts"], required: ["level", "parts"] },
+  text: { allowed: ["parts", "emphasis"], required: ["parts"] },
+  caption: { allowed: ["parts"], required: ["parts"] },
+  group: { allowed: ["layout", "children"], required: ["layout", "children"] },
+  slider: { allowed: ["field", "label"], required: ["field", "label"] },
+  checkbox: { allowed: ["field", "label"], required: ["field", "label"] },
+  form: { allowed: ["items", "submitLabel", "action"], required: ["items", "submitLabel", "action"] },
+  button: { allowed: ["label", "action"], required: ["label", "action"] },
+  entity: { allowed: ["label", "details", "source"], required: ["label", "details"] },
+  citation: { allowed: ["source"], required: ["source"] },
+  ...Object.fromEntries(Object.entries(displayNodeSpecs).map(([kind, [allowed, required]]) => [kind, { allowed, required }])),
+};
+export const CHAT_UI_NODE_KINDS: readonly string[] = Object.keys(nodeSpecs);
+
 function checkNode(value: unknown, path: string, depth: number, count: { nodes: number }, issues: ValidationIssue[]): void {
   if (depth > CHAT_UI_LIMITS.maxNodeDepth) {
     addIssue(issues, path, "노드 중첩이 허용 깊이를 넘습니다.");
@@ -318,30 +333,22 @@ function checkNode(value: unknown, path: string, depth: number, count: { nodes: 
   }
   const base = ["id", "visibleWhen"];
   const kind = value.kind;
-  const fields: Record<string, { allowed: string[]; required: string[] }> = {
-    heading: { allowed: ["level", "parts"], required: ["level", "parts"] },
-    text: { allowed: ["parts", "emphasis"], required: ["parts"] },
-    caption: { allowed: ["parts"], required: ["parts"] },
-    group: { allowed: ["layout", "children"], required: ["layout", "children"] },
-    slider: { allowed: ["field", "label"], required: ["field", "label"] },
-    checkbox: { allowed: ["field", "label"], required: ["field", "label"] },
-    form: { allowed: ["items", "submitLabel", "action"], required: ["items", "submitLabel", "action"] },
-    button: { allowed: ["label", "action"], required: ["label", "action"] },
-    entity: { allowed: ["label", "details", "source"], required: ["label", "details"] },
-    citation: { allowed: ["source"], required: ["source"] },
-  };
-  if (!hasOwn(fields, kind)) {
+  if (!hasOwn(nodeSpecs, kind)) {
     checkObject(value, path, [...base, "kind"], ["id", "kind"], issues);
     addIssue(issues, `${path}.kind`, "지원하지 않는 kind입니다.");
     return;
   }
-  const spec = fields[kind]!;
+  const spec = nodeSpecs[kind]!;
   const allowed = [...base, "kind", ...spec.allowed];
   const required = ["id", "kind", ...spec.required];
   const node = checkObject(value, path, allowed, required, issues);
   if (!node) return;
   checkKey(node.id, `${path}.id`, issues);
   if (hasOwn(node, "visibleWhen")) checkExpr(node.visibleWhen, `${path}.visibleWhen`, 1, issues);
+  if (hasOwn(displayNodeSpecs, kind)) {
+    checkDisplayStructure(node, path, issues, checkTextPart);
+    return;
+  }
 
   if (kind === "heading") {
     if (node.level !== 1 && node.level !== 2 && node.level !== 3) addIssue(issues, `${path}.level`, "heading level은 1, 2, 3 중 하나여야 합니다.");

@@ -1,3 +1,4 @@
+import { Trans, useTranslation } from "react-i18next";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, FrameLoading, FrameNotice } from '@seosoyoung/soul-ui';
 import { navigateDashboard } from '../dashboard-navigation';
@@ -8,7 +9,7 @@ type Bootstrap = { phase: 'idle' } | { phase: 'creating' } | { phase: 'failed'; 
 /**
  * PAS 창에 영구 세션이 하나도 없을 때의 본문. 세 경우를 가른다.
  * - 서버가 기본 세션을 만들 수 있으면(bootstrap_enabled, 사유 없음) 한 번 부르고 그 세션으로 간다.
- * - 만들 수 있게 켜졌지만 모델이 없으면(사유 있음) 코딩 에이전트 연결을 안내한다.
+ * - 만들 수 있게 켜졌지만 모델이 없으면(사유 있음) 코딩 에이전트 로그인을 안내한다. 사유 문장은 그리지 않는다.
  * - 켜져 있지 않으면 설정창의 생성 양식으로 안내한다.
  */
 export function PersistentSessionEmptyState({ api, defaults, isAdmin, onOpenCodingAgents, onCreate }: {
@@ -18,6 +19,7 @@ export function PersistentSessionEmptyState({ api, defaults, isAdmin, onOpenCodi
   onOpenCodingAgents(): void;
   onCreate(): void;
 }) {
+  const { t } = useTranslation();
   const bootstrapEnabled = defaults.bootstrap_enabled === true;
   const reason = defaults.unavailable_reason;
   const canBootstrap = bootstrapEnabled && !reason;
@@ -48,28 +50,36 @@ export function PersistentSessionEmptyState({ api, defaults, isAdmin, onOpenCodi
     if (state.phase === 'failed') return <FrameNotice data-testid="persistent-empty-bootstrap-failed">
       <div className="persistent-empty-state">
         {state.retrying
-          ? <FrameLoading inline label="기본 영구 세션을 다시 만드는 중입니다" data-testid="persistent-empty-retrying" />
-          : <p role="alert" data-v3-selectable-content="true">{`기본 영구 세션을 만들지 못했습니다. ${state.message}`}</p>}
+          ? <FrameLoading inline label={t("persistent.empty.retrying")} data-testid="persistent-empty-retrying" />
+          : <p role="alert" data-v3-selectable-content="true">{t("persistent.empty.createFailed", { detail: state.message })}</p>}
         <Button
           className="aria-disabled:pointer-events-none aria-disabled:opacity-64 aria-disabled:shadow-none"
           aria-disabled={state.retrying ? 'true' : undefined}
           onClick={() => { if (!state.retrying) void run(); }}
-        >다시 시도</Button>
+        >{t("persistent.retry")}</Button>
       </div>
     </FrameNotice>;
-    return <FrameLoading label="기본 영구 세션을 만드는 중입니다" data-testid="persistent-empty-creating" />;
+    return <FrameLoading label={t("persistent.empty.creating")} data-testid="persistent-empty-creating" />;
   }
+  // 서버가 보낸 사유(unavailable_reason)는 기술 문장이라 화면에 그리지 않는다. canBootstrap 판정에만 쓴다.
   if (bootstrapEnabled) return <FrameNotice data-testid="persistent-empty-unavailable">
-    <div className="persistent-empty-state">
-      <p>코딩 에이전트를 연결하면 기본 영구 세션을 만듭니다</p>
-      {reason ? <p className="persistent-empty-reason" data-v3-selectable-content="true">{reason}</p> : null}
-      {isAdmin ? <Button onClick={onOpenCodingAgents}>코딩 에이전트 연결</Button> : null}
+    <div className="persistent-empty-state persistent-empty-state--steps">
+      {isAdmin
+        ? <p><Trans t={t} i18nKey="persistent.empty.signIn" /></p>
+        : <p><Trans t={t} i18nKey="persistent.empty.adminSignIn" /></p>}
+      {isAdmin ? <>
+        <ol className="persistent-empty-steps">
+          <li>{t("persistent.empty.chooseAgent")}</li>
+          <li>{t("persistent.empty.signInStep")}</li>
+        </ol>
+        <Button onClick={onOpenCodingAgents}>{t("persistent.empty.connect")}</Button>
+      </> : null}
     </div>
   </FrameNotice>;
   return <FrameNotice data-testid="persistent-empty-manual">
     <div className="persistent-empty-state">
-      <p>영구 세션이 없습니다</p>
-      <Button onClick={onCreate}>영구 세션 만들기</Button>
+      <p>{t("persistent.empty.none")}</p>
+      <Button onClick={onCreate}>{t("persistent.empty.create")}</Button>
     </div>
   </FrameNotice>;
 }

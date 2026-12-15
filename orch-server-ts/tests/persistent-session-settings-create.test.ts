@@ -4,21 +4,19 @@ import { describe, expect, it } from "vitest";
 import type { ServiceCaller } from "../src/auth/service_caller.js";
 import { ModelPresetAvailabilityError } from "../src/model/model_preset_availability.js";
 import type { SessionCreateRouteResponse } from "../src/session/session_create_route_response.js";
-import {
-  PERSISTENT_INITIAL_INSTRUCTION,
-  PersistentSessionSettingsService,
-} from "../src/session/persistent_session_settings_service.js";
+import { PERSISTENT_INITIAL_INSTRUCTION } from "@soulstream/wire-schema/conversation-visibility";
+import { PersistentSessionSettingsService } from "../src/session/persistent_session_settings_service.js";
 import { registerPersistentSessionSettingsRoutes } from "../src/session/persistent_session_settings_routes.js";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
 
 // POST /api/persistent-sessions keeps the caller's provenance: a body caller_info reaches the
 // ordinary create path unchanged, and its absence leaves the create body exactly as before.
 
-const catalog = repositoryModelCatalog();
-const PAS_AGENT = "seosoyoung-pas";
+const catalog = sampleModelCatalogStore();
+const PAS_AGENT = "agent-s-pas";
 // 조립 지점이 주입하는 기본 실행 노드. 운영 기본값과 다른 값을 써서 주입이 동작함을 본다.
 const CONFIGURED_DEFAULT_NODE = "worker-node";
-const LEGACY_DEFAULT_NODE = "eiaserinnys";
+const LEGACY_DEFAULT_NODE = "node-m";
 
 type Json = Record<string, unknown>;
 
@@ -30,17 +28,23 @@ function buildApp(options: {
   /** Advertised presets that are not usable right now. */
   unavailablePresets?: readonly string[];
   defaultPasAgentId?: string | null;
+  /** Nodes connected to the orchestrator; defaults to the configured node only. */
+  connectedNodes?: readonly string[];
+  bootstrapEnabled?: boolean;
 } = {}): {
   app: FastifyInstance;
   createBodies: Json[];
   sentSettings: Json[];
   service: PersistentSessionSettingsService;
+  profileNodeCalls: string[];
 } {
+  const profileNodeCalls: string[] = [];
   const createBodies: Json[] = [];
   const sentSettings: Json[] = [];
   const rows = new Map<string, Json>();
   let created = 0;
-  const service = new PersistentSessionSettingsService({ defaultExecutionNodeId:CONFIGURED_DEFAULT_NODE,
+  const service = new PersistentSessionSettingsService({ defaultExecutionNodeId:()=>CONFIGURED_DEFAULT_NODE,
+    connectedNodeIds: () => options.connectedNodes ?? [CONFIGURED_DEFAULT_NODE],
     reads: async () => ({
       getSession: async (sessionId: string) => rows.get(sessionId) ?? null,
       listPersistentSessions: async () => [],
@@ -108,9 +112,9 @@ function buildApp(options: {
       },
     },
     profiles: { listAgentProfiles: async (nodeId: string) => {
-      expect(nodeId).toBe(CONFIGURED_DEFAULT_NODE);
+      profileNodeCalls.push(nodeId);
       return options.profiles === null
-        ? undefined : options.profiles ?? { [PAS_AGENT]: { name: "서소영 (PAS)" } };
+        ? undefined : options.profiles ?? { [PAS_AGENT]: { name: "새마음 (PAS)" } };
     } },
     modelCatalog: options.agentId === undefined ? catalog : {
       snapshot: () => {
@@ -120,13 +124,14 @@ function buildApp(options: {
           ? defaults : { ...defaults, agent_id: options.agentId } };
       },
     },
+    ...(options.bootstrapEnabled === undefined ? {} : { bootstrapEnabled: options.bootstrapEnabled }),
     ...(options.defaultPasAgentId === undefined
       ? {}
       : { defaultPasAgentId: options.defaultPasAgentId }),
   } as never);
   const app = Fastify();
   registerPersistentSessionSettingsRoutes(app, { service });
-  return { app, createBodies, sentSettings, service };
+  return { app, createBodies, sentSettings, service, profileNodeCalls };
 }
 
 function ctxNodeId(body: Json): string {
@@ -138,7 +143,7 @@ function createBody(extra: Json = {}): Json {
     display_name: "새 PAS",
     agent_id: PAS_AGENT,
     initial_instruction: "",
-    settings: { default_model: { model_preset: "claude-opus", reasoning_effort: null } },
+    settings: { default_model: { model_preset: "claude-sigma", reasoning_effort: null } },
     ...extra,
   };
 }
@@ -163,6 +168,7 @@ describe("PAS create defaults from the catalog", () => {
     expect(await service.createDefaults()).toMatchObject({
       preferred_agent_id: null,
       unavailable_reason: `프로필 another-pas이(가) 노드 ${CONFIGURED_DEFAULT_NODE}에 없습니다.`,
+      unavailable_reasons: [{ code: "profile_missing", values: { profile: "another-pas", node: CONFIGURED_DEFAULT_NODE } }],
     });
     await app.close();
   });
@@ -183,18 +189,103 @@ describe("PAS create defaults from the catalog", () => {
   });
 });
 
+describe("PAS create defaults pick a connected node", () => {
+  it("keeps the configured node while it is connected", async () => {
+    const { app, service, profileNodeCalls } = buildApp({ connectedNodes: ["a-node", CONFIGURED_DEFAULT_NODE] });
+    expect(await service.createDefaults()).toMatchObject({ node_id: CONFIGURED_DEFAULT_NODE });
+    expect(profileNodeCalls).toEqual([CONFIGURED_DEFAULT_NODE]);
+    await app.close();
+  });
+
+  it("falls back to the first connected node when the configured node is not connected", async () => {
+    const { app, service, profileNodeCalls } = buildApp({ connectedNodes: ["a-node", "b-node"] });
+    expect(await service.createDefaults()).toMatchObject({ node_id: "a-node" });
+    expect(profileNodeCalls).toEqual(["a-node"]);
+    await app.close();
+  });
+
+  it("returns an empty node and asks no node for profiles when none is connected", async () => {
+    const { app, service, profileNodeCalls } = buildApp({ connectedNodes: [] });
+    expect(await service.createDefaults()).toMatchObject({
+      node_id: "", preferred_agent_id: null, unavailable_reason: null,
+    });
+    expect(profileNodeCalls).toEqual([]);
+    await app.close();
+  });
+});
+
+describe("POST /api/persistent-sessions creates on the node the form shows", () => {
+  const post = (app: FastifyInstance, payload: Json = createBody()) =>
+    app.inject({ method: "POST", url: "/api/persistent-sessions", payload });
+
+  it("creates on the first connected node when the configured node is not connected", async () => {
+    const { app, createBodies, profileNodeCalls } = buildApp({ connectedNodes: ["a-node"] });
+    const response = await post(app);
+    expect(response.statusCode).toBe(201);
+    expect(createBodies[0]).toMatchObject({ nodeId: "a-node" });
+    expect(new Set(profileNodeCalls)).toEqual(new Set(["a-node"]));
+    await app.close();
+  });
+
+  it("keeps the configured node while it is connected", async () => {
+    const { app, createBodies } = buildApp({ connectedNodes: ["a-node", CONFIGURED_DEFAULT_NODE] });
+    expect((await post(app)).statusCode).toBe(201);
+    expect(createBodies[0]).toMatchObject({ nodeId: CONFIGURED_DEFAULT_NODE });
+    await app.close();
+  });
+
+  it("refuses with 422 and asks no node for profiles when no node is connected", async () => {
+    const { app, createBodies, profileNodeCalls } = buildApp({ connectedNodes: [] });
+    const response = await post(app);
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toMatchObject({ error: { code: "INVALID_MODEL_PRESET" }, reason: "no_connected_node" });
+    expect(JSON.stringify(response.json())).toContain("연결된 노드가 없습니다. 노드를 연결한 뒤 다시 만드세요.");
+    expect(profileNodeCalls).toEqual([]);
+    expect(createBodies).toEqual([]);
+    await app.close();
+  });
+
+  it("keeps the bootstrap on the configured node instead of the first connected node", async () => {
+    const { app, createBodies, profileNodeCalls } = buildApp({ connectedNodes: ["a-node"], bootstrapEnabled: true });
+    const response = await app.inject({ method: "POST", url: "/api/persistent-sessions/bootstrap", payload: {} });
+    expect(response.statusCode).toBe(201);
+    expect(createBodies[0]).toMatchObject({ nodeId: CONFIGURED_DEFAULT_NODE });
+    expect(profileNodeCalls).not.toContain("a-node");
+    await app.close();
+  });
+
+  it("keeps all unavailable bootstrap reasons and interpolation values alongside the server message", async () => {
+    const { app, service } = buildApp({ bootstrapEnabled: true, profiles: {}, advertisedPresets: [] });
+    const listing = await service.createDefaults();
+    const response = await app.inject({ method: "POST", url: "/api/persistent-sessions/bootstrap", payload: {} });
+    expect(response.statusCode).toBe(409);
+    const defaults = catalog.snapshot().persistent_defaults;
+    const modelIds = [defaults.model_preset, ...defaults.fallback_models.map(model => model.model_preset)];
+    expect(listing.unavailable_reasons).toEqual([
+      { code: "profile_missing", values: { profile: PAS_AGENT, node: CONFIGURED_DEFAULT_NODE } },
+      ...modelIds.map(model => ({ code: "model_missing", values: { model, node: CONFIGURED_DEFAULT_NODE } })),
+    ]);
+    expect(response.json()).toMatchObject({
+      error: { code: "bootstrap_unavailable", message: listing.unavailable_reason },
+      reason: "profile_missing", values: { profile: PAS_AGENT, node: CONFIGURED_DEFAULT_NODE },
+      reasons: listing.unavailable_reasons,
+    });
+    await app.close();
+  });
+});
+
 describe("PAS defaults follow the node's advertised models", () => {
   it("keeps the production result when Claude and Codex are both advertised", async () => {
     const { app, createBodies, sentSettings, service } = buildApp({
-      advertisedPresets: ["claude-opus", "codex-6.2-sol"],
+      advertisedPresets: ["claude-sigma", "codex-6.2-quebec"],
     });
 
     expect(await service.createDefaults()).toMatchObject({
       node_id: CONFIGURED_DEFAULT_NODE,
       preferred_agent_id: PAS_AGENT,
       settings: {
-        default_model: { model_preset: "claude-opus", reasoning_effort: "high" },
-        fallback_models: [{ model_preset: "codex-6.2-sol", reasoning_effort: "high" }],
+        default_model: { model_preset: "claude-sigma", reasoning_effort: "high" },
+        fallback_models: [{ model_preset: "codex-6.2-quebec", reasoning_effort: "high" }],
       },
       unavailable_reason: null,
     });
@@ -206,14 +297,14 @@ describe("PAS defaults follow the node's advertised models", () => {
     });
     expect(response.statusCode).toBe(201);
     expect(createBodies[0]).toMatchObject({
-      model_preset: "claude-opus",
+      model_preset: "claude-sigma",
       reasoningEffort: "high",
     });
     expect(sentSettings.at(-1)).toMatchObject({
       type: "set_persistent_session_settings",
       settings: {
-        default_model: { model_preset: "claude-opus", reasoning_effort: "high" },
-        fallback_models: [{ model_preset: "codex-6.2-sol", reasoning_effort: "high" }],
+        default_model: { model_preset: "claude-sigma", reasoning_effort: "high" },
+        fallback_models: [{ model_preset: "codex-6.2-quebec", reasoning_effort: "high" }],
       },
     });
     await app.close();
@@ -221,12 +312,12 @@ describe("PAS defaults follow the node's advertised models", () => {
 
   it("promotes the Claude preset and passes an explicit empty fallback list on a Claude-only node", async () => {
     const { app, createBodies, sentSettings, service } = buildApp({
-      advertisedPresets: ["claude-opus"],
+      advertisedPresets: ["claude-sigma"],
     });
 
     expect(await service.createDefaults()).toMatchObject({
       settings: {
-        default_model: { model_preset: "claude-opus", reasoning_effort: "high" },
+        default_model: { model_preset: "claude-sigma", reasoning_effort: "high" },
         fallback_models: [],
       },
       unavailable_reason: null,
@@ -238,10 +329,10 @@ describe("PAS defaults follow the node's advertised models", () => {
       payload: createBody({ settings: undefined }),
     });
     expect(response.statusCode).toBe(201);
-    expect(createBodies[0]).toMatchObject({ model_preset: "claude-opus" });
+    expect(createBodies[0]).toMatchObject({ model_preset: "claude-sigma" });
     expect(sentSettings.at(-1)).toMatchObject({
       settings: {
-        default_model: { model_preset: "claude-opus", reasoning_effort: "high" },
+        default_model: { model_preset: "claude-sigma", reasoning_effort: "high" },
         fallback_models: [],
       },
     });
@@ -249,11 +340,11 @@ describe("PAS defaults follow the node's advertised models", () => {
   });
 
   it("uses the catalog fallback preset as the default on a Codex-only node", async () => {
-    const { app, service, createBodies, sentSettings } = buildApp({ advertisedPresets: ["codex-6.2-sol"] });
+    const { app, service, createBodies, sentSettings } = buildApp({ advertisedPresets: ["codex-6.2-quebec"] });
 
     expect(await service.createDefaults()).toMatchObject({
       settings: {
-        default_model: { model_preset: "codex-6.2-sol", reasoning_effort: "high" },
+        default_model: { model_preset: "codex-6.2-quebec", reasoning_effort: "high" },
         fallback_models: [],
       },
       unavailable_reason: null,
@@ -264,10 +355,10 @@ describe("PAS defaults follow the node's advertised models", () => {
       payload: createBody({ settings: undefined }),
     });
     expect(response.statusCode).toBe(201);
-    expect(createBodies[0]).toMatchObject({ model_preset: "codex-6.2-sol", reasoningEffort: "high" });
+    expect(createBodies[0]).toMatchObject({ model_preset: "codex-6.2-quebec", reasoningEffort: "high" });
     expect(sentSettings.at(-1)).toMatchObject({
       settings: {
-        default_model: { model_preset: "codex-6.2-sol", reasoning_effort: "high" },
+        default_model: { model_preset: "codex-6.2-quebec", reasoning_effort: "high" },
         fallback_models: [],
       },
     });
@@ -276,13 +367,13 @@ describe("PAS defaults follow the node's advertised models", () => {
 
   it("keeps no default on a Gemini-only node and creates when Gemini is requested", async () => {
     const { app, createBodies, service } = buildApp({
-      advertisedPresets: ["gemini-4-carbon"],
+      advertisedPresets: ["gemini-4-lima"],
     });
 
     const defaults = await service.createDefaults();
     expect(defaults.settings.default_model).toEqual({ model_preset: null, reasoning_effort: null });
     expect(defaults.settings.fallback_models).toEqual([]);
-    expect(defaults.unavailable_reason).toContain("claude-opus");
+    expect(defaults.unavailable_reason).toContain("claude-sigma");
 
     const missing = await app.inject({
       method: "POST",
@@ -295,22 +386,22 @@ describe("PAS defaults follow the node's advertised models", () => {
       method: "POST",
       url: "/api/persistent-sessions",
       payload: createBody({
-        settings: { default_model: { model_preset: "gemini-4-carbon", reasoning_effort: null } },
+        settings: { default_model: { model_preset: "gemini-4-lima", reasoning_effort: null } },
       }),
     });
     expect(response.statusCode).toBe(201);
-    expect(createBodies[0]).toMatchObject({ model_preset: "gemini-4-carbon" });
+    expect(createBodies[0]).toMatchObject({ model_preset: "gemini-4-lima" });
     await app.close();
   });
 
   it("rejects an explicitly requested preset the node does not advertise", async () => {
-    const { app } = buildApp({ advertisedPresets: ["claude-opus"] });
+    const { app } = buildApp({ advertisedPresets: ["claude-sigma"] });
 
     const response = await app.inject({
       method: "POST",
       url: "/api/persistent-sessions",
       payload: createBody({
-        settings: { default_model: { model_preset: "codex-6.2-sol", reasoning_effort: null } },
+        settings: { default_model: { model_preset: "codex-6.2-quebec", reasoning_effort: null } },
       }),
     });
     expect(response.statusCode).toBe(422);
@@ -336,7 +427,7 @@ describe("POST /api/persistent-sessions caller provenance", () => {
     const { app, createBodies } = buildApp();
     const callerInfo = {
       source: "channel_observer",
-      agent_node: "eiaserinnys",
+      agent_node: "node-m",
       display_name: "채널 관찰자",
       user_id: null,
       avatar_url: "/api/system/portraits/channel_observer",
@@ -384,7 +475,7 @@ describe("POST /api/persistent-sessions caller provenance", () => {
     expect(createBodies).toEqual([{
       profile: PAS_AGENT,
       nodeId: CONFIGURED_DEFAULT_NODE,
-      model_preset: "claude-opus",
+      model_preset: "claude-sigma",
       reasoningEffort: "high",
       initial_instruction: PERSISTENT_INITIAL_INSTRUCTION,
     }]);

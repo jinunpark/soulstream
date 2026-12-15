@@ -53,10 +53,16 @@ authorization-code flow with PKCE. Discover the issuer at
 The registered `client_name` is shown on the person's consent screen.
 
 Request `conversations`, `cards:read`, `folders:read`, and/or `usage:read` at
-`GET /api/oauth/authorize`. The interaction uses the existing Google dashboard
-login and checks `ALLOWED_EMAIL` again before showing consent. Allowing returns
-the authorization code to the loopback callback; cancelling returns the
-standard `access_denied` error. Exchange the code at `POST /api/oauth/token`
+`GET /api/oauth/authorize` in the user's browser. Soulstream uses the browser's
+dashboard session if the user is already signed in. Otherwise, Soulstream opens
+the dashboard sign-in page, where the user can choose an enabled OpenID Connect
+(OIDC) provider or use the dashboard password if password sign-in is enabled.
+An OIDC sign-in must resolve to a Soulstream account with access. After sign-in,
+the browser resumes the OAuth request and shows the client name and requested
+permissions for the signed-in account.
+
+Allowing returns the authorization code to the loopback callback. Cancelling
+returns the standard `access_denied` error. Exchange the code at `POST /api/oauth/token`
 with the original redirect URI and PKCE verifier. The response contains an
 opaque bearer access token and a rotating refresh token. Access tokens last one
 hour, refresh tokens rotate with a 30-day idle lifetime, and the grant lasts 365
@@ -78,8 +84,6 @@ named event types, and control frames (`stream_meta`, `replay_gap`,
 `usage_summary` snapshots and `session_statistics_updated` refetch hints.
 `conversations` authorizes the conversation provider routes documented below.
 OAuth tokens do not authorize the legacy session intervention or MCP routes.
-See the [OAuth authentication path map](pathmaps/oauth-authentication.md) for
-the server-side flow and caller identity fields.
 
 ## Typical bot flow
 
@@ -123,7 +127,7 @@ Common optional new-session fields are:
 | `system_prompt` | string | Add a session system prompt. |
 | `model` | string | Explicit model override accepted by the execution proxy. |
 | `model_preset` | string | Select the new session's model, backend, and environment preset. |
-| `reasoningEffort` | string | Codex reasoning effort: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`. |
+| `reasoningEffort` | string | Codex reasoning effort: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or `persistent`. |
 | `caller_info` | object | Structured caller metadata. The proxy derives basic metadata when omitted. |
 | `context_items` | object array | Additional structured context items. |
 

@@ -1,15 +1,14 @@
 import type { AgentLoginService } from "../agent_login/service.js";
-import type { AgentConfigService } from "../agent_config_service.js";
 import type { AgentRegistry } from "../agent_registry.js";
 import type { NewSessionAgentProfileSource } from "../agent_profile_source.js";
 import type { FileAttachmentStore } from "../attachments/file_manager.js";
 import type { ClaudeAuthService } from "../auth/claude_auth.js";
+import type { ProviderUsageService } from "../auth/provider_usage.js";
 import type { ClaudeAccountService } from "../claude_accounts/index.js";
 import type { ClaudeLoginService } from "../claude_accounts/login_service.js";
 import type { Env } from "../config.js";
 import type { ClaudeSessionClientRegistry } from "../engine/claude_session_client_registry.js";
-import type { CodexCliPathResolution } from "@soulstream/executable-path";
-import type { AntigravityCliPathResolution } from "../engine/antigravity_cli_path.js";
+import type { AntigravityCliPathResolution, CodexCliPathResolution } from "@soulstream/executable-path";
 import type { McpRuntime } from "../mcp/runtime.js";
 import type { McpConfigService } from "../mcp_config_service.js";
 import type { ModelCatalog } from "../model_catalog.js";
@@ -66,8 +65,8 @@ export interface WorkerComposition extends TaskRuntimeComposition {
   claudeAccounts?: ClaudeAccountService;
   claudeLoginService?: ClaudeLoginService;
   agentLoginService?: AgentLoginService;
+  providerUsage: ProviderUsageService;
   realtimeBroker: RealtimeBroker;
-  agentConfigService: AgentConfigService;
   mcpRuntime: McpRuntime;
   scheduleService: SoulstreamScheduleService;
   sessionPageBindingService: SessionPageBindingService;

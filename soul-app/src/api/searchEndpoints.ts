@@ -2,18 +2,15 @@ import type { ApiRequestContext } from './clientCore';
 import { toSession } from './mappers';
 import type { Session } from './types';
 import type { SearchMatchSource } from '../../../packages/search-contract/src/search_core';
+import {
+  buildCogitoSearchQuery,
+  buildSessionListSearchQuery,
+  type SessionMessageSearchParams,
+  type SessionMetadataSearchParams,
+} from '../../../packages/search-contract/src/search_model';
+import type { SearchResultItem } from '../../../packages/search-contract/src/session_search';
+import type { SessionSearchResult } from '../../../packages/search-contract/src/session_search_result';
 import { asRecord } from '../../../packages/wire-schema/src/json_record';
-
-export interface SessionMetadataSearchParams {
-  query: string;
-  folderId?: string | null;
-  nodeId?: string | null;
-  statuses?: readonly string[];
-  backends?: readonly string[];
-  updatedAfter?: string | null;
-  limit?: number;
-  offset?: number;
-}
 
 export interface SessionMetadataSearchPage {
   sessions: Session[];
@@ -22,41 +19,10 @@ export interface SessionMetadataSearchPage {
   nextCursor: string | null;
 }
 
-export interface SessionMessageSearchParams {
-  query: string;
-  topK?: number;
-  eventCategories?: readonly string[] | null;
-  searchSessionId?: boolean;
-  includeTurnSummaries?: boolean;
-  includeHighlight?: boolean;
-  includeStory?: boolean;
-  includeSessionResults?: boolean;
-  sessionSearchMode?: 'lexical' | 'expanded';
-  sessionFilters?: SessionSearchFilters;
-}
-
-export interface SessionSearchFilters {
-  folderId?: string | null;
-  nodeId?: string | null;
-  statuses?: readonly string[];
-  backends?: readonly string[];
-  updatedAfter?: string | null;
-}
-
-export interface SessionMessageSearchResult {
-  sessionId: string;
-  eventId: number;
-  eventType: string;
-  matchSource: SearchMatchSource;
-  preview: string;
-  score: number;
-}
-
 export interface SessionMessageSearchResponse {
-  results: SessionMessageSearchResult[];
-  navigationResults: SearchNavigationResult[];
-  sessionResults: SessionSearchProjection[];
-  searchStatus: SessionMessageSearchStatus | null;
+  session_results: SessionSearchResult[];
+  results: SearchResultItem[];
+  search_status: SessionMessageSearchStatus | null;
 }
 
 export interface SessionMessageSearchStatus {
@@ -74,33 +40,6 @@ export interface SessionMessageSearchStatus {
   dbCancelFailed: boolean;
 }
 
-export interface SessionSearchProjection {
-  sessionId: string;
-  title: string;
-  excerpt: string;
-  folderId: string | null;
-  nodeId: string | null;
-  status: string | null;
-  backend: string | null;
-  updatedAt: string | null;
-  folderTitle: string | null;
-  parentSessionId: string | null;
-  bestMatch: {
-    eventId: number | null;
-    matchSource: string;
-    excerpt: string;
-  };
-  sessionUrl: string;
-}
-
-export type SearchNavigationResult = {
-    kind: 'folder';
-    id: string;
-    title: string;
-    folderId: string;
-    projectPageId: string;
-  };
-
 type SessionListPayload = {
   sessions?: Array<Record<string, unknown>>;
   sessionList?: Array<Record<string, unknown>>;
@@ -111,7 +50,6 @@ type SessionListPayload = {
 
 type MessageSearchPayload = {
   results?: Array<Record<string, unknown>>;
-  navigation_results?: Array<Record<string, unknown>>;
   session_results?: Array<Record<string, unknown>>;
   search_status?: Record<string, unknown>;
 };
@@ -126,18 +64,7 @@ export function createSearchEndpoints({
       params: SessionMetadataSearchParams,
       signal?: AbortSignal,
     ): Promise<SessionMetadataSearchPage> => {
-      const query = new URLSearchParams({ search: params.query });
-      if (params.folderId) query.set('folder_id', params.folderId);
-      if (params.nodeId) query.set('node_id', params.nodeId);
-      if (params.statuses && params.statuses.length > 0) {
-        query.set('status', params.statuses.join(','));
-      }
-      if (params.backends && params.backends.length > 0) {
-        query.set('backend', params.backends.join(','));
-      }
-      if (params.updatedAfter) query.set('updated_after', params.updatedAfter);
-      if (params.limit !== undefined) query.set('limit', String(params.limit));
-      if (params.offset !== undefined) query.set('offset', String(params.offset));
+      const query = buildSessionListSearchQuery(params);
       const response = await authFetch(`${base}/api/sessions?${query.toString()}`, {
         signal,
       });
@@ -162,42 +89,7 @@ export function createSearchEndpoints({
       params: SessionMessageSearchParams,
       signal?: AbortSignal,
     ): Promise<SessionMessageSearchResponse> => {
-      const query = new URLSearchParams({
-        q: params.query,
-        top_k: String(params.topK ?? 20),
-        search_session_id: String(params.searchSessionId ?? true),
-        include_session_results: String(params.includeSessionResults ?? true),
-      });
-      if (params.sessionSearchMode) {
-        query.set('session_search_mode', params.sessionSearchMode);
-      }
-      if (params.sessionFilters) {
-        const filters = params.sessionFilters;
-        if (filters.folderId) query.set('session_folder_id', filters.folderId);
-        if (filters.nodeId) query.set('session_node_id', filters.nodeId);
-        if (filters.statuses && filters.statuses.length > 0) {
-          query.set('session_statuses', filters.statuses.join(','));
-        }
-        if (filters.backends && filters.backends.length > 0) {
-          query.set('session_backends', filters.backends.join(','));
-        }
-        if (filters.updatedAfter) query.set('session_updated_after', filters.updatedAfter);
-      }
-      if (
-        params.eventCategories !== null &&
-        params.eventCategories !== undefined
-      ) {
-        query.set('event_categories', params.eventCategories.join(','));
-      }
-      if (params.includeTurnSummaries) {
-        query.set('include_turn_summaries', 'true');
-      }
-      if (params.includeHighlight) {
-        query.set('include_highlight', 'true');
-      }
-      if (params.includeStory) {
-        query.set('include_story', 'true');
-      }
+      const query = buildCogitoSearchQuery(params);
       const response = await authFetch(`${base}/cogito/search?${query.toString()}`, {
         signal,
       });
@@ -206,73 +98,40 @@ export function createSearchEndpoints({
         'searchSessionMessages',
       );
       return {
-        results: (payload.results ?? []).flatMap(toMessageSearchResult),
-        navigationResults: (payload.navigation_results ?? [])
-          .flatMap(toNavigationSearchResult),
-        sessionResults: (payload.session_results ?? [])
-          .flatMap(toSessionSearchProjection),
-        searchStatus: toSessionMessageSearchStatus(payload.search_status),
+        session_results: (payload.session_results ?? [])
+          .flatMap(toSessionSearchResult),
+        results: (payload.results ?? []).flatMap(toSearchResultItem),
+        search_status: toSessionMessageSearchStatus(payload.search_status),
       };
     },
   };
 }
 
-function toNavigationSearchResult(
+function toSearchResultItem(
   row: Record<string, unknown>,
-): SearchNavigationResult[] {
-  const kind = stringValue(row.kind);
-  const id = stringValue(row.id);
-  const title = stringValue(row.title);
-  const folderId = stringValue(row.folder_id ?? row.folderId);
-  const projectPageId = stringValue(row.project_page_id ?? row.projectPageId);
-  if (!id || !title || !folderId || !projectPageId) return [];
-  if (kind !== 'folder') return [];
-  return [{ kind, id, title, folderId, projectPageId }];
-}
-
-function toMessageSearchResult(
-  row: Record<string, unknown>,
-): SessionMessageSearchResult[] {
-  const sessionId = stringValue(row.session_id ?? row.sessionId);
-  const eventId = numberValue(row.event_id ?? row.eventId);
+): SearchResultItem[] {
+  const sessionId = stringValue(row.session_id);
+  const eventId = numberValue(row.event_id);
   if (!sessionId || eventId === null) return [];
   return [{
-    sessionId,
-    eventId,
-    eventType: stringValue(row.event_type ?? row.eventType) ?? 'message',
-    matchSource: normalizeSearchMatchSource(
-      row.match_source ?? row.matchSource,
+    session_id: sessionId,
+    event_id: eventId,
+    score: numberValue(row.score) ?? 0,
+    preview: stringValue(row.preview) ?? '',
+    event_type: stringValue(row.event_type) ?? 'message',
+    match_source: normalizeSearchMatchSource(
+      row.match_source,
       typeof __DEV__ !== 'undefined' && __DEV__,
     ),
-    preview: stringValue(row.preview) ?? '',
-    score: numberValue(row.score) ?? 0,
   }];
 }
 
-function toSessionSearchProjection(
+function toSessionSearchResult(
   row: Record<string, unknown>,
-): SessionSearchProjection[] {
-  const sessionId = stringValue(row.session_id ?? row.sessionId);
-  if (!sessionId) return [];
-  const bestMatch = asRecord(row.best_match ?? row.bestMatch) ?? {};
-  return [{
-    sessionId,
-    title: stringValue(row.title) ?? '제목 없음',
-    excerpt: stringValue(row.excerpt) ?? '',
-    folderId: stringValue(row.folder_id ?? row.folderId),
-    nodeId: stringValue(row.node_id ?? row.nodeId),
-    status: stringValue(row.status),
-    backend: stringValue(row.backend),
-    updatedAt: stringValue(row.updated_at ?? row.updatedAt),
-    folderTitle: stringValue(row.folder_title ?? row.folderTitle),
-    parentSessionId: stringValue(row.parent_session_id ?? row.parentSessionId),
-    bestMatch: {
-      eventId: numberValue(bestMatch.event_id ?? bestMatch.eventId),
-      matchSource: stringValue(bestMatch.match_source ?? bestMatch.matchSource) ?? 'session',
-      excerpt: stringValue(bestMatch.excerpt) ?? stringValue(row.excerpt) ?? '',
-    },
-    sessionUrl: stringValue(row.session_url ?? row.sessionUrl) ?? '',
-  }];
+): SessionSearchResult[] {
+  const result = row as unknown as SessionSearchResult;
+  if (!stringValue(result.session_id)) return [];
+  return [result];
 }
 
 function toSessionMessageSearchStatus(

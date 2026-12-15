@@ -21,11 +21,14 @@ import {
   type ReactNode,
 } from "react";
 import { resetCardExecutions } from "../cards/card-execution";
+import { readServerError, ServerHttpError } from "../lib/server-http-error";
 import { clearAllDetailCursorStores } from "./detail-cursor-store";
+import { clearBootstrapCache, consumeBootstrapSection, fetchBootstrap } from "../lib/bootstrap-client";
 
 export interface DashboardAccess {
   restricted: boolean;
-  allowedFolderIds: string[];
+  /** Exact effective scope for this response. Never expand descendants on the client. */
+  allowedFolderIds: readonly string[];
 }
 
 export interface AuthUser {
@@ -44,8 +47,11 @@ export interface AuthContextValue {
   /** dev-login 사용 가능 여부 (서버 플래그 기반) */
   devModeEnabled: boolean;
   /** 설치 비밀번호 로그인 사용 가능 여부 (서버 플래그 기반) */
+  ldapLoginEnabled?: boolean;
+  ldapLogin?: (username:string,password:string)=>Promise<void>;
   passwordLoginEnabled: boolean;
   tailscaleAuthEnabled: boolean;
+  oidcProviders: Array<{ id: string; name: string }>;
   /** 인증 완료 여부 */
   isAuthenticated: boolean;
   /** 현재 사용자 정보 */
@@ -79,6 +85,7 @@ function shouldRecheckAuth(input: RequestInfo | URL): boolean {
 
   return url.origin === window.location.origin
     && url.pathname.startsWith("/api/")
+    && url.pathname !== "/api/bootstrap"
     && url.pathname !== "/api/auth/config"
     && url.pathname !== "/api/auth/status";
 }
@@ -108,8 +115,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [isLoading, setIsLoading] = useState(true);
   const [authEnabled, setAuthEnabled] = useState(false);
   const [devModeEnabled, setDevModeEnabled] = useState(false);
+  const [ldapLoginEnabled,setLdapLoginEnabled] = useState(false);
   const [passwordLoginEnabled, setPasswordLoginEnabled] = useState(false);
   const [tailscaleAuthEnabled, setTailscaleAuthEnabled] = useState(false);
+  const [oidcProviders, setOidcProviders] = useState<Array<{ id: string; name: string }>>([]);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const isAuthenticatedRef = useRef(false);
@@ -131,6 +140,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       const authenticated = readAuthenticatedStatus(status);
 
       if (!authenticated && isAuthenticatedRef.current) {
+        clearBootstrapCache();
         clearAllDetailCursorStores();
         resetCardExecutions();
       }
@@ -155,6 +165,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       credentials: "same-origin",
     });
     if (!res.ok) throw new Error(`Logout failed: ${res.status}`);
+    clearBootstrapCache();
     clearAllDetailCursorStores();
     resetCardExecutions();
     isAuthenticatedRef.current = false;
@@ -180,6 +191,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
     [refreshAuthStatus],
   );
 
+  const ldapLogin = useCallback(async (username:string,password:string) => {
+    const res = await orchestratorFetch(fetch,"/api/auth/ldap-login", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({username,password}), credentials:"same-origin",
+    });
+    if (!res.ok) throw new ServerHttpError(res.status,readServerError(await res.json().catch(()=>null)));
+    await refreshAuthStatus();
+  },[refreshAuthStatus]);
+
   const passwordLogin = useCallback(
     async (password: string) => {
       const res = await orchestratorFetch(fetch,"/api/auth/password-login", {
@@ -189,8 +209,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
         credentials: "same-origin",
       });
       if (!res.ok) {
-        const data = await res.json().catch(() => ({ detail: "Unknown error" }));
-        throw new Error(data.detail ?? `Password login failed: ${res.status}`);
+        const data = await res.json().catch(() => null);
+        throw new ServerHttpError(res.status, readServerError(data));
       }
       await refreshAuthStatus();
     },
@@ -212,36 +232,37 @@ export function AuthProvider({ children }: AuthProviderProps) {
     };
     globalThis.fetch = observedFetch;
 
+    async function readAuthJson(path: string, label: string) {
+      const response = await orchestratorFetch(fetch, path, { credentials: "same-origin" });
+      if (!response.ok) throw Object.assign(new Error(`${label} fetch failed: ${response.status}`), {status: response.status});
+      return response.json();
+    }
+
     async function initialize(recovery = false) {
       try {
-        // 1. /api/auth/config로 인증 활성 여부 확인
-        const configRes = await orchestratorFetch(fetch,"/api/auth/config", {
-          credentials: "same-origin",
-        });
-        if (!configRes.ok) throw Object.assign(new Error(`Config fetch failed: ${configRes.status}`), {status: configRes.status});
-        const config = await configRes.json();
+        if (!recovery) await fetchBootstrap();
+        if (!isMounted) return;
+        const boot = recovery ? null : consumeBootstrapSection("auth");
+        const config = boot?.config ?? await readAuthJson("/api/auth/config", "Config");
 
         if (!isMounted) return;
 
         setAuthEnabled(config.authEnabled);
         setDevModeEnabled(config.devModeEnabled ?? false);
+        setLdapLoginEnabled(config.ldapLoginEnabled === true);
         setPasswordLoginEnabled(config.passwordLoginEnabled ?? false);
         setTailscaleAuthEnabled(config.tailscaleAuthEnabled ?? false);
+        setOidcProviders(config.oidcProviders ?? []);
 
         if (config.authEnabled) {
-          // 2. 인증 활성 → /api/auth/status로 현재 인증 상태 확인
-          const statusRes = await orchestratorFetch(fetch,"/api/auth/status", {
-            credentials: "same-origin",
-          });
-          if (!statusRes.ok) throw Object.assign(new Error(`Status fetch failed: ${statusRes.status}`), {status: statusRes.status});
-          const status = await statusRes.json();
+          const status = boot?.status ?? await readAuthJson("/api/auth/status", "Status");
 
           if (!isMounted) return;
           const authenticated = readAuthenticatedStatus(status);
           isAuthenticatedRef.current = authenticated;
           authRejectedRef.current = !isAuthenticatedRef.current;
           setIsAuthenticated(authenticated);
-          setUser(status.user ?? null);
+          setUser((status.user ?? null) as AuthUser | null);
         } else {
           // 인증 비활성 → 바이패스 (로그인 없이 접근)
           isAuthenticatedRef.current = true;
@@ -285,8 +306,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
         isLoading,
         authEnabled,
         devModeEnabled,
+        ldapLoginEnabled,
+        ldapLogin,
         passwordLoginEnabled,
         tailscaleAuthEnabled,
+        oidcProviders,
         isAuthenticated,
         user,
         refreshAuthStatus,

@@ -2,10 +2,8 @@ import postgres from "postgres";
 
 import { createLiveAttachmentReadOptions } from "../../src/runtime/live_attachment_read_provider.js";
 import { createLiveAttachmentReadRepository } from "../../src/runtime/live_attachment_read_repository.js";
-import {
-  createLiveDashboardAccessProvider,
-  createPostgresDashboardUserRepository,
-} from "../../src/runtime/live_dashboard_access_provider.js";
+import { createLiveAdminUsersRepository } from "../../src/runtime/live_admin_users_route_provider.js";
+import { createLiveDashboardAccessProvider } from "../../src/runtime/live_dashboard_access_provider.js";
 import { createLiveDbSqlResolver, type LivePostgresSql } from "../../src/runtime/live_db_sql.js";
 import { createSessionResourceAccessProvider } from "../../src/session/session_resource_access.js";
 
@@ -14,18 +12,19 @@ export async function createLiveTestAttachmentService(
   allowedFolders: Readonly<Record<string, readonly string[]>>,
 ) {
   const pgSql = sql as unknown as ReturnType<typeof postgres>;
-  await pgSql.unsafe(`
-    CREATE TABLE IF NOT EXISTS users (
-      email TEXT PRIMARY KEY,
-      is_admin BOOLEAN NOT NULL DEFAULT FALSE,
-      allowed_folder_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[]
-    )
-  `);
   for (const [email, folderIds] of Object.entries(allowedFolders)) {
     await pgSql`
-      INSERT INTO users (email, is_admin, allowed_folder_ids)
-      VALUES (${email}, FALSE, ${pgSql.array([...folderIds])}::TEXT[])
-      ON CONFLICT (email) DO UPDATE SET is_admin=FALSE, allowed_folder_ids=EXCLUDED.allowed_folder_ids
+      WITH member AS (
+        INSERT INTO users (email) VALUES (${email}) ON CONFLICT (email)
+        DO UPDATE SET is_admin=false RETURNING id
+      ), role AS (
+        INSERT INTO roles (name) VALUES (${email}) RETURNING id
+      ), assigned AS (
+        INSERT INTO role_assignments(role_id,principal_kind,principal_id)
+        SELECT role.id,'user',member.id FROM role,member
+      )
+      INSERT INTO role_entries(role_id,resource_kind,resource_id,level)
+      SELECT role.id,'folder',unnest(${pgSql.array([...folderIds])}::TEXT[]),'view' FROM role
     `;
   }
   const resolver = createLiveDbSqlResolver({ sql });
@@ -36,7 +35,7 @@ export async function createLiveTestAttachmentService(
       requireConfig: (key: string) => { throw new Error(`unexpected config lookup for ${key}`); },
     },
     jwt: { issueToken: () => "unused", verifyToken: () => null },
-    repository: createPostgresDashboardUserRepository({ sql: pgSql as never }),
+    repository: createLiveAdminUsersRepository({ sqlResolver: resolver }),
   });
   const sessionResourceAccessProvider = createSessionResourceAccessProvider({
     accessProvider: dashboardAccessProvider,

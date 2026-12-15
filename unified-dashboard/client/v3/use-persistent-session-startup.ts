@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
-import { useAuth } from '@seosoyoung/soul-ui';
+import { useTranslation } from "react-i18next";
+import { useEffect, useMemo, useRef } from 'react';
+import { peekBootstrapSection, useAuth } from '@seosoyoung/soul-ui';
 import { parseSessionSearchIntent } from '@soulstream/search-contract';
 import { createPersistentSessionsApi, type PersistentSessionList } from '../lib/persistent-sessions';
 import { readPersistentSessionDevicePreferences } from '../lib/persistent-session-device-preferences';
@@ -7,7 +8,11 @@ import { navigateDashboard } from '../dashboard-navigation';
 import { useV3Notifications } from './use-v3-notifications';
 import { readDashboardLinkIntent } from './dashboard-link-intent';
 
+const CONSTELLATION_MIN_WIDTH = 768;
+
 export function usePersistentSessionStartup(pathname: string) {
+  const { i18n } = useTranslation();
+  const api = useMemo(() => createPersistentSessionsApi(fetch, i18n.t), [i18n]);
   const { user, isLoading, isAuthenticated, refreshAuthStatus } = useAuth();
   const { toast, notify } = useV3Notifications(refreshAuthStatus);
   const consumed = useRef(false);
@@ -18,9 +23,15 @@ export function usePersistentSessionStartup(pathname: string) {
     if (pathname !== '/' || parseSessionSearchIntent(window.location.href) || hasDashboardIntent) { consumed.current = true; return; }
     if (isLoading || !isAuthenticated || !user?.email) return;
     const preferences = readPersistentSessionDevicePreferences(user.email);
-    if (!preferences.openOnStart) { consumed.current = true; return; }
+    if (preferences.startScreen === 'board') { consumed.current = true; return; }
+    if (preferences.startScreen === 'constellation') {
+      consumed.current = true;
+      if (window.innerWidth >= CONSTELLATION_MIN_WIDTH) navigateDashboard('/constellation', true);
+      return;
+    }
     let current = true;
-    request.current ??= createPersistentSessionsApi().list();
+    const seeded = peekBootstrapSection('persistentSessions') as PersistentSessionList | null;
+    request.current ??= seeded ? Promise.resolve(seeded) : api.list();
     void request.current.then(({ sessions }) => {
       if (!current || consumed.current) return;
       consumed.current = true;
@@ -33,6 +44,6 @@ export function usePersistentSessionStartup(pathname: string) {
       notify(error instanceof Error ? error.message : String(error));
     });
     return () => { current = false; };
-  }, [isAuthenticated, isLoading, notify, pathname, user?.email]);
+  }, [api, isAuthenticated, isLoading, notify, pathname, user?.email]);
   return toast;
 }

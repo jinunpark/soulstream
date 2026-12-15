@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { ApiClient } from '../api/client';
 import type { InitialFolderContext } from '../api/initialFolderContext';
+import type { Folder } from '../api/types';
 import { toSession } from '../api/mappers';
 import type { PageReadResult } from '../api/pageEndpoints';
 import type {
@@ -10,21 +11,14 @@ import type {
 } from '../api/plannerTypes';
 import { requirePlannerFolderId } from '../api/plannerFolderIdentity';
 import {
-  mergeDailyPageProjection,
-  patchDailyMemoProjection,
-} from '../lib/planner-daily-projection';
-import {
   acknowledgeFolderSessionProjection,
   addFolderSessionProjection,
   capturePlannerProjection,
   completeFolderProjection,
   deleteFolderSessionProjection,
   moveFolderSessionProjection,
-  patchProjectPageProjection,
-  patchFolderBlocksProjection,
   renameFolderSessionProjection,
   replaceFolderProjection,
-  setFolderDailyMembership,
   setFolderStarredProjection,
   type PlannerProjectionState,
 } from '../lib/planner-mutation-projection';
@@ -53,8 +47,8 @@ import {
   projectDescriptionBlocks,
 } from './plannerActionModels';
 import { createPlannerCatalogActions } from './plannerCatalogActions';
-import { savePlannerSessionDefaults } from '../lib/planner-session-defaults';
 import { captureAuthScope, useAuthScopeGeneration } from '../lib/auth-scope';
+import { translate } from '../i18n/appI18n';
 
 export function usePlannerActions(api: ApiClient | null, requestedScopeGeneration?: string) {
   const currentScopeGeneration = useAuthScopeGeneration();
@@ -72,11 +66,11 @@ export function createPlannerActions(
   const isCurrent = () => isPlannerStoreScopeCurrent(scopeGeneration)
     && isSessionStoreScopeCurrent(scopeGeneration);
   const assertCurrent = () => {
-    if (!isCurrent()) throw new Error('인증 범위가 변경되어 이전 폴더 요청을 취소했습니다.');
+    if (!isCurrent()) throw new Error(translate('app-planner:error.staleFolderRequest'));
   };
   const requireApi = () => {
     assertCurrent();
-    if (!api) throw new Error('서버 연결을 먼저 설정해 주세요.');
+    if (!api) throw new Error(translate('app-settings:ownedAgentsSettingsSection.setUpAServerConnectionFirst'));
     return api;
   };
   const plannerSnapshot = (): PlannerProjectionState => {
@@ -126,22 +120,21 @@ export function createPlannerActions(
   const restoreSessionSnapshot = (snapshot: ReturnType<typeof captureSessionSnapshot>) => {
     if (isCurrent()) setSessionProjectionForScope(scopeGeneration, snapshot);
   };
-  const sessionTransaction = async <TResult>(
+  const projectionSnapshot = () => ({ planner: plannerSnapshot(), session: sessionSnapshot() });
+  const restoreProjection = (snapshot: ReturnType<typeof projectionSnapshot>) => {
+    if (!isCurrent()) return;
+    applyPlanner(snapshot.planner);
+    restoreSessionSnapshot(snapshot.session);
+  };
+  const sessionTransaction = <TResult>(
     project: () => void,
     mutate: () => Promise<TResult>,
-  ): Promise<TResult> => {
-    const plannerBefore = plannerSnapshot();
-    const sessionBefore = sessionSnapshot();
-    project();
-    try {
-      return await mutate();
-    } catch (error) {
-      if (isCurrent()) {
-        applyPlanner(plannerBefore);
-        restoreSessionSnapshot(sessionBefore);
-      }
-      throw error;
-    }
+  ): Promise<TResult> => runPlannerMutationTransaction({
+    capture: projectionSnapshot, project, mutate, restore: restoreProjection,
+  });
+  const replaceCatalogFolders = (update: (folders: Folder[]) => Folder[]) => {
+    const catalog = useSessionStore.getState().catalog;
+    useSessionStore.setState({ catalog: { ...catalog, folders: update(catalog.folders) } });
   };
 
   return {
@@ -152,23 +145,30 @@ export function createPlannerActions(
       folderId: string;
       projectPageId: string;
       initialContext?: InitialFolderContext;
-      dailyDate?: string;
       creation?: import('../api/plannerMutationPort').FolderCreationAttempt;
     }) => {
       const client = requireApi();
-      const result = await client.plannerMutations.createFolder({
-        ...input,
-        description: input.description ?? '',
-      });
-      if (isCurrent()) {
-        const catalog = useSessionStore.getState().catalog;
-        useSessionStore.setState({ catalog: {
-          ...catalog,
-          folders: [...catalog.folders.filter((folder) => folder.id !== result.folder.id), result.folder],
-        } });
-        markChanged('folder');
+      const tempId = pendingId('folder');
+      replaceCatalogFolders((folders) => [...folders, {
+        id: tempId, name: input.title, sortOrder: folders.length, parentFolderId: input.folderId || null,
+      }]);
+      try {
+        const result = await client.plannerMutations.createFolder({
+          ...input,
+          description: input.description ?? '',
+        });
+        if (isCurrent()) {
+          replaceCatalogFolders((folders) => [
+            ...folders.filter((folder) => folder.id !== tempId && folder.id !== result.folder.id),
+            result.folder,
+          ]);
+          markChanged('folder');
+        }
+        return result;
+      } catch (error) {
+        if (isCurrent()) replaceCatalogFolders((folders) => folders.filter((folder) => folder.id !== tempId));
+        throw error;
       }
-      return result;
     },
 
     completeFolder: (folder: PlannerFolder) => {
@@ -187,17 +187,6 @@ export function createPlannerActions(
       });
     },
 
-    setFolderToday: (folder: PlannerFolder, date: string, present: boolean) => {
-      const client = requireApi();
-      return runPlannerMutationTransaction({
-        capture: plannerSnapshot,
-        project: (before) => applyPlanner(setFolderDailyMembership(before, date, folder, present)),
-        mutate: () => client.plannerMutations.setFolderToday(folder, date, present),
-        merge: () => markChanged('page'),
-        restore: applyPlanner,
-      });
-    },
-
     saveFolderDescription: (folder: PlannerFolder, markdown: string) => {
       const client = requireApi();
       const blocks = projectDescriptionBlocks(folder.blocks, folder.page.id, markdown);
@@ -212,41 +201,6 @@ export function createPlannerActions(
         merge: (result) => { if (result) reconcile(result); },
         reconcile,
         settlement,
-      });
-    },
-
-    saveFolderSessionDefaults: async (
-      folder: PlannerFolder,
-      input: { blockId: string | null; agentId: string; nodeId: string; modelPreset?: string },
-    ) => {
-      const result = await savePlannerSessionDefaults(requireApi(), folder.page.id, input);
-      applyPlanner(patchFolderBlocksProjection(plannerSnapshot(), folder.page.id, result.blocks));
-      markChanged('page');
-      return result;
-    },
-
-    saveDailyMemo: (
-      date: string,
-      dailyPageId: string,
-      blockId: string | null,
-      text: string,
-    ) => {
-      const client = requireApi();
-      return runPlannerMutationTransaction({
-        capture: plannerSnapshot,
-        project: (before) => applyPlanner(patchDailyMemoProjection(before, date, blockId, text)),
-        mutate: () => client.plannerMutations.saveDailyMemo(dailyPageId, blockId, text),
-        merge: (result) => {
-          if (result) applyPlanner(mergeDailyPageProjection(
-            plannerSnapshot(),
-            date,
-            result.page,
-            result.blocks,
-          ));
-          markChanged('page');
-        },
-        restore: applyPlanner,
-        revalidate: () => targetedPageRead(client, dailyPageId),
       });
     },
 
@@ -276,30 +230,10 @@ export function createPlannerActions(
       return result;
     },
 
-    saveProjectContext: (projectPageId: string, markdown: string) => {
-      const client = requireApi();
-      const project = usePlannerStore.getState().folderByPageId[projectPageId];
-      const optimistic = project
-        ? { ...project.project, updatedAt: new Date().toISOString() }
-        : null;
-      return pageTransaction(client, projectPageId, {
-        project: (before) => optimistic
-          ? patchProjectPageProjection(before, projectPageId, optimistic)
-          : before,
-        mutate: () => client.plannerMutations.saveProjectContext(projectPageId, markdown),
-        merge: (result) => {
-          if (result) applyPlanner(patchProjectPageProjection(
-            plannerSnapshot(),
-            projectPageId,
-            result.page,
-          ));
-        },
-      });
-    },
-
     createFolderSession: async (input: {
       folder: PlannerFolder;
-      prompt: string;
+      prompt?: string;
+      initialInstruction?: string;
       nodeId?: string;
       agentId?: string;
       modelPreset?: string;
@@ -317,16 +251,15 @@ export function createPlannerActions(
       if (anchor) markChanged('page');
       const tempId = pendingId('session');
       const pending = pendingPlannerSession(tempId, input);
-      const sessionBefore = sessionSnapshot();
       return runPlannerMutationTransaction({
-        capture: plannerSnapshot,
+        capture: projectionSnapshot,
         project: (before) => {
-          applyPlanner(addFolderSessionProjection(before, input.folder.page.id, pending));
+          applyPlanner(addFolderSessionProjection(before.planner, input.folder.page.id, pending));
           useSessionStore.getState().upsertSession(toSession({
             agentSessionId: tempId,
             displayName: null,
             status: 'pending',
-            prompt: input.prompt,
+            prompt: input.prompt ?? input.initialInstruction,
             nodeId: input.nodeId, agentId: input.agentId,
             modelPreset: input.modelPreset,
           }));
@@ -334,7 +267,7 @@ export function createPlannerActions(
         mutate: () => client.plannerMutations.createFolderSession({ ...input, pageAnchor: anchor }),
         merge: (response) => {
           const sessionId = response.agentSessionId;
-          if (!sessionId) throw new Error('세션 생성 응답에 ID가 없습니다.');
+          if (!sessionId) throw new Error(translate('app-planner:error.sessionIdMissing'));
           let next = deleteFolderSessionProjection(plannerSnapshot(), tempId);
           next = addFolderSessionProjection(next, input.folder.page.id, {
             ...pending,
@@ -344,15 +277,12 @@ export function createPlannerActions(
           useSessionStore.getState().deleteSession(tempId);
           useSessionStore.getState().upsertSession(toSession({
             ...response,
-            prompt: input.prompt,
+            prompt: input.prompt ?? input.initialInstruction,
             agentId: input.agentId, modelPreset: input.modelPreset,
             status: 'pending',
           }));
         },
-        restore: (before) => {
-          applyPlanner(before);
-          restoreSessionSnapshot(sessionBefore);
-        },
+        restore: restoreProjection,
       });
     },
 

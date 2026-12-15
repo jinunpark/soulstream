@@ -12,15 +12,33 @@ on:
       - 'soul-server-ts/package.json'
       - 'soul-server-ts/tsconfig*.json'
       - 'soul-server-ts/vitest.config.ts'
+      - 'soul-app/src/**'
+      - 'soul-app/targets/**'
+      - 'orch-server-ts/config/**'
+      - 'unified-dashboard/client/**'
+      - 'portable-node/**'
+      - 'deploy/**'
+      - 'scripts/**'
+      - 'soul-desktop/src/**'
+      - 'chrome-extension/src/**'
+      - 'packages/*/src/**'
+      - 'packages/*/generated/**'
+      # Node and runner chart tests compare these generated documents.
+      - 'docs/nodes/node-state.md'
+      - 'docs/nodes/generated/**'
+      - 'docs/runners/runner-state.md'
+      - 'docs/runners/generated/**'
       # soul-server-ts/tests/mcp/cluster-roundtrip-fixture.ts imports orch-server-ts/src.
       - 'orch-server-ts/src/**'
       - 'orch-server-ts/tests/**'
       - 'packages/mcp-contract/**'
+      - 'packages/model-catalog/**'
       - 'packages/db-schema/scripts/**'
       - 'packages/statechart/**'
       - 'packages/atomic-file-rename/**'
       - 'packages/executable-path/**'
       - 'soul-server-ts/scripts/**'
+      - 'install/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '.github/workflows/soul-server-ts.yml'
@@ -31,14 +49,32 @@ on:
       - 'soul-server-ts/package.json'
       - 'soul-server-ts/tsconfig*.json'
       - 'soul-server-ts/vitest.config.ts'
+      - 'soul-app/src/**'
+      - 'soul-app/targets/**'
+      - 'orch-server-ts/config/**'
+      - 'unified-dashboard/client/**'
+      - 'portable-node/**'
+      - 'deploy/**'
+      - 'scripts/**'
+      - 'soul-desktop/src/**'
+      - 'chrome-extension/src/**'
+      - 'packages/*/src/**'
+      - 'packages/*/generated/**'
+      # Node and runner chart tests compare these generated documents.
+      - 'docs/nodes/node-state.md'
+      - 'docs/nodes/generated/**'
+      - 'docs/runners/runner-state.md'
+      - 'docs/runners/generated/**'
       - 'orch-server-ts/src/**'
       - 'orch-server-ts/tests/**'
       - 'packages/mcp-contract/**'
+      - 'packages/model-catalog/**'
       - 'packages/db-schema/scripts/**'
       - 'packages/statechart/**'
       - 'packages/atomic-file-rename/**'
       - 'packages/executable-path/**'
       - 'soul-server-ts/scripts/**'
+      - 'install/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '.github/workflows/soul-server-ts.yml'
@@ -67,10 +103,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Install repository dependencies
         shell: bash
@@ -104,6 +140,7 @@ jobs:
             tests/page/page-repository.postgres.integration.test.ts \
             tests/handover-postgres-terminate.postgres.test.ts \
             tests/event-ingress-delivery-latency.postgres.test.ts \
+            tests/session-statistics-subagent-usage.postgres.test.ts \
             tests/mcp-central-store.postgres.test.ts \
             --minWorkers=1 --maxWorkers=2 || result=$?
           corepack pnpm --dir orch-server-ts exec vitest run \
@@ -132,6 +169,9 @@ jobs:
           --minWorkers=1 --maxWorkers=2
           --exclude 'tests/runner/*_full_slice_postgres.test.ts'
 
+      - name: Test scripted upgrade worker
+        run: corepack pnpm --dir soul-server-ts exec vitest run tests/mcp/scripted-worker-driver.test.ts --minWorkers=1 --maxWorkers=1
+
       - name: Test PostgreSQL full slices sequentially
         run: >-
           corepack pnpm --dir soul-server-ts exec vitest run
@@ -153,6 +193,26 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  upgrade-worker-windows:
+    name: scripted upgrade worker (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Install repository dependencies
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare pnpm@${{ env.PNPM_VERSION }} --activate
+          corepack pnpm install --frozen-lockfile --ignore-scripts
+      - name: Test scripted upgrade worker
+        run: corepack pnpm --dir soul-server-ts exec vitest run tests/mcp/scripted-worker-driver.test.ts --minWorkers=1 --maxWorkers=1
+
   runner-kernel-lock-windows:
     name: runner kernel lock (Windows)
     runs-on: windows-latest
@@ -161,10 +221,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Install repository dependencies
         shell: bash

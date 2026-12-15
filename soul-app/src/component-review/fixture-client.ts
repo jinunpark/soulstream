@@ -1,3 +1,4 @@
+import { dependencyScenes } from './cardDependencyFixtures';
 import { useSessionStore } from '../store/sessionStore';
 import type { ApiClient } from '../api/client';
 import { createApiRequestContext } from '../api/clientCore';
@@ -34,13 +35,22 @@ import { createOwnedAgentsReviewApi } from './ReviewOwnedAgents';
 import { createPersistentFullscreenReviewApi, persistentWeeklyUsageReviewSummary } from './persistent-fullscreen-fixtures';
 import { contentLinkReviewSessionEventsUrl } from './chat-fixtures';
 import { createChatUiFlowReviewApi } from './chat-ui-flow-client';
-import { createPersistentReportReviewApi } from './persistent-report-fixtures';
 import { createUsageStatsReviewApi } from './usage-stats-review-api';
 import { createReviewCardApi } from './ReviewPasCardExpand';
 import { reviewWorkspace } from './session-files-fixtures';
+import { DEFAULT_USER_PREFERENCES } from '../api/preferencesEndpoints';
+import type { Language } from '../../../packages/i18n/src/app';
+import { searchSampleApi } from './search-sample-fixtures';
 
 const ownedAgentsReviewApi = createOwnedAgentsReviewApi('normal');
-const nativeSettingsApi = { ...nativeSettingsReviewApi, ...ownedAgentsReviewApi };
+const nativeSettingsApi = {
+  ...nativeSettingsReviewApi,
+  ...ownedAgentsReviewApi,
+  putUserLanguage: async (language: Language) => {
+    if (new URLSearchParams(window.location.search).get('state') === 'language-error') throw new Error('Public fixture: could not save language');
+    return { preferences: { ...DEFAULT_USER_PREFERENCES, language }, email: 'review@example.invalid', hasBackground: false, backgroundUrl: null, updatedAt: null };
+  },
+};
 const entryShellMutationLog: ReviewCardMutation[] = [];
 const entryShellFeedRequests: FeedFixtureRequest[] = [];
 const pendingFeedPageReleases: Array<() => void> = [];
@@ -72,19 +82,32 @@ export const cardChecksSessionId = 'public-shell-session-0';
 const api = {
   ...createReviewApi('normal', { home: true }),
   getCatalog: async () => ({ folders, sessions: {}, sessionList: [], total: 0 }),
-  getDailyHistory: async () => ({ dates: [] }),
   getStarredFolders: async () => ({ items: [], nextCursor: null }),
   catalogStreamUrl: () => '', nodeStreamUrl: () => '',
 };
 const entryShellReviewApi = createReviewApi('normal', { home: true, entryShell: true,
+    progressCases: typeof window !== 'undefined' && new URLSearchParams(window.location?.search ?? '').get('progressCases') === '1',
     directCardTouch: typeof window !== 'undefined' && new URLSearchParams(window.location?.search ?? '').get('cardTouch') === 'direct',
     onCardMutation: (mutation) => entryShellMutationLog.push(mutation) });
 const entryShellApi = {
   ...entryShellReviewApi,
+  intervene: async () => ({ delivered: true, outcome: 'delivered' as const }),
+  getCardProgress: async (cardId: string) => {
+    const params = typeof window === 'undefined' ? null : new URLSearchParams(window.location?.search ?? '');
+    const recovered = typeof window !== 'undefined' && (window as Window & { __cardProgressRecovered?: boolean }).__cardProgressRecovered;
+    if (params?.get('progressError') === '1' && !recovered) throw new Error('공개 예시: 경과 조회 실패');
+    return entryShellReviewApi.getCardProgress(cardId);
+  },
+  putUserLanguage: nativeSettingsApi.putUserLanguage,
   // Ordinary fixture ids yield the existing handled 404/null display projection.
   getPersistentSession: nativeSettingsReviewApi.getPersistentSession,
   getCard: async (cardId: string) => {
     const detail = await entryShellReviewApi.getCard(cardId);
+    const cardSessions = typeof window === 'undefined' ? null : new URLSearchParams(window.location?.search ?? '').get('cardSessions');
+    if (cardId === 'public-review-1' && (cardSessions === '0' || cardSessions === '2')) {
+      const selected = cardSessions === '0' ? [] : entryShellSessions.slice(0, 2);
+      return { ...detail, card: { ...detail.card, assigneeSessionId: selected[0]?.agentSessionId ?? null }, sessions: selected };
+    }
     if (cardId !== 'public-shell-card-owner') return detail;
     return {
       ...detail,
@@ -114,10 +137,31 @@ const entryShellApi = {
     entryShellFeedRequests.push({ type: 'getSessionsByIds', sessionIds: [...sessionIds] });
     return feedFixtureSessionLookup(sessionIds);
   },
-  getDailyHistory: async () => ({ dates: [] }),
-  getStarredFolders: async () => ({ items: [], nextCursor: null }),
+  getStarredFolders: getEntryShellStarredFolders,
+  getResumeAfterLimit: async () => ({ eligible: false, reason: null, resets_at: null, schedule: null }),
   catalogStreamUrl: reviewFeedStreamUrl, nodeStreamUrl: () => '',
+  ...searchSampleApi(),
 };
+
+function reviewStarredFolders() {
+  const running = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('folderStatus') === 'in_progress';
+  return running ? starredFolders.map((folder, index) => index === 0 ? { ...folder, status: 'in_progress' as const } : folder) : starredFolders;
+}
+
+/**
+ * `starred=slow|ready|error|error-once` fills the entryShell starred list. error-once keeps failing until the
+ * capture sets `window.__soulAppStarredRecovered` just before its retry, because the sidebar may ask twice on mount.
+ */
+async function getEntryShellStarredFolders() {
+  const state = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('starred');
+  const recovered = typeof window !== 'undefined'
+    && (window as Window & { __soulAppStarredRecovered?: boolean }).__soulAppStarredRecovered === true;
+  if (state === 'slow') await new Promise((resolve) => setTimeout(resolve, 3000));
+  if (state === 'error' || (state === 'error-once' && !recovered)) {
+    throw new Error('공개 예시: 중요 작업을 불러오지 못했습니다.');
+  }
+  return { items: state === 'slow' || state === 'ready' || state === 'error-once' ? reviewStarredFolders() : [], nextCursor: null };
+}
 
 export type ContentLinkDocumentState = 'ready' | 'loading' | 'slow' | 'error';
 export const contentLinkDocumentId = 'public-content-document';
@@ -155,7 +199,7 @@ function createContentLinkDocuments(origin: string) {
     '| 응답 하나의 길이 | 중앙값 106~109자 | 중앙값 181자 | 글 하나가 길어지고 개수는 줄었습니다 |',
     '| 응답이 쌓이는 정도 | 사람 발화 사이에 평균 5.4~10.1개, 상위 10%는 16~23개 | 평균 4.1개, 상위 10%는 8개 | 줄었지만 여전히 쌓입니다. 누적을 다룰 필요는 남아 있습니다 |',
     '| 판단 요청 | 실질 응답 300건 중 3건 | 33건 중 14건 | UI가 가장 쓸모 있는 자리가 드러났습니다 |',
-    '| PAS의 모델 | Sol 6.1 high | 기본 Sonnet medium, 한도 때 Sol 6.1 high | 모델이 큰 구조 문서를 직접 쓰는 전제입니다 |',
+    '| PAS의 모델 | Quebec 6.1 high | 기본 Sonnet medium, 한도 때 Quebec 6.1 high | 모델이 큰 구조 문서를 직접 쓰는 전제입니다 |',
     '| 코드 | main 49cdd4c5 | main 92285dee | 명세의 코드 근거는 유효합니다 |',
     '',
     '## 유지할 것',
@@ -268,6 +312,8 @@ function createCardChecksReviewApi(): ApiClient {
     assigneeKind: 'session', assigneeSessionId: cardChecksSessionId, assigneeAgentId: 'public-agent',
     nodeId: null,
     ...(legacy ? {} : { items: Array.from({ length: 7 }, (_, index) => itemState(index + 1)), now: currentNow }),
+    // 태블릿 상세 오버레이의 선행 카드 묶음(카드가 시작한 뒤에도 남는다).
+    ...(scenario === 'dependencies' ? { dependsOn: dependencyScenes.find(scene => scene.name === 'mixed')!.deps } : {}),
   };
   if (scenario === 'all-confirmed' && card.items) {
     card = { ...card, items: card.items.map((item) => item.display === 'dropped' ? item : { ...item, confirmed: { at: currentAt, rev: item.rev }, display: 'confirmed' }) };
@@ -290,9 +336,9 @@ function createCardChecksReviewApi(): ApiClient {
     createdAt: new Date(Date.parse('2026-10-04T10:00:00Z') + index * 60_000).toISOString(),
   }));
   const nowHistory = currentNow ? [
-    { text: '처음 확인을 시작했습니다.', turn: 'agent' as const, ask: null, at: '2026-10-04T20:00:00Z' },
-    { text: '이전 결과를 살펴봐 주세요.', turn: 'user' as const, ask: '결과를 확인해 주세요.', at: '2026-10-04T22:00:00Z' },
-    { text: currentNow.text, turn: currentNow.turn, ask: currentNow.ask, at: currentAt },
+    { id: 'now-1', text: '처음 확인을 시작했습니다.', turn: 'agent' as const, ask: null, at: '2026-10-04T20:00:00Z' },
+    { id: 'now-2', text: '이전 결과를 살펴봐 주세요.', turn: 'user' as const, ask: '결과를 확인해 주세요.', at: '2026-10-04T22:00:00Z' },
+    { id: 'now-3', text: currentNow.text, turn: currentNow.turn, ask: currentNow.ask, at: currentAt },
   ] : [];
   const detail = (): CardDetail => ({
     card: { ...card }, reports: [report], comments: comments.map((comment) => ({ ...comment })),
@@ -456,11 +502,11 @@ export function createApiClient(baseUrl = ''): ApiClient {
     const state = value === 'loading' || value === 'slow' || value === 'error' ? value : 'ready';
     return createContentLinkReviewApi(state);
   }
-  if (section === 'cardChecks') return { ...cardChecksApi, ...fileEndpoints } as ApiClient;
+  if (section === 'cardChecks' || section === 'docLinks') return { ...cardChecksApi, ...fileEndpoints } as ApiClient;
   if (section === 'folderTabs') {
     const empty = new URLSearchParams(window.location.search).get('state') === 'empty';
     return { ...api, getCatalog: async () => ({ folders: empty ? [] : folderTabReviewFolders, sessions: {}, sessionList: [], total: 0 }),
-      getStarredFolders: async () => ({ items: empty ? [] : starredFolders, nextCursor: null }) } as unknown as ApiClient;
+      getStarredFolders: async () => ({ items: empty ? [] : reviewStarredFolders(), nextCursor: null }) } as unknown as ApiClient;
   }
   if (section === 'cardColors') return createCardColorReviewClient().api;
   if (section === 'iphoneDuo') {
@@ -514,9 +560,9 @@ export function createApiClient(baseUrl = ''): ApiClient {
           const result = await nativeSettingsApi.listPersistentSessions();
           const sessions = result.sessions.slice(0, 2).map((session, index) => ({
             ...session,
-            display_name: index === 0 ? '로젤린' : '서소영',
-            agent_id: index === 0 ? 'roselin' : 'seosoyoung',
-            agent_name: index === 0 ? '로젤린' : '서소영',
+            display_name: index === 0 ? '라온빈' : '새마음',
+            agent_id: index === 0 ? 'agent-q' : 'agent-s',
+            agent_name: index === 0 ? '라온빈' : '새마음',
           }));
           return { ...result, sessions, total: sessions.length };
         } } : {}),
@@ -539,12 +585,12 @@ export function createApiClient(baseUrl = ''): ApiClient {
   }
   if (section === 'persistent') {
     const api = createPersistentFullscreenReviewApi(window.location.search);
-    return new URLSearchParams(window.location.search).get('sample') === 'report'
-      ? createPersistentReportReviewApi(api, window.location.search) : api;
+    return api;
   }
   if (section === 'dialogues' && new URLSearchParams(window.location.search).get('sample') === 'persistent-select') return nativeSettingsApi;
   if (section === 'entryShell') return entryShellApi as unknown as ApiClient;
-  if (section === 'dialogues') return dialogueApi;
+  if (section === 'tabletPanes') return { ...dialogueApi, getPersistentSession: nativeSettingsReviewApi.getPersistentSession } as ApiClient;
+  if (section === 'dialogues' || section === 'plannerMenu') return dialogueApi;
   if (section === 'chatUiComposer') {
     return { ...api, ...usageEndpoints, ...createLiveActionEndpoints(baseUrl) } as unknown as ApiClient;
   }

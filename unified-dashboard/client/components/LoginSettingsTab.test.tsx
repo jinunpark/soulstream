@@ -1,0 +1,114 @@
+/** @vitest-environment jsdom */
+import { act } from "react";
+import { expect, it, vi } from "vitest";
+import { LoginSettingsTab } from "./LoginSettingsTab";
+import { createDomView, enableReactAct } from "../tests/dom_test_helpers";
+
+enableReactAct();
+
+it("disables password login and explains when no password is configured", async () => {
+  const request = vi.fn(async (input: RequestInfo | URL) => String(input).endsWith("/password-login")
+    ? Response.json({ password_login_enabled: false, password_configured: false })
+    : Response.json({ providers: [] }));
+  const { container, root } = createDomView();
+  try {
+    await act(async () => root.render(<LoginSettingsTab request={request as typeof fetch} />));
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.hasAttribute("data-disabled")).toBe(true);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(container.textContent).toContain("DASHBOARD_ADMIN_PASSWORD");
+    await act(async () => toggle.click());
+    expect(request.mock.calls).toHaveLength(2);
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+it("shows a callback URL before credentials are entered and preserves it when saved", async () => {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const callback = `https://soul.example/api/auth/oidc/${id}/callback`;
+  const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/password-login")) return Response.json({ password_login_enabled: true, password_configured: true });
+    if (String(input).endsWith("/new")) return Response.json({ id, callbackUrl: callback });
+    if (init?.method === "POST") return Response.json({ id, callbackUrl: callback });
+    return Response.json({ providers: [] });
+  });
+  const { container, root } = createDomView();
+  try {
+    await act(async () => root.render(<LoginSettingsTab request={request as typeof fetch} />));
+    const add = Array.from(container.querySelectorAll("button")).find(button => button.textContent?.includes("제공자 추가"));
+    await act(async () => { add!.click(); await Promise.resolve(); });
+    expect(document.querySelector('[data-testid="oidc-callback-url"]')?.textContent).toBe(callback);
+    const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('#oidc-provider-form input:not([readonly])'));
+    for (const [input, value] of inputs.map((input, index) => [input, ["Example", "https://issuer.example", "client", "secret"][index]!] as const)) {
+      await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    }
+    await act(async () => document.querySelector<HTMLFormElement>("#oidc-provider-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    const sent = JSON.parse(String(request.mock.calls.find(([, init]) => init?.method === "POST")?.[1]?.body));
+    expect(sent.id).toBe(id);
+    expect(sent.callbackUrl).toBe(callback);
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+it("offers retry instead of an empty list when provider loading fails", async () => {
+  let fail = true;
+  const request = (async (input: RequestInfo | URL) => String(input).endsWith("/password-login") ? Response.json({ password_login_enabled: true, password_configured: true }) : fail ? new Response(null, { status: 500 }) : Response.json({ providers: [] })) as typeof fetch;
+  const { container, root } = createDomView();
+  try {
+    await act(async () => root.render(<LoginSettingsTab request={request} />));
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("등록된 제공자가 없습니다.");
+    fail = false;
+    const retry = Array.from(container.querySelectorAll("button")).find(button => button.textContent?.includes("다시 시도"));
+    await act(async () => { retry!.click(); await Promise.resolve(); });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("등록된 제공자가 없습니다.");
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+it("keeps password login on and displays the refusal when no external login exists", async () => {
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  const request = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/password-login")) return init?.method === "PUT" ? new Response(null, { status: 409 }) : Response.json({ password_login_enabled: true, password_configured: true });
+    return Response.json({ providers: [] });
+  }) as typeof fetch;
+  const { container, root } = createDomView();
+  try {
+    await act(async () => root.render(<LoginSettingsTab request={request} />));
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await act(async () => { toggle.click(); await Promise.resolve(); });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(container.textContent).toContain("외부 로그인으로 로그인해 주세요");
+  } finally { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); }
+});
+
+it("lets a non-admin change their email and see linkable providers", async () => {
+  const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PATCH") return Response.json({ email: "new@example.com" });
+    expect(String(input)).toBe("/api/auth/config");
+    return Response.json({ oidcProviders: [{ id: "example", name: "Example SSO" }] });
+  });
+  const refresh = vi.fn(async () => {});
+  const { container, root } = createDomView();
+  try {
+    await act(async () => root.render(<LoginSettingsTab request={request as typeof fetch} userEmail="owner@local" isAdmin={false} onEmailChanged={refresh} />));
+    expect(container.textContent).toContain("Example SSO");
+    expect(container.textContent).not.toContain("제공자 추가");
+    const input = container.querySelector<HTMLInputElement>('input[type="email"]')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "new@example.com"); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(request.mock.calls.find(([, init]) => init?.method === "PATCH")?.[0]).toBe("/api/auth/me/email");
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+it("explains when the requested email is not verified by a linked login", async () => {
+  const request = (async (_input: RequestInfo | URL, init?: RequestInit) => init?.method === "PATCH"
+    ? new Response(null, { status: 422 }) : Response.json({ oidcProviders: [] })) as typeof fetch;
+  const { container, root } = createDomView();
+  try {
+    await act(async () => root.render(<LoginSettingsTab request={request} userEmail="owner@local" isAdmin={false} />));
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("연결된 로그인에서 인증한 이메일을 사용하세요.");
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});

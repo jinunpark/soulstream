@@ -1,10 +1,6 @@
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 const mockRefreshStarred = jest.fn();
 const mockMoveStarredFolderOrder = jest.fn();
 const mockStarredFolderListProps = jest.fn();
-jest.mock('../../../hooks/usePlannerReads', () => ({
-  usePlannerDailyHistory: () => ({ dates: [], loading: false, error: null }),
-}));
 jest.mock('../../../hooks/usePlannerStarred', () => ({
   usePlannerStarred: () => ({
     data: { items: [], nextCursor: null },
@@ -45,21 +41,18 @@ const settleTimers = () => act(async () => { await new Promise(resolve => setTim
 
 test('iPad 사이드바 chrome은 단색 시스템 아이콘과 하나의 section-title 역할을 쓴다', () => {
   useSessionStore.setState({ catalog: { folders: [], sessions: {} } });
-  const screen = render(<SidebarPane active={false} />);
-  const labels = ['카드', '중요 작업', '프로젝트'].map(
-    (label) => screen.getByText(label),
-  );
+  const screen = render(<SidebarPane active={false} showSearch />);
+  const labels = [screen.getByText('중요 작업'), screen.getByText('프로젝트')];
   const styles = labels.map((label) => StyleSheet.flatten(label.props.style));
   const header = StyleSheet.flatten(screen.getByTestId('tablet-sidebar-header').props.style);
   const icons = [
-    ['sidebar-section-daily-icon', ROOT_SECTION_CONFIG.DailyTab.icon],
     ['sidebar-section-starred-icon', ROOT_SECTION_CONFIG.StarredTab.icon],
     ['sidebar-section-project-icon', ROOT_SECTION_CONFIG.ProjectTab.icon],
   ] as const;
 
-  expect(styles.map(({ fontSize }) => fontSize)).toEqual([18, 18, 18]);
-  expect(styles.map(({ lineHeight }) => lineHeight)).toEqual([24, 24, 24]);
-  expect(styles.map(({ fontWeight }) => fontWeight)).toEqual(['700', '700', '700']);
+  expect(styles.map(({ fontSize }) => fontSize)).toEqual([18, 18]);
+  expect(styles.map(({ lineHeight }) => lineHeight)).toEqual([24, 24]);
+  expect(styles.map(({ fontWeight }) => fontWeight)).toEqual(['700', '700']);
   expect(screen.queryByText('📅 데일리')).toBeNull();
   expect(screen.queryByText('⭐ 중요 작업')).toBeNull();
   expect(screen.queryByText('📁 프로젝트')).toBeNull();
@@ -79,15 +72,23 @@ test('iPad 사이드바 chrome은 단색 시스템 아이콘과 하나의 sectio
 test('데일리·중요 작업·설정 표면은 같은 20pt 좌우 인셋을 공유한다', () => {
   useSessionStore.setState({ catalog: { folders: [], sessions: {} } });
   const screen = render(<SidebarPane active={false} />);
-  const daily = StyleSheet.flatten(screen.getByTestId('sidebar-daily-date-list').props.style);
   const starred = StyleSheet.flatten(screen.getByTestId('sidebar-starred-section').props.style);
   const settings = StyleSheet.flatten(screen.getByTestId('sidebar-settings-footer').props.style);
-  const list = StyleSheet.flatten(screen.getByTestId('sidebar-main-list').props.style);
 
-  expect(daily.paddingHorizontal).toBe(20);
   expect(starred.paddingHorizontal).toBe(20);
   expect(settings.paddingHorizontal).toBe(20);
-  expect(list.marginTop).toBeLessThan(0);
+});
+
+test('목록은 끌어올림 없이 머리 아래에서 시작한다(RN 웹은 RefreshControl 목록의 style을 바깥과 스크롤 칸에 두 번 준다)', () => {
+  useSessionStore.setState({ catalog: { folders: [], sessions: {} } });
+  const screen = render(<SidebarPane active={false} />);
+  const frame = StyleSheet.flatten(screen.getByTestId('sidebar-main-list-frame').props.style);
+  const list = StyleSheet.flatten(screen.getByTestId('sidebar-main-list').props.style);
+
+  expect(frame.marginTop ?? 0).toBe(0);
+  expect(frame.paddingTop).toBe(TABLET_SHELL_LAYOUT.header.paddingVertical);
+  expect(list.marginTop ?? 0).toBe(0);
+  expect(list.flex).toBe(1);
 });
 
 test('사이드바 중요 작업도 공통 순서 변경·오류 안내와 drag scroll lock을 받는다', async () => {

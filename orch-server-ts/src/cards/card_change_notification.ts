@@ -3,8 +3,9 @@ import type { CardMutationChange } from "./card_control_plane_service.js";
 import type { CardMutationResult } from "./control_plane/card_types.js";
 import type { CardStatus } from "@soulstream/wire-schema";
 import type { CardItemState } from "./card_item_rules.js";
+import type { SessionDeliveryRow } from "@soulstream/wire-schema/session-delivery";
 
-export type CardChangeDelivery = { deliveryId:string; actorKind:string; actorSessionId:string | null };
+export type CardChangeDelivery = { deliveryId:string; actorKind:string; actorSessionId:string | null; registeredRow?:SessionDeliveryRow; verification?:{cardId:string;version:number;generation:string|null;wakeAt:string} };
 export type CardCommentNotificationDetails = { itemTarget?:{id:number;title:string;state:CardItemState;confirmed:boolean}; confirmedItemIds?:number[] };
 export const cardItemStateLabels:Record<CardItemState,string>={todo:"아직",doing:"하는 중",done:"결과 있음",dropped:"뺌"};
 const cardCommentInstruction="수정 지시면 항목을 하는 중으로 알리고 카드를 진행 중으로 옮긴 뒤 진행한다. 질문이면 답 커멘트만 남긴다.";
@@ -62,7 +63,7 @@ export function buildCardChangeNotification(change:CardChangeNotificationChange,
   const sessionId=previousAssigneeSessionId ?? (kind === "comment" ? fallbackSessionId : null);
   // A session that just ran into its quota gains nothing from the block itself, and a limit resume
   // already delivered the wake-up message; either one would only run it back into the same limit.
-  if (kind === "state" && op.actor_kind === "system" && ((card.status === "blocked" && card.blocked_kind === "limit")
+  if (kind === "state" && op.actor_kind === "system" && ((card.status === "blocked" && (card.blocked_kind === "limit" || card.blocked_kind === "no_report"))
     || (op.operation_type === "resume_card" && card.status === "running"))) return null;
   if (!sessionId || op.actor_session_id === sessionId || kind === "state" && (card.status === "done" || card.status === "on_hold" && previousStatus !== "running")) return null;
   const actor=op.actor_kind === "user" ? "사용자" : op.actor_session_id ? `세션 ${op.actor_session_id}` : op.actor_kind === "system" ? "시스템" : op.actor_kind;

@@ -4,6 +4,7 @@ import { createSurfaceRoles } from '../theme/surfaceRoles';
 
 export function makeSearchScreenStyles(t: DesignTokens) {
   const roles = createSurfaceRoles(t);
+  const navigationKindWidth = 64;
   return StyleSheet.create({
     container: { flex: 1, ...roles.canvas.tokenStyle },
     content: {
@@ -13,25 +14,6 @@ export function makeSearchScreenStyles(t: DesignTokens) {
       gap: t.cardLayout.gap,
     },
     header: { gap: t.spacing.md, marginBottom: t.spacing.md },
-    tabletSearchActions: {
-      minHeight: t.hitTarget.min,
-      flexDirection: 'row',
-      alignItems: 'center',
-    },
-    tabletSearchLabel: {
-      flex: 1,
-      color: t.colors.textPrimary,
-      ...t.foundation.typography.cardTitle,
-    },
-    filterAction: {
-      minWidth: t.hitTarget.min,
-      minHeight: t.hitTarget.min,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    filterActionActive: {
-      borderColor: t.colors.accent,
-    },
     heading: {
       color: t.colors.textPrimary,
       ...t.foundation.typography.section,
@@ -51,9 +33,7 @@ export function makeSearchScreenStyles(t: DesignTokens) {
       paddingHorizontal: t.spacing.md,
     },
     navigationKind: {
-      // This is the only badge before a navigation title. Message badges follow
-      // their title, while SessionCard is a separate result layout.
-      width: 64,
+      width: navigationKindWidth,
       flexShrink: 0,
       textAlign: 'center',
       color: t.colors.textMuted,
@@ -69,6 +49,9 @@ export function makeSearchScreenStyles(t: DesignTokens) {
       paddingHorizontal: t.spacing.md,
       paddingBottom: t.spacing.sm,
     },
+    projectionResultDetails: {
+      paddingLeft: t.spacing.md + navigationKindWidth + t.spacing.sm,
+    },
     sessionResultExcerpt: {
       color: t.colors.textSecondary,
       ...t.foundation.typography.body,
@@ -81,6 +64,10 @@ export function makeSearchScreenStyles(t: DesignTokens) {
       color: t.colors.textMuted,
       ...t.foundation.typography.label,
     },
+    retentionNotice: {
+      color: t.colors.textMuted,
+      ...t.foundation.typography.label,
+    },
     loading: { padding: t.spacing.xl },
     more: {
       minHeight: t.foundation.minHeight.primary,
@@ -90,6 +77,11 @@ export function makeSearchScreenStyles(t: DesignTokens) {
     },
     moreText: {
       color: t.colors.accent,
+      ...t.foundation.typography.body,
+      fontWeight: '600',
+    },
+    retryText: {
+      color: t.colors.link,
       ...t.foundation.typography.body,
       fontWeight: '600',
     },
@@ -117,12 +109,35 @@ export function makeSearchScreenStyles(t: DesignTokens) {
       flexWrap: 'wrap',
       gap: t.spacing.sm,
     },
+    recentSurface: { flexShrink: 1, minWidth: 0 },
     recentChip: {
       minHeight: t.hitTarget.min,
       justifyContent: 'center',
       paddingHorizontal: t.spacing.md,
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    recentQueryChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      maxWidth: '100%',
+      minWidth: 0,
+    },
+    recentRemove: {
+      minWidth: t.hitTarget.min,
+      minHeight: t.hitTarget.min,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    currentFolderChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: t.spacing.xs,
+      maxWidth: '100%',
+      minWidth: 0,
     },
     recentText: {
+      flexShrink: 1,
       color: t.colors.textSecondary,
       ...t.foundation.typography.body,
     },

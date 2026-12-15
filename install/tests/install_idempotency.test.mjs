@@ -1,16 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createFakeCommands } from './support/fake_commands.mjs';
-import { copyCatalog } from './support/catalog.mjs';
+import { copyCommonFiles } from './support/common_files.mjs';
+import { PAS } from './support/default_agents.mjs';
 const script = resolve('install/install.sh');
 const ATOM_KEY = 'test-atom-api-key';
 // Files the earlier installation steps leave for render_config: the seed map and the atom API key.
 function prepareRoot(dir, root) {
- copyCatalog(root);
+ copyCommonFiles(root);
  mkdirSync(join(root,'config'),{recursive:true});
  writeFileSync(join(root,'config','.atom-seed-map.json'),JSON.stringify({skill_catalog:'11111111-2222-4333-8444-555555555555',domain_catalog:null}));
  writeFileSync(join(root,'.atom-api-key'),`${ATOM_KEY}\n`);
@@ -25,25 +26,28 @@ test('configuration rendering preserves secrets and unmanaged lines across backe
   let run=render(home,root,'claude,codex,antigravity',fake); assert.equal(run.status,0,run.stderr);
   const orchPath=join(root,'.env.orch'), workerPath=join(root,'.env.soul-server-ts'), passwordPath=join(root,'.admin-password');
   for (const p of [orchPath,workerPath,passwordPath]) assert.equal(statSync(p).mode & 0o777,0o600);
-  for (const p of ['agents.yaml','mcp-registry.yaml','mcp-profiles.yaml']) assert.ok(statSync(join(root,'config',p)).isFile());
+  for (const p of ['mcp-registry.yaml','mcp-profiles.yaml']) assert.ok(statSync(join(root,'config',p)).isFile());
+  assert.equal(existsSync(join(root,'config','agents.yaml')),false);
   assert.ok(statSync(join(home,'workspace','AGENTS.md')).isFile()); assert.ok(lstatSync(join(home,'workspace','CLAUDE.md')).isSymbolicLink());
   const initial=env(orchPath), keys=['AUTH_BEARER_TOKEN','JWT_SECRET','DASHBOARD_ADMIN_PASSWORD','DATABASE_URL'];
   for (const k of keys) assert.ok(initial[k]);
   assert.match(initial.AUTH_BEARER_TOKEN,/^[0-9a-f]{64}$/); assert.match(initial.JWT_SECRET,/^[0-9a-f]{64}$/);
   assert.equal(readFileSync(passwordPath,'utf8').trim(),initial.DASHBOARD_ADMIN_PASSWORD);
-  appendFileSync(orchPath,'GOOGLE_CLIENT_ID=x\n');
+  appendFileSync(orchPath,'CUSTOM_LEGACY_SETTING=x\n');
+  // An env file from an earlier install points the PAS at a backend agent; a rerun replaces it.
+  writeFileSync(orchPath,readFileSync(orchPath,'utf8').replace(/^DEFAULT_PAS_AGENT_ID=.*$/m,'DEFAULT_PAS_AGENT_ID=claude-default'));
   for (const backends of ['claude,codex,antigravity','codex','claude','antigravity','claude,codex,antigravity']) {
     run=render(home,root,backends,fake); assert.equal(run.status,0,run.stderr);
-    const orch=env(orchPath), worker=env(workerPath), agents=readFileSync(join(root,'config','agents.yaml'),'utf8');
+    const orch=env(orchPath), worker=env(workerPath);
     for (const k of keys) { assert.equal(orch[k],initial[k]); assert.ok(!(run.stdout+run.stderr).includes(initial[k])); }
-    assert.equal(orch.GOOGLE_CLIENT_ID,'x'); assert.equal(readFileSync(passwordPath,'utf8').trim(),orch.DASHBOARD_ADMIN_PASSWORD);
+    assert.equal(orch.CUSTOM_LEGACY_SETTING,'x'); assert.equal(readFileSync(passwordPath,'utf8').trim(),orch.DASHBOARD_ADMIN_PASSWORD);
     for (const k of keys) assert.equal(readFileSync(orchPath,'utf8').split('\n').filter(x=>x.startsWith(k+'=')).length,1);
-    const selected=backends.split(','); assert.equal(orch.DEFAULT_PAS_AGENT_ID,'seosoyoung-pas'); assert.equal(worker.SOULSTREAM_BACKENDS,backends);
+    const selected=backends.split(','); assert.equal(orch.DEFAULT_PAS_AGENT_ID,PAS.agent_id); assert.equal(worker.SOULSTREAM_BACKENDS,backends);
     assert.equal(Boolean(worker.CLAUDE_AUTH_TOKEN_PATH),selected.includes('claude')); assert.equal(worker.CODEX_ADAPTER_MODE,selected.includes('codex')?'app-server':undefined);
     assert.equal(worker.CLAUDE_CODE_EXECPATH,undefined); assert.equal(worker.CODEX_CLI_PATH,undefined);
-    assert.deepEqual([...agents.matchAll(/^  - id: (.+)$/gm)].map(m=>m[1]),['seosoyoung','seosoyoung-pas',...(selected.includes('claude')?['card-orchestrator']:[]),...selected.map(name=>`${name}-default`)]);
+    assert.equal(existsSync(join(root,'config','agents.yaml')),false);
   }
-  const files=[orchPath,workerPath,passwordPath,...['agents.yaml','mcp-registry.yaml','mcp-profiles.yaml'].map(p=>join(root,'config',p)),join(home,'workspace','AGENTS.md')];
+  const files=[orchPath,workerPath,passwordPath,...['mcp-registry.yaml','mcp-profiles.yaml'].map(p=>join(root,'config',p)),join(home,'workspace','AGENTS.md')];
   const before=files.map(p=>readFileSync(p));
   run=render(home,root,'claude,codex,antigravity',fake); assert.equal(run.status,0,run.stderr);
   files.forEach((p,i)=>assert.ok(readFileSync(p).equals(before[i]),p));
@@ -90,7 +94,7 @@ test('database password prepared before rendering is retained', () => {
   assert.equal(run.status,0,run.stderr);
  } finally { rmSync(dir,{recursive:true,force:true}); }
 });
-test('repository reruns ignore untracked installer files, protect tracked changes and follow origin main', () => {
+test('repository reruns ignore untracked installer files, protect tracked changes and follow origin beta', () => {
  const dir=mkdtempSync(join(tmpdir(),'install-clone-')), origin=join(dir,'origin.git'), source=join(dir,'source'), root=join(dir,'clone');
  // The remote is a local bare repository and git ignores the host configuration.
  const gitEnv={...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0'};
@@ -131,11 +135,11 @@ test('repository reruns ignore untracked installer files, protect tracked change
   git('-C',source,'add','tracked.txt');
   git('-C',source,'-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m','C');
   const c=git('-C',source,'rev-parse','HEAD');
-  git('-C',source,'push','origin','main');
+  git('-C',source,'push','origin','main','main:beta');
   const noRef=run('','false');
   assert.equal(noRef.status,0,noRef.stderr);
   assert.equal(git('-C',root,'rev-parse','HEAD'),c);
-  assert.equal(git('-C',root,'rev-parse','--abbrev-ref','HEAD'),'main');
+  assert.equal(git('-C',root,'rev-parse','--abbrev-ref','HEAD'),'beta');
   for (const file of files) assert.equal(readFileSync(join(root,file),'utf8'),`preserve ${file}\n`);
  } finally { rmSync(dir,{recursive:true,force:true}); }
 });
@@ -193,5 +197,29 @@ elif [[ "$1" == up ]]; then
   });
   assert.equal(run.status,0,run.stderr); assert.ok(!(run.stdout+run.stderr+readFileSync(log,'utf8')).includes('example-auth-key'));
   assert.throws(()=>statSync(readFileSync(state,'utf8')));
+ } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('system token stays orch-only across new installs and upgrades', () => {
+ const dir=mkdtempSync(join(tmpdir(),'install-legacy-')), home=join(dir,'home'), root=join(home,'soulstream');
+ try {
+  const fake=prepareRoot(dir,root), orch=join(root,'.env.orch'), worker=join(root,'.env.soul-server-ts');
+  const check=(legacyAccess)=>{
+   const run=render(home,root,'codex',fake);
+   assert.equal(run.status,0,run.stderr);
+   const token=env(orch).SYSTEM_BEARER_TOKEN;
+   assert.match(token,/^[a-f0-9]{64}$/);
+   assert.notEqual(token,env(orch).AUTH_BEARER_TOKEN);
+   assert.equal(env(worker).SYSTEM_BEARER_TOKEN,undefined);
+   assert.ok(!readFileSync(worker,'utf8').includes(token));
+   assert.equal(env(orch).LEGACY_SERVICE_ACCESS,legacyAccess);
+   assert.equal(env(orch).LEGACY_SERVICE_TOKEN_ACCESS,undefined);
+   return token;
+  };
+  const fresh=check("off");
+  assert.equal(check("off"),fresh);
+  writeFileSync(orch,readFileSync(orch,'utf8').replace(/^SYSTEM_BEARER_TOKEN=.*\n/m,'').replace(/^LEGACY_SERVICE_ACCESS=.*/m,'LEGACY_SERVICE_TOKEN_ACCESS=off'));
+  const upgraded=check("on");
+  assert.equal(check("on"),upgraded);
  } finally { rmSync(dir,{recursive:true,force:true}); }
 });

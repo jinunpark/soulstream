@@ -3,6 +3,8 @@ import type { Session } from '../api/types';
 import { chatUiFixtureEvent, chatUiCoverageDocument, type ChatUiExample } from './chat-ui-fixtures';
 import sonnet from './chat-ui-published/sonnet.json';
 import sol from './chat-ui-published/sol.json';
+import { displayDocuments, displayMediaDocument, displayWorstDocuments } from '../../../packages/chat-ui/fixtures/display-documents';
+import { liveDocuments, type LiveDocumentKey } from '../../../packages/chat-ui/fixtures/live-documents';
 
 export const chatUiReviewSessionId = 'public-chat-ui-flow';
 export function chatUiReviewSession(id = chatUiReviewSessionId): Session {
@@ -14,6 +16,7 @@ export function chatUiReviewHistory(search: string): HistoricalMessage[] {
   const params = new URLSearchParams(search);
   const example: ChatUiExample = params.get('example') === 'pas' ? 'pas' : params.get('example') === 'gallery' ? 'gallery' : 'normal';
   const sample = params.get('sample'); const state = params.get('state');
+  if (sample === 'languages') return chatLanguageHistory(params.get('doc'));
   if (sample === 'attachment-layout') {
     const history = chatUiAttachmentWidthHistory();
     const long = history.find(event => event.id === 108)!;
@@ -21,6 +24,8 @@ export function chatUiReviewHistory(search: string): HistoricalMessage[] {
       ...history.map(event => event.id === 106 ? { ...event, event_type: 'intervention_sent' } : event)];
   }
   if (sample === 'selmod') return chatUiAttachmentWidthHistory();
+  if (sample === 'display') return chatUiDisplayHistory(params.get('doc'));
+  if (sample === 'live') return chatUiLiveHistory(params.get('doc'));
   if (sample === 'attachments' || sample === 'attachments-missing') {
     return chatUiAttachmentReviewHistory();
   }
@@ -97,4 +102,83 @@ function chatUiAttachmentWidthHistory(): HistoricalMessage[] {
       text: '이 긴 문장은 사용자 말풍선이 넓어질 때 첨부 묶음의 크기가 어떻게 달라지는지 보기 위한 표본 문장입니다.', attachment_ids: ids,
     }, created_at: '2026-10-17T00:00:07Z' },
   ].sort((a, b) => b.id - a.id);
+}
+
+/** Display parts in production shape: every shared display document, or one when `doc` names it. */
+export const chatUiDisplayDocuments = { ...displayDocuments, media: displayMediaDocument, ...displayWorstDocuments };
+export type ChatUiDisplayDocumentKey = keyof typeof chatUiDisplayDocuments;
+function chatUiDisplayHistory(only: string | null): HistoricalMessage[] {
+  const keys = (Object.keys(chatUiDisplayDocuments) as ChatUiDisplayDocumentKey[]).filter(key => !only || key === only);
+  return keys.flatMap((key, index) => {
+    const base = chatUiFixtureEvent('normal', { document: chatUiDisplayDocuments[key], ui_id: `display_${key}`, hash: index.toString(16).padStart(64, '0') });
+    return [
+      { id: 200 + index * 2, parent_event_id: null, event_type: 'user_message', payload: { text: `${key} 보여 줘.` }, created_at: '2026-11-28T05:00:00Z' },
+      { id: 201 + index * 2, parent_event_id: 200 + index * 2, event_type: 'assistant_message', payload: base.data, created_at: '2026-11-28T05:00:01Z' },
+    ];
+  }).reverse();
+}
+
+/** Live-bound documents; the review API answers their reads from the shared live fixture. */
+function chatUiLiveHistory(only: string | null): HistoricalMessage[] {
+  const keys = (Object.keys(liveDocuments) as LiveDocumentKey[]).filter(key => !only || key === only);
+  return keys.flatMap((key, index) => {
+    const base = chatUiFixtureEvent('normal', { document: liveDocuments[key], ui_id: `live_${key}`, hash: (index + 100).toString(16).padStart(64, '0') });
+    return [
+      { id: 400 + index * 2, parent_event_id: null, event_type: 'user_message', payload: { text: `${key} 실시간으로 보여 줘.` }, created_at: '2026-11-29T00:00:00Z' },
+      { id: 401 + index * 2, parent_event_id: 400 + index * 2, event_type: 'assistant_message', payload: base.data, created_at: '2026-11-29T00:00:01Z' },
+    ];
+  }).reverse();
+}
+
+function chatLanguageHistory(doc: string | null): HistoricalMessage[] {
+  const message = (id: number, event_type: string, payload: Record<string, unknown>): HistoricalMessage =>
+    ({ id, parent_event_id: null, event_type, payload, created_at: '2026-11-30T02:55:00Z' });
+  const docs: Record<string, HistoricalMessage[]> = {
+    messages: [
+      message(501, 'user_message', { text: 'Summarize the release notes before we ship.' }),
+      message(502, 'assistant_message', { content: 'Here is the summary.\n\n> Keep the main branch releasable.\n\n```bash\nnpm test\n```' }),
+      message(503, 'user_message', { text: 'A deployment finished.', caller_info: { source: 'external', transport: 'webhook', display_name: 'Alerts' } }),
+      message(504, 'assistant_message', { content: 'The log starts like this.\n[잘림]', truncation: { original_bytes: 1_234_567, attachment: {
+        attachment_id: 'lang-full-text', name: 'release.log', mime_type: 'text/plain', byte_size: 1_234_567, checksum_sha256: null,
+        width: null, height: null, preview_kind: 'text', preview_mime_type: 'text/plain' } } }),
+      message(505, 'intervention_sent', { text: 'Also check the changelog.' }),
+      message(506, 'user_message', { text: 'Run it again.', input_id: 'lang-failed' }),
+    ],
+    tools: [
+      message(601, 'user_message', { text: 'Run the tests and check the output.' }),
+      message(602, 'tool_start', { tool_use_id: 'lang-read', tool_name: 'Read', tool_input: 'README.md' }),
+      message(603, 'tool_result', { tool_use_id: 'lang-read', tool_name: 'Read', result: '# Release notes' }),
+      message(604, 'tool_start', { tool_use_id: 'lang-error', tool_name: 'Bash', tool_input: 'npm test' }),
+      message(605, 'tool_result', { tool_use_id: 'lang-error', tool_name: 'Bash', result: '1 test failed', is_error: true }),
+      message(606, 'tool_start', { tool_use_id: 'lang-large', tool_name: 'Bash', tool_input: 'cat build.log' }),
+      message(607, 'tool_result', { tool_use_id: 'lang-large', tool_name: 'Bash', result: 'build started\n[잘림]',
+        truncation: { original_bytes: 20_480, attachment: null } }),
+      message(608, 'thinking_delta', { thinking: 'Comparing the output with the plan.' }),
+      message(609, 'tool_start', { tool_use_id: 'lang-running', tool_name: 'Bash', tool_input: 'npm run build' }),
+    ],
+    system: [
+      message(701, 'user_message', { text: 'Keep me posted.' }),
+      message(702, 'context_usage', { used_tokens: 326_300, max_tokens: 1_000_000, percent: 32.6 }),
+      message(703, 'compact', { message: 'Older turns were summarized.' }),
+      message(704, 'error', { message: 'The connection dropped.', will_retry: true }),
+      message(705, 'error', { message: 'The build command failed.' }),
+      message(706, 'session_notification', { text: 'A background session finished.', delivery_intent: 'completion_notification',
+        delivery_id: '00000000-0000-4000-8000-000000001961', source: 'review-sample-producer', disposition: 'queued' }),
+      message(707, 'assistant_message', { content: 'All checks are done.' }),
+      message(708, 'turn_summary', { content: 'Checked the files and ran the tests.', final_response_event_id: 707, parent_event_id: 707 }),
+      message(709, 'complete', { result: 'Done', model: 'public-model', turn_cost_usd: 0.62, session_cost_usd: 17.91,
+        usage: { input_tokens: 6, output_tokens: 6_139, cache_read_input_tokens: 637_594 } }),
+    ],
+    requests: [
+      message(801, 'user_message', { text: 'Ship the release when ready.' }),
+      message(802, 'tool_approval_requested', { approval_id: 'lang-approval', tool_name: 'Write', agent_name: 'Release agent' }),
+      message(803, 'input_request', { request_id: 'lang-input', started_at: Math.floor(Date.now() / 1000), timeout_sec: 300, questions: [
+        { question: 'Which branch should we release?', multiSelect: false, options: [
+          { label: 'main', description: 'The current stable branch' },
+          { label: 'next', description: 'The upcoming release', preview: 'git log main..next' },
+        ] },
+      ] }),
+    ],
+  };
+  return [...(docs[doc ?? 'messages'] ?? Object.values(docs).flat())].reverse();
 }

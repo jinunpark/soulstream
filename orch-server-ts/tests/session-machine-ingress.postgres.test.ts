@@ -32,7 +32,7 @@ import {
  sessionCanonicalProjection,
  type SessionGateRow,
 } from '../src/node/event_session_gate.js';
-import { repositoryModelCatalog } from './helpers/model_catalog.js';
+import { sampleModelCatalogStore } from './helpers/model_catalog.js';
 import {
  createFullSchemaPostgresHarness,
  type FullSchemaPostgresHarness,
@@ -40,7 +40,7 @@ import {
 
 let h: FullSchemaPostgresHarness;
 
-beforeAll(async()=>{h=await createFullSchemaPostgresHarness();},120000);
+beforeAll(async()=>{h=await createFullSchemaPostgresHarness();await h.sql`INSERT INTO users(email,is_admin) VALUES('fixture@example.test',true)`;},120000);
 afterAll(async()=>{await h?.cleanup();});
 
 const STREAM_ID='018f47b7-c6de-7d64-9c8d-0b62cbbb2e10';
@@ -65,12 +65,13 @@ function repository():EventIngressRepository{
   {resolveSql:async()=>h.sql as unknown as EventIngressSql},
   applyEventSessionEffect,
   undefined,
-  {modelCatalog:repositoryModelCatalog()},
+  {modelCatalog:sampleModelCatalogStore()},
  );
 }
 
 async function reset():Promise<void>{
- await h.sql.unsafe('TRUNCATE TABLE sessions, worktrees CASCADE');
+ await h.sql`DELETE FROM sessions`;
+ await h.sql`DELETE FROM worktrees`;
 }
 
 async function insertSession(options:{
@@ -89,10 +90,11 @@ async function insertSession(options:{
  const columns=stateValueToColumns(options.state);
  await h.sql`
  INSERT INTO sessions (
- session_id,node_id,session_type,status,termination_event_id,
+ created_by_user_id,session_id,node_id,session_type,status,termination_event_id,
  termination_reason,review_required,review_state,worktree_id,
  last_event_id,execution_registration_id,execution_command_id,updated_at
  ) VALUES (
+ creation_owner(NULL,NULL),
  ${options.sessionId},${options.nodeId},'worker',${columns.status},
  ${options.terminationEventId===undefined?columns.termination_event_id:options.terminationEventId},
  ${options.state.termination==='recorded'?'completed':null},

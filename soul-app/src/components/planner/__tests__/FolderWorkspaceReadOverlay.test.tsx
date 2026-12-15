@@ -19,7 +19,7 @@ import { usePhoneRailActions } from '../../../navigation/phoneRailActions';
 import { useDuoSideBand } from '../../../navigation/duoSideBand';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
-let mockWindowDimensions = { width: 834, height: 1210, scale: 1, fontScale: 1 };
+let mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
 let mockInsets = { top: 0, bottom: 0, left: 0, right: 0 };
 const mockOverlayChatMounted = jest.fn();
 const mockOverlayChatUnmounted = jest.fn();
@@ -33,9 +33,7 @@ jest.mock('react-native-safe-area-context', () => {
   return { ...mock, useSafeAreaInsets: () => mockInsets };
 });
 
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 jest.mock('react-native-gesture-handler', () => ({ ...jest.requireActual('react-native-gesture-handler'), GestureHandlerRootView: require('react-native').View }));
-jest.mock('@expo/vector-icons/MaterialCommunityIcons', () => 'MaterialCommunityIcons');
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 jest.mock('expo-image-picker', () => ({
   MediaTypeOptions: { Images: 'Images' },
@@ -87,7 +85,7 @@ jest.mock('../FolderSessionHistory', () => ({
 }));
 
 beforeEach(() => {
-  mockWindowDimensions = { width: 834, height: 1210, scale: 1, fontScale: 1 };
+  mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
   mockInsets = { top: 0, bottom: 0, left: 0, right: 0 };
   mockOverlayChatMounted.mockClear();
   mockOverlayChatUnmounted.mockClear();
@@ -243,7 +241,6 @@ test('듀오 세로 메인의 확대 보드 안 폴더는 닫기와 폴더 단�
   const folder = within(screen.getByTestId('task-workspace-tablet-header'));
   expect(folder.getByLabelText('폴더 패널 닫기')).toBeTruthy();
   expect(folder.getByTestId('task-workspace-starred-toggle')).toBeTruthy();
-  expect(folder.getByTestId('task-workspace-today-toggle')).toBeTruthy();
   expect(folder.getByLabelText('폴더 메뉴')).toBeTruthy();
   expect(usePhoneRailActions.getState().overrides).toHaveLength(0);
   screen.unmount();
@@ -301,7 +298,8 @@ test('업무 오버레이 배경 닫기도 동일 close coordinator를 거친다
   useUIStore.getState().openFolderOverlay('task-1');
   const screen = render(<FolderWorkspaceReadOverlay />);
 
-  await act(async () => { fireEvent.press(screen.getByTestId('task-workspace-backdrop-close')); });
+  expect(screen.queryByTestId('task-workspace-backdrop-close')).toBeNull();
+  await act(async () => { fireEvent.press(screen.getByTestId('task-workspace-backdrop-close', { includeHiddenElements: true })); });
 
   expect(coordinateFolderWorkspaceClose).toHaveBeenCalledWith('task-1', expect.any(Function));
   expect(useUIStore.getState().folderOverlayVisible).toBe(false);
@@ -361,7 +359,7 @@ test('피드 초기 세션을 소비한 뒤 수동 선택은 overlay 재마운�
   afterRotation.unmount();
   await act(async () => useUIStore.getState().openCardOverlay('card-owner'));
   const normalOpen = render(<FolderWorkspaceReadOverlay />);
-  expect(useUIStore.getState().activeSessionId).toBe('owner');
+  expect(useUIStore.getState().activeSessionId).toBeNull();
 
   await act(async () => useUIStore.getState().setActiveSessionId('child'));
   normalOpen.unmount();
@@ -370,14 +368,14 @@ test('피드 초기 세션을 소비한 뒤 수동 선택은 overlay 재마운�
   expect(useUIStore.getState().activeSessionId).toBe('child');
 });
 
-test('일반 카드 열기는 기존처럼 카드 담당 세션을 자동 선택한다', () => {
+test('일반 카드 열기는 담당 세션을 자동 선택하지 않는다', () => {
   useCardStore.getState().putDetail(cardDetail('card-owner', 'owner'));
   useUIStore.getState().openCardOverlay('card-owner');
 
   render(<FolderWorkspaceReadOverlay />);
 
   expect(useUIStore.getState()).toMatchObject({
-    activeSessionId: 'owner',
+    activeSessionId: null,
     initialCardSessionId: null,
   });
 });
@@ -416,16 +414,35 @@ test('업무 pane은 overlay 폭의 46%를 쓰되 좁고 넓은 iPad에서 clamp
   expect(resolveFolderPaneWidth(920, metrics)).toBe(420);
 });
 
-test.each([
-  [834, 1210, 375],
-  [1210, 834, 460],
-] as const)('카드 상세에서는 iPad %i×%i overlay 안에서 카드와 채팅 pane을 각각 %ipt로 나눈다', (width, height, expected) => {
-  mockWindowDimensions = { width, height, scale: 1, fontScale: 1 };
-  const detail = cardDetail(`card-split-${width}`, 'owner');
+test('카드 상세에서는 iPad 1210×834 overlay 안에서 카드와 채팅 pane을 각각 460pt로 나눈다', () => {
+  mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
+  const detail = cardDetail('card-split-1210', 'owner');
   useCardStore.getState().putDetail(detail);
   useUIStore.getState().openCardOverlay(detail.card.id);
   const screen = render(<FolderWorkspaceReadOverlay />);
-  expect(StyleSheet.flatten(screen.getByTestId('task-workspace-task-pane').props.style).width).toBe(expected);
+  expect(StyleSheet.flatten(screen.getByTestId('task-workspace-task-pane').props.style).width).toBe(460);
+  expect(screen.getByTestId('task-workspace-chat-pane')).toBeTruthy();
+});
+
+test('카드 상세는 iPad 834×1210 overlay에서 한 열로 상세만 먼저 보여 준다', () => {
+  mockWindowDimensions = { width: 834, height: 1210, scale: 1, fontScale: 1 };
+  const detail = cardDetail('card-split-834', 'owner');
+  useCardStore.getState().putDetail(detail);
+  useUIStore.getState().openCardOverlay(detail.card.id);
+  const screen = render(<FolderWorkspaceReadOverlay />);
+  expect(screen.getByTestId('folder-workspace-single-panel')).toBeTruthy();
+  expect(screen.getByTestId('task-workspace-task-pane')).toBeTruthy();
+  expect(screen.queryByTestId('task-workspace-chat-pane')).toBeNull();
+  mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
+});
+
+test.each([[844, 390], [852, 393]])('아이폰 가로 %i×%i 카드 상세는 옛 문턱 640을 지켜 두 칸이다', (width, height) => {
+  mockWindowDimensions = { width, height, scale: 1, fontScale: 1 };
+  const detail = cardDetail(`card-phone-${width}`, 'owner');
+  useCardStore.getState().putDetail(detail);
+  useUIStore.getState().openCardOverlay(detail.card.id);
+  const screen = render(<FolderWorkspaceReadOverlay />);
+  expect(screen.getByTestId('task-workspace-task-pane')).toBeTruthy();
   expect(screen.getByTestId('task-workspace-chat-pane')).toBeTruthy();
 });
 
@@ -472,7 +489,7 @@ test('카드 첫 열기는 소속 작업이 아닌 담당 대화를 기존 오�
   const screen = render(<FolderWorkspaceReadOverlay />);
   expect(screen.getByTestId('overlay-card-detail')).toBeTruthy();
   expect(screen.getByTestId('overlay-chat').props.active).toBe(true);
-  expect(useUIStore.getState().activeSessionId).toBe('owner');
+  expect(useUIStore.getState().activeSessionId).toBeNull();
 });
 
 test('카드 상세로 바꿔도 기존 오른쪽 ChatPane을 다시 마운트하지 않는다', async () => {
@@ -502,20 +519,20 @@ test('카드 담당 없으면 이전 대화를 비우고 이후 갱신은 자동
   expect(useUIStore.getState().activeSessionId).toBeNull();
 });
 
-test('다른 카드 담당을 열되 수동 선택은 상세 갱신으로 덮지 않는다', async () => {
+test('다른 카드는 자동으로 세션을 열지 않고 수동 선택은 상세 갱신으로 덮지 않는다', async () => {
   useCardStore.getState().putDetail(cardDetail('first', 'first-owner'));
   useCardStore.getState().putDetail(cardDetail('second', 'second-owner'));
   useUIStore.getState().openCardOverlay('first');
   render(<FolderWorkspaceReadOverlay />);
-  expect(useUIStore.getState().activeSessionId).toBe('first-owner');
+  expect(useUIStore.getState().activeSessionId).toBeNull();
   await act(async () => useUIStore.getState().openCardOverlay('second'));
-  expect(useUIStore.getState().activeSessionId).toBe('second-owner');
+  expect(useUIStore.getState().activeSessionId).toBeNull();
   await act(async () => useUIStore.getState().setActiveSessionId('manual'));
   await act(async () => useCardStore.getState().putDetail(cardDetail('second', 'second-owner')));
   expect(useUIStore.getState().activeSessionId).toBe('manual');
   await act(async () => useUIStore.getState().closeFolderOverlay());
   await act(async () => useUIStore.getState().openCardOverlay('second'));
-  expect(useUIStore.getState().activeSessionId).toBe('second-owner');
+  expect(useUIStore.getState().activeSessionId).toBeNull();
 });
 
 test('세션 담당이 아닌 카드의 소속 세션이나 불일치 ID를 자동 선택하지 않는다', () => {
@@ -528,7 +545,7 @@ test('세션 담당이 아닌 카드의 소속 세션이나 불일치 ID를 자�
   expect(useUIStore.getState().activeSessionId).toBeNull();
 });
 
-test('단독 세션은 640 미만 단일 열에서도 대화를 바로 보여 준다', () => {
+test('단독 세션은 780 미만 단일 열에서도 대화를 바로 보여 준다', () => {
   mockWindowDimensions = { width: 669, height: 951, scale: 1, fontScale: 1 };
   useUIStore.getState().openSessionOverlay('session-only');
 
@@ -537,10 +554,10 @@ test('단독 세션은 640 미만 단일 열에서도 대화를 바로 보여 �
   expect(screen.getByTestId('folder-workspace-single-panel')).toBeTruthy();
   expect(screen.getByTestId('task-workspace-chat-pane')).toBeTruthy();
   expect(screen.queryByTestId('task-workspace-task-pane')).toBeNull();
-  mockWindowDimensions = { width: 834, height: 1210, scale: 1, fontScale: 1 };
+  mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
 });
 
-test('카드 오버레이는 640 미만에서 상세만 먼저 보여 준다', () => {
+test('카드 오버레이는 780 미만에서 상세만 먼저 보여 준다', () => {
   mockWindowDimensions = { width: 669, height: 951, scale: 1, fontScale: 1 };
   useCardStore.getState().putDetail(cardDetail('card-single', null));
   useUIStore.getState().openCardOverlay('card-single');
@@ -550,7 +567,7 @@ test('카드 오버레이는 640 미만에서 상세만 먼저 보여 준다', (
   expect(screen.getByTestId('folder-workspace-single-panel')).toBeTruthy();
   expect(screen.getByTestId('task-workspace-task-pane')).toBeTruthy();
   expect(screen.queryByTestId('task-workspace-chat-pane')).toBeNull();
-  mockWindowDimensions = { width: 834, height: 1210, scale: 1, fontScale: 1 };
+  mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
 });
 
 test('가로 레일 모드(오른쪽 안전 여백 84)에서는 두 열을 유지한다', () => {
@@ -563,7 +580,7 @@ test('가로 레일 모드(오른쪽 안전 여백 84)에서는 두 열을 유�
   expect(screen.queryByTestId('folder-workspace-single-panel')).toBeNull();
   expect(screen.getByTestId('task-workspace-chat-pane')).toBeTruthy();
   mockInsets = { top: 0, bottom: 0, left: 0, right: 0 };
-  mockWindowDimensions = { width: 834, height: 1210, scale: 1, fontScale: 1 };
+  mockWindowDimensions = { width: 1210, height: 834, scale: 1, fontScale: 1 };
 });
 
 

@@ -1,27 +1,22 @@
-const KST_FORMAT = new Intl.DateTimeFormat("ko-KR", {
-  timeZone: "Asia/Seoul",
-  month: "numeric",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
+import { clock24Options, type Translate } from "../../../i18n/src/languages";
 
 export function formatRateLimitNotice(
   message: string,
-  rateLimitType?: string,
-  resetsAt?: string,
-  nowMs = Date.now(),
+  rateLimitType: string | undefined,
+  resetsAt: string | undefined,
+  nowMs: number,
+  locale: string,
+  t: Translate,
+  timezone: string = "UTC",
 ): string {
   const details: string[] = [];
-  const limitLabel = getLimitLabel(rateLimitType);
+  const limitLabel = getLimitLabel(rateLimitType, t);
   if (limitLabel) details.push(limitLabel);
 
   const resetMs = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt);
   if (Number.isFinite(resetMs)) {
-    details.push(`해제 시각 ${formatKst(resetMs)}`);
-    const remaining = formatRemaining(resetMs - nowMs);
-    details.push(remaining);
+    details.push(t("shared.rateLimit.resetAt", { time: new Intl.DateTimeFormat(locale, { timeZone: timezone, month: "short", day: "numeric", ...clock24Options, timeZoneName: "short" }).format(resetMs) }));
+    details.push(formatRemaining(resetMs - nowMs, t));
   }
 
   return details.length === 0
@@ -29,28 +24,28 @@ export function formatRateLimitNotice(
     : `${message}\n\n${details.join(" · ")}`;
 }
 
-function getLimitLabel(rateLimitType?: string): string | undefined {
-  if (rateLimitType === "five_hour") return "5시간 한도";
+function getLimitLabel(rateLimitType: string | undefined, t: Translate): string | undefined {
+  if (rateLimitType === "five_hour") return t("shared.rateLimit.fiveHour");
   if (rateLimitType === "seven_day" || rateLimitType?.startsWith("seven_day_")) {
-    return "주간 한도";
+    return t("shared.rateLimit.weekly");
   }
   return undefined;
 }
 
-function formatKst(timestamp: number): string {
-  const parts = Object.fromEntries(
-    KST_FORMAT.formatToParts(timestamp).map(({ type, value }) => [type, value]),
-  );
-  return `${parts.month}월 ${parts.day}일 ${parts.hour}:${parts.minute} KST`;
-}
-
-function formatRemaining(deltaMs: number): string {
-  if (deltaMs <= 0) return "이미 해제됨";
+function formatRemaining(deltaMs: number, t: Translate): string {
+  if (deltaMs <= 0) return t("shared.rateLimit.alreadyReset");
   const totalMinutes = Math.ceil(deltaMs / 60_000);
   const days = Math.floor(totalMinutes / (24 * 60));
   const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
   const minutes = totalMinutes % 60;
-  if (days > 0) return hours > 0 ? `${days}일 ${hours}시간 남음` : `${days}일 남음`;
-  if (hours > 0) return minutes > 0 ? `${hours}시간 ${minutes}분 남음` : `${hours}시간 남음`;
-  return `${minutes}분 남음`;
+  const parts = days > 0
+    ? [["day", days], ["hour", hours]] as const
+    : hours > 0
+      ? [["hour", hours], ["minute", minutes]] as const
+      : [["minute", minutes]] as const;
+  const duration = parts
+    .filter(([, count], index) => index === 0 || count > 0)
+    .map(([unit, count]) => t(`shared.duration.${unit}`, { count }))
+    .join(" ");
+  return t("shared.rateLimit.remaining", { duration });
 }

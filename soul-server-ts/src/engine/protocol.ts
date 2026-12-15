@@ -48,8 +48,9 @@ export type BackendId = AgentBackend;
 /**
  * Accept-set for reasoning effort (D10a): every value the wire, DB and resume
  * paths must be able to READ. `minimal` is retained purely for legacy rows and
- * older clients — no current model advertises it. `max`/`ultra` are advertised
- * by real models (Claude max; Codex max/ultra) and are therefore accepted.
+ * older clients — no current model advertises it. `max`/`ultra`/`persistent`
+ * are advertised by real models (Claude max; Codex max/ultra/persistent) and
+ * are therefore accepted.
  *
  * This is deliberately NOT the set a new session may be created with. New
  * requests are validated against the selected preset's advertised
@@ -145,6 +146,7 @@ export interface EngineExecuteParams {
   /** Codex SDK `UserInput[]`로 전달할 로컬 이미지 첨부 경로. */
   imageAttachmentPaths?: string[];
   resumeSessionId?: string;
+  antigravityDefaultConversationId?: string;
   /** One-shot Claude recovery: start fresh and atomically replace this durable predecessor. */
   backendSessionRolloverFrom?: string;
   /**
@@ -175,7 +177,7 @@ export interface EngineExecuteParams {
    */
   claudeSystemPromptBlocks?: string[];
   /**
-   * agents.yaml의 `allowed_tools` — Claude SDK `ClaudeAgentOptions.allowedTools`로 forward.
+   * agent profile의 `allowed_tools` — Claude SDK `ClaudeAgentOptions.allowedTools`로 forward.
    * Codex 어댑터는 무시 (Codex CLI에 turn-level 권한 표면 없음).
    */
   allowedTools?: string[];
@@ -184,15 +186,13 @@ export interface EngineExecuteParams {
    * 그 MCP 서버의 `disabled_tools`로 넘긴다.
    */
   disallowedTools?: string[];
-  /** agents.yaml의 `max_turns` — Claude SDK `maxTurns`로 forward. Codex 무시. */
+  /** agent profile의 `max_turns` — Claude SDK `maxTurns`로 forward. Codex 무시. */
   maxTurns?: number;
   /** 요청별 MCP 사용 여부. Claude 어댑터는 false면 명시 mcpServers 로딩을 생략. Codex 무시. */
   useMcp?: boolean;
-  /** Per-profile MCP tool restrictions for OpenCode only. */
-  opencodeMcpToolAllowlist?: Record<string, string[]>;
   /** Claude Agent SDK permissionMode. 없으면 현행 bypassPermissions 동작을 유지한다. */
   claudePermissionMode?: ClaudePermissionMode;
-  /** agents.yaml의 `claude_auto_memory_enabled` — false면 Claude SDK `settings.autoMemoryEnabled=false`로 forward. Codex 무시. */
+  /** agent profile의 `claude_auto_memory_enabled` — false면 Claude SDK `settings.autoMemoryEnabled=false`로 forward. Codex 무시. */
   claudeAutoMemoryEnabled?: boolean;
   extraEnv?: Record<string, string>;
   /** OpenAI Agents SDK serialized RunState. Backend-specific; other adapters ignore. */
@@ -211,12 +211,13 @@ export interface EngineExecuteParams {
   scheduleToolUseEnabled?: boolean;
   /** Resolved official Claude provider/model target for account pool selection. */
   claudeAccountPoolTarget?: boolean;
+  claudeUsageModelId?: string;
 }
 
 /**
  * 백엔드-중립 엔진 어댑터 interface.
  *
- * 구현: CodexEngineAdapter (Phase B-2). 미래에 ClaudeEngineAdapter (TS 백엔드 흡수 시).
+ * 구현: backend별 adapter (CodexAppServerEngineAdapter, ClaudeEngineAdapter 등).
  * 호출자는 본 interface만 보고 backend를 모른다.
  */
 export interface EnginePort {
@@ -440,20 +441,6 @@ export interface QueuedToolApprovalDecision {
   approvalId: string;
   decision: ToolApprovalDecision;
   options?: ToolApprovalDeliveryOptions;
-}
-
-export interface EngineRunStateSnapshot {
-  backendId: BackendId;
-  serialized: string | null;
-  pendingApprovalId?: string | null;
-  previousResponseId?: string | null;
-  conversationId?: string | null;
-  schemaVersion?: string | null;
-}
-
-export interface EngineSessionItemsSnapshot {
-  backendId: BackendId;
-  items: unknown[];
 }
 
 export interface SupportsToolApproval {

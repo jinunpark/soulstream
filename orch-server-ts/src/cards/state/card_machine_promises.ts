@@ -14,11 +14,11 @@ export const questionAnswersDiffer=(w:CardWorld,read=(w:CardWorld,_boundary:stri
 export const questionAuthorCannotWithdraw=(w:CardWorld,read=advance)=>value(w).question==='open'&&value(read(w,{type:'WITHDRAW_QUESTION',actor:'author',facts:{question:'open',otherOpen:false}})).question==='open';
 export const unrecordedLimitResume=(w:CardWorld,read=advance)=>statusLeaf(value(w))==='limit'&&value(w).reservation==='none'&&[
  {type:'RESUME_SHORT_LIMIT',actor:'server',facts:{sessionMatch:true,due:true,resumeTimeMatch:true,pending:false}},
- {type:'RESUME_LONG_LIMIT',actor:'server',facts:{sessionMatch:true,pending:false,policyEnabled:false,hasAdmission:false,admission:'ok'}},
+ {type:'RESUME_LONG_LIMIT',actor:'server',facts:{sessionMatch:true,pending:false}},
 ].some(event=>['running','queued'].includes(statusLeaf(value(read(w,event as unknown as DecisionEvent)))));
 export const shortLimitReservationMissing=(w:CardWorld,read=advance)=>active(w)&&statusLeaf(value(w))==='running'&&value(w).assignee==='session'&&w.owner==='shortLimit'&&value(read(w,{type:'BLOCK_FOR_LIMIT',actor:'server',facts:{sessionMatch:true,termination:true,short:true}})).reservation!=='limit';
 export const questionEntryMissing=(w:CardWorld,read=boardEntriesOf)=>active(w)&&w.pas!=='none'&&value(w).question==='open'&&!read(w).includes('question');
-export const cardEntryMissing=(w:CardWorld,read=boardEntriesOf)=>active(w)&&w.pas!=='none'&&value(w).question==='none'&&['question','noReport','other','limit','review'].includes(statusLeaf(value(w)))&&!w.dismissed&&!read(w).includes('card');
+export const cardEntryMissing=(w:CardWorld,read=boardEntriesOf)=>active(w)&&w.pas!=='none'&&value(w).question==='none'&&['question','noReport','other','limit','review'].includes(statusLeaf(value(w)))&&!read(w).includes('card');
 const editQuestion={type:'ASK_QUESTION',actor:'owner',facts:{hasCurrentNow:true,editing:true,targetQuestion:'open'}} as const;
 export const questionEditChangesState=(w:CardWorld,read=advance)=>value(w).question==='open'
  &&JSON.stringify(value(read(w,editQuestion as unknown as DecisionEvent)))!==JSON.stringify(value(w));

@@ -6,12 +6,13 @@ import type { RunningSessionSummaryRow } from "../db/session_db_types.js";
 import {
   isSessionDataHostError,
   type SessionResumeContext,
+  type SessionStartBundle,
 } from "../control_plane/session_data_host_client.js";
 
 import {
   BOARD_WORKSPACE_SESSION_LIMIT,
   buildBoardWorkspaceContextItem,
-  type BoardWorkspaceSessionSummary,
+  type BoardWorkspaceFolderSessions,
 } from "./board_workspace_item.js";
 
 export async function fetchBoardWorkspaceContextItem(
@@ -19,30 +20,37 @@ export async function fetchBoardWorkspaceContextItem(
   logger: Logger,
   folderId?: string,
   preloaded?: SessionResumeContext["folderSessions"],
+  bundle?: Pick<SessionStartBundle, "folders" | "folderSessionCounts">,
 ): Promise<ContextItem | null> {
   if (!folderId) return null;
   try {
-    const catalog = await db.getCatalog();
-    const folderSessions = preloaded
-      ? {
-          sessions: preloaded.sessions.map((session) => ({
-            sessionId: session.session_id,
-            displayName: session.display_name,
-          })),
-          total: preloaded.total,
-        }
-      : await fetchBoardWorkspaceFolderSessions(db, logger, folderId);
-    return buildBoardWorkspaceContextItem(folderId, catalog, {
-      ...(folderSessions
+    const [folders, folderSessions] = await Promise.all([
+      bundle ? bundle.folders.filter((folder) => !folder.archived) : db.getAllFolders(),
+      preloaded
         ? {
-            folderSessions: folderSessions.sessions,
-            folderSessionTotal: folderSessions.total,
+            sessions: preloaded.sessions.map((session) => ({
+              sessionId: session.session_id,
+              displayName: session.display_name,
+            })),
+            total: preloaded.total,
           }
-        : {}),
-    });
+        : fetchBoardWorkspaceFolderSessions(db, folderId),
+    ]);
+    const childFolders = await Promise.all(
+      folders
+        .filter((folder) => folder.parent_folder_id === folderId)
+        .map(async (child) => ({
+          id: child.id,
+          name: child.name,
+          directChildCount:
+            folders.filter((folder) => folder.parent_folder_id === child.id).length +
+            (bundle ? bundle.folderSessionCounts[child.id] ?? 0 : await countFolderSessions(db, child.id)),
+        })),
+    );
+    return buildBoardWorkspaceContextItem(folderId, childFolders, folderSessions);
   } catch (err) {
     if (isSessionDataHostError(err)) throw err;
-    logger.warn({ err, folderId }, "fetchBoardWorkspaceContextItem: getCatalog failed");
+    logger.warn({ err, folderId }, "fetchBoardWorkspaceContextItem: folder lookup failed");
     return null;
   }
 }
@@ -252,8 +260,11 @@ export async function resolveFullRunningSessionsContext(
   logger: Logger,
   currentSessionId: string,
   fallback?: SessionResumeContext["runningSessions"],
+  preloadedSnapshot?: RunningSessionsSnapshot,
+  visible?: readonly string[],
 ): Promise<RunningSessionsContext> {
-  const snapshot = await fetchRunningSessionsSnapshot(db, logger, currentSessionId);
+  const snapshot = preloadedSnapshot ?? await fetchRunningSessionsSnapshot(db, logger, currentSessionId);
+  if (visible) return memberRunningSessions(db, logger, currentSessionId, snapshot ?? fallback, visible);
   if (snapshot) {
     return fullRunningSessionsFromSnapshot(db, logger, currentSessionId, snapshot);
   }
@@ -273,7 +284,9 @@ export async function resolveFollowupRunningSessionsContext(
   logger: Logger,
   currentSessionId: string,
   previous: Record<string, string> | undefined,
+  scoped?: RunningSessionsSnapshot,
 ): Promise<RunningSessionsContext> {
+  if (scoped) return fullRunningSessionsFromSnapshot(db, logger, currentSessionId, scoped);
   const snapshot = await fetchRunningSessionsSnapshot(db, logger, currentSessionId);
   if (!snapshot) return { item: null };
   if (!previous) {
@@ -290,28 +303,34 @@ export async function resolveFollowupRunningSessionsContext(
 
 async function fetchBoardWorkspaceFolderSessions(
   db: SessionDB,
-  logger: Logger,
   folderId: string,
-): Promise<{ sessions: BoardWorkspaceSessionSummary[]; total: number } | null> {
-  try {
-    const result = await db.listSessionsSummary({
-      limit: BOARD_WORKSPACE_SESSION_LIMIT,
-      offset: 0,
-      folderId,
-    });
-    return {
-      sessions: result.sessions.map((session) => ({
-        sessionId: session.session_id,
-        displayName: session.display_name,
-      })),
-      total: result.total,
-    };
-  } catch (err) {
-    if (isSessionDataHostError(err)) throw err;
-    logger.warn(
-      { err, folderId },
-      "fetchBoardWorkspaceFolderSessions: listSessionsSummary failed",
-    );
-    return null;
-  }
+): Promise<BoardWorkspaceFolderSessions> {
+  const result = await db.listSessionsSummary({
+    limit: BOARD_WORKSPACE_SESSION_LIMIT,
+    offset: 0,
+    folderId,
+  });
+  return {
+    sessions: result.sessions.map((session) => ({
+      sessionId: session.session_id,
+      displayName: session.display_name,
+    })),
+    total: result.total,
+  };
+}
+
+async function countFolderSessions(db: SessionDB, folderId: string): Promise<number> {
+  const result = await db.listSessionsSummary({ limit: 1, offset: 0, folderId });
+  return result.total;
+}
+
+// A previous marker can retain titles after a grant is revoked. Rebuild from current access.
+async function memberRunningSessions(
+  db: SessionDB, logger: Logger, id: string, snapshot: RunningSessionsSnapshot | undefined,
+  visible: readonly string[],
+): Promise<RunningSessionsContext> {
+  if (!snapshot) return { item: null };
+  const allowed = new Set(visible);
+  const sessions = snapshot.sessions.filter(s => allowed.has(s.folder_id ?? ""));
+  return fullRunningSessionsFromSnapshot(db, logger, id, { sessions, total: sessions.length === snapshot.sessions.length ? snapshot.total : sessions.length });
 }

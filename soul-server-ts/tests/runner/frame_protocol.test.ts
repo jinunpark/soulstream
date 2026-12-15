@@ -32,10 +32,6 @@ const frames: RunnerFrame[] = [
       sessionCost: { usd: 17.288251, partial: false },
       sessionItems: [{ role: "user", content: "hello" }],
       claudeAutoMemoryEnabled: false,
-      opencodeMcpToolAllowlist: {
-        soulstream: ["get_session_name", "list_sessions"],
-        serendipity: [],
-      },
     },
   },
   {
@@ -69,18 +65,6 @@ const frames: RunnerFrame[] = [
     channel: "event",
     kind: "engine_event",
     payload: { type: "session", session_id: "backend-session-1" },
-  },
-  {
-    protocolVersion: RUNNER_FRAME_PROTOCOL_VERSION,
-    channel: "event",
-    kind: "run_state_snapshot",
-    snapshot: { backendId: "openai-agents", serialized: "state" },
-  },
-  {
-    protocolVersion: RUNNER_FRAME_PROTOCOL_VERSION,
-    channel: "event",
-    kind: "session_items_snapshot",
-    snapshot: { backendId: "openai-agents", items: [{ role: "user" }] },
   },
   {
     protocolVersion: RUNNER_FRAME_PROTOCOL_VERSION,
@@ -238,30 +222,6 @@ describe("runner frame protocol", () => {
     expect(RunnerFrameSchema.safeParse({
       ...execute,
       params: { ...execute?.params, claudeAutoMemoryEnabled: "false" },
-    }).success).toBe(false);
-  });
-
-  it("round-trips OpenCode MCP allowlists and rejects empty names", () => {
-    const execute = frames.find(
-      (frame): frame is Extract<RunnerFrame, { kind: "execute" }> => frame.kind === "execute",
-    );
-    expect(execute).toBeDefined();
-    expect(RunnerFrameSchema.parse(execute)).toMatchObject({
-      params: {
-        opencodeMcpToolAllowlist: {
-          soulstream: ["get_session_name", "list_sessions"],
-          serendipity: [],
-        },
-      },
-    });
-
-    expect(RunnerFrameSchema.safeParse({
-      ...execute,
-      params: { ...execute?.params, opencodeMcpToolAllowlist: { "": ["tool"] } },
-    }).success).toBe(false);
-    expect(RunnerFrameSchema.safeParse({
-      ...execute,
-      params: { ...execute?.params, opencodeMcpToolAllowlist: { soulstream: [""] } },
     }).success).toBe(false);
   });
 

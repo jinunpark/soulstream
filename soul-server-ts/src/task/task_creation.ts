@@ -35,8 +35,7 @@ import { resolveStructuralCallerSessionId } from "./delegation_relationship.js";
 import type { AgentProfile } from "@soulstream/agent-profile-contract";
 import { toStoredReasoningEffort } from "./session_effort_storage.js";
 import { registerTaskSession } from "./task_creation_registration.js";
-
-import { assertOrchestrationCreation, ORCHESTRATION_PURPOSE_TYPE, type OrchestrationPurpose } from "./task_orchestration_purpose.js";
+import { fillCardAttachmentIds } from "./task_creation_card_attachments.js";
 
 export interface CreateTaskParams {
   agentSessionId: string;
@@ -46,8 +45,6 @@ export interface CreateTaskParams {
   agentProfileHasDbPortrait?: boolean;
   clientId?: string | null;
   sessionType?: SessionType;
-  /** Internal only: supplied after the dedicated host run/fence admission. */
-  orchestrationPurpose?: OrchestrationPurpose;
   llmProvider?: string | null;
   llmModel?: string | null;
   llmUsage?: Record<string, number> | null;
@@ -126,7 +123,6 @@ export class TaskCreation {
    * host register 실패 시 in-memory map에 task를 *남기지 않음* (실패 격리).
    */
   async createTask(params: CreateTaskParams): Promise<Task> {
-    assertOrchestrationCreation(params);
     if (
       this.deps.hasTask(params.agentSessionId)
       || this.creatingSessionIds.has(params.agentSessionId)
@@ -165,8 +161,6 @@ export class TaskCreation {
       permissionModeMetadata,
       modelPresetFallbacksMetadata,
       ...(params.modelPresetBackend ? [buildModelBackendMetadataEntry(params.modelPresetBackend)] : []),
-      ...(params.orchestrationPurpose
-        ? [{ type: ORCHESTRATION_PURPOSE_TYPE, ...params.orchestrationPurpose }] : []),
     ].filter(
       (entry): entry is Record<string, unknown> => entry !== undefined,
     );
@@ -180,12 +174,12 @@ export class TaskCreation {
       agentProfileHasDbPortrait: params.agentProfileHasDbPortrait,
       clientId: params.clientId ?? null,
       sessionType,
-      orchestrationPurpose: params.orchestrationPurpose,
       llmProvider: params.llmProvider ?? null,
       llmModel: params.llmModel ?? null,
       llmUsage: params.llmUsage ?? null,
       callerSessionId: structuralCallerSessionId ?? undefined,
       callerInfo: params.callerInfo,
+      replyLanguage: params.callerInfo?.language,
       notifyCompletion: params.notifyCompletion ?? true,
       metadata,
       model: params.model,
@@ -250,6 +244,7 @@ export class TaskCreation {
       task.reviewRequired = registeredReview.reviewRequired;
       task.reviewState = registeredReview.reviewState;
     }
+    await fillCardAttachmentIds(this.deps, task, params.cardId);
 
     // caller_info와 session-scoped SDK policy를 Task.metadata와 ingress effect에 동시 저장. Python TaskFactory와 같은 타이밍:
     // session_created 전에 박아 feed/folder 초기 카드가 metadata fallback을 즉시 사용할 수 있게 한다.

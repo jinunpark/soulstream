@@ -24,7 +24,7 @@ describe("deliveryPayloadsMatchIgnoringCallerAgentNode", () => {
   it("treats payloads that differ only by caller_info.agent_node as the same", () => {
     expect(deliveryPayloadsMatchIgnoringCallerAgentNode(
       { text: "점검 알림", caller_info: { source: "agent", agent_node: "" } },
-      { text: "점검 알림", caller_info: { source: "agent", agent_node: "eiaserinnys" } },
+      { text: "점검 알림", caller_info: { source: "agent", agent_node: "node-m" } },
     )).toBe(true);
   });
 
@@ -63,7 +63,7 @@ describe("session delivery identity with caller_info.agent_node", () => {
   it("treats a re-registration that differs only by agent_node as the same delivery", async () => {
     const existing = deliveryRow({
       payload_hash: "hash-empty-agent-node",
-      payload: { text: "점검 알림", caller_info: { source: "agent", agent_node: "" } },
+      payload: { text: "점검 알림", caller_info: { source: "agent", caller_session_id: "sender", agent_node: "" } },
       state: "queued",
     });
     const { sql, calls } = createDeliverySql({ insert: [], existing });
@@ -77,7 +77,7 @@ describe("session delivery identity with caller_info.agent_node", () => {
       intent: "human_live_steer",
       source: "user_message",
       payloadHash: "hash-with-node-agent-node",
-      payload: { text: "점검 알림", caller_info: { source: "agent", agent_node: "eiaserinnys" } },
+      payload: { text: "점검 알림", caller_info: { source: "agent", caller_session_id: "sender", agent_node: "node-m" } },
     });
 
     expect(result).toMatchObject({ inserted: false, conflict: false });
@@ -90,7 +90,7 @@ describe("session delivery identity with caller_info.agent_node", () => {
   it("still reports a conflict when any other payload field differs", async () => {
     const existing = deliveryRow({
       payload_hash: "hash-empty-agent-node",
-      payload: { text: "점검 알림", caller_info: { source: "agent", agent_node: "" } },
+      payload: { text: "점검 알림", caller_info: { source: "agent", caller_session_id: "sender", agent_node: "" } },
       state: "queued",
     });
     const uncertain = {
@@ -110,7 +110,7 @@ describe("session delivery identity with caller_info.agent_node", () => {
       intent: "human_live_steer",
       source: "user_message",
       payloadHash: "hash-other-body",
-      payload: { text: "다른 본문", caller_info: { source: "agent", agent_node: "eiaserinnys" } },
+      payload: { text: "다른 본문", caller_info: { source: "agent", caller_session_id: "sender", agent_node: "node-m" } },
     });
 
     expect(result).toMatchObject({ inserted: false, conflict: true });
@@ -145,7 +145,7 @@ describe("session delivery identity with caller_info.agent_node", () => {
       payload: {
         followup_key: "key-1",
         followup_attempt: 1,
-        caller_info: { source: "agent", agent_node: "eiaserinnys" },
+        caller_info: { source: "agent", agent_node: "node-m" },
       },
     });
 
@@ -188,7 +188,7 @@ describe("session delivery identity with caller_info.agent_node", () => {
       payload: {
         followup_key: "key-1",
         followup_attempt: 2,
-        caller_info: { source: "agent", agent_node: "eiaserinnys" },
+        caller_info: { source: "agent", agent_node: "node-m" },
       },
     });
 
@@ -247,6 +247,7 @@ function createDeliverySql(input: {
   const query = vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => {
     const text = strings.join("?").replace(/\s+/g, " ").trim();
     calls.push({ text, values });
+    if (text.includes("FROM sessions source JOIN users")) return Promise.resolve([{ allowed: true }]);
     if (text.includes("pg_advisory_xact_lock")) return Promise.resolve([]);
     if (text.includes("FROM session_delivery_relation_consumptions")) {
       return Promise.resolve([]);

@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCardDispatchRuntime } from "../src/cards/card_dispatch_runtime.js";
 import { canonicalWorkErrorDeliveryId } from "../src/cards/card_work_error_delivery.js";
@@ -12,9 +11,10 @@ import {
   createCardWorkErrorIngressCommitter,
   createCardWorkErrorSessionEffectApplier,
 } from "../src/production.js";
-import { prepareCardWorkSchema, recordWorkReceipt } from "./card-work-postgres-fixture.js";
+import { recordWorkReceipt } from "./card-work-postgres-fixture.js";
+import { upsertSystemSetting } from "./helpers/schema_test_setup.js";
 import { createPagePostgresHarness, type PagePostgresHarness } from "./page/page_postgres_harness.js";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
 
 const CALLER_ID = "dispatch-runtime-caller";
 const ACTOR: DispatchWorkActor = { actorKind: "agent", actorSessionId: CALLER_ID };
@@ -51,29 +51,9 @@ describe("card work runtime and internal MCP integration", () => {
   const warn = vi.fn();
 
   beforeAll(async () => {
-    h = await createPagePostgresHarness();
-    await prepareCardWorkSchema(h);
-    await h.sql.unsafe(await readFile(new URL("../../packages/db-schema/sql/migrations/088_claude_background_task_generations.sql", import.meta.url), "utf8"));
-    await h.sql`ALTER TABLE sessions ADD COLUMN termination_detail TEXT,
-      ADD COLUMN last_assistant_text TEXT, ADD COLUMN worktree_id TEXT`;
-    const canonicalSchema = await readFile(new URL("../../packages/db-schema/sql/schema.sql", import.meta.url), "utf8");
-    // card #1653 — a node's explicit rejection now records the attempt in the
-    // ledger instead of waiting for expiry, so this fixture needs the attempt
-    // table that prepareCardWorkSchema does not create.
-    await h.sql.unsafe(canonicalSchema.match(/CREATE TABLE IF NOT EXISTS session_delivery_attempts \([\s\S]*?\n\);/)![0]);
-    for (const functionName of ["session_record_execution_registration", "session_apply_terminal_transition"]) {
-      const startMarker = `CREATE OR REPLACE FUNCTION ${functionName}(`;
-      const start = canonicalSchema.indexOf(startMarker);
-      const endMarker = "\n$$;";
-      const end = canonicalSchema.indexOf(endMarker, start);
-      if (start < 0 || end < 0) throw new Error(`Canonical schema is missing ${functionName}`);
-      await h.sql.unsafe(canonicalSchema.slice(start, end + endMarker.length));
-    }
-    await h.sql.unsafe(await readFile(new URL("../../packages/db-schema/sql/migrations/116_card_execution_requests.sql", import.meta.url), "utf8"));
-    await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
-    await h.sql.unsafe(await readFile(new URL("../../packages/db-schema/sql/migrations/113_card_orchestration.sql", import.meta.url), "utf8"));
+    h = await createPagePostgresHarness({ currentSchema: true });
     await h.sql`INSERT INTO folders(id,name) VALUES ('work','작업')`;
-    await h.sql`INSERT INTO system_settings(setting_key,value,updated_by) VALUES ('card_dispatch','{"nodeConcurrency":{"default":2}}','test')`;
+    await upsertSystemSetting(h.sql, "card_dispatch", { nodeConcurrency: { default: 2 } });
     await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,folder_id,model_preset)
       VALUES (${CALLER_ID},'node-a','agent-a','running','work','model-a')`;
 
@@ -137,7 +117,7 @@ describe("card work runtime and internal MCP integration", () => {
         return { type: "ack", status: "ok" };
       },
     };
-    runtime = await createCardDispatchRuntime({ defaultExecutionNodeId:"eiaserinnys",
+    runtime = await createCardDispatchRuntime({ resolveAccountLanguage: async () => undefined, defaultExecutionNodeId:()=>"node-a",
       sqlResolver: { resolveSql: async () => h.liveSql, close: async () => undefined },
       router: router as never,
       bridge: bridge as never,
@@ -147,9 +127,6 @@ describe("card work runtime and internal MCP integration", () => {
       broadcaster: { append: () => undefined } as never,
       warn,
       onFolderHeaderUpdated: async () => undefined,
-      usageSnapshot: () => ({}) as never,
-      ensureSystemFolder: async () => undefined,
-      validateFolder: async () => true,
       resolveSessionOwner: async () => null,
       findUserByEmail: async () => null,
     });
@@ -312,7 +289,7 @@ describe("card work runtime and internal MCP integration", () => {
       new LiveEventIngressSqlProvider({ resolveSql: async () => h.liveSql, close: async () => undefined }),
       createCardWorkErrorSessionEffectApplier(),
       undefined,
-      { modelCatalog: repositoryModelCatalog() },
+      { modelCatalog: sampleModelCatalogStore() },
     );
     const relationlessId = "runtime-unrelated-fatal";
     await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,folder_id)
@@ -378,47 +355,6 @@ describe("card work runtime and internal MCP integration", () => {
     expect(await h.sql`SELECT state,execution FROM card_execution_requests WHERE id=${started.execution.requestId}`)
       .toEqual([{ state: "succeeded", execution: proof }]);
     expect(createCommandCount).toBe(launchesBefore);
-  }, 60000);
-
-  it("a node kick confirms a sessionless automatic observe-mode request from its dispatch evidence", async () => {
-    const cards = await runtime.serviceProvider();
-    const execution = await runtime.executionServiceProvider();
-    const card = await cards.createCard({
-      actorKind: "user", actorSessionId: null, actorUserId: "auto-user", folderId: "work",
-      title: "자동 배정", request: "원문", assignee: { kind: "agent", agentId: "agent-a" },
-      nodeId: "node-auto", modelPreset: "model-a", idempotencyKey: "runtime-auto-card",
-    });
-    const cardId = card.operation.target_id;
-    const runId = `run-${cardId}`;
-    const sessionId = `automatic-${cardId}`;
-    const proof = { registrationId: `auto-reg-${cardId}`, executionCommandId: `auto-cmd-${cardId}` };
-    await h.sql`UPDATE cards SET status='queued' WHERE id=${cardId}`;
-    await h.sql`INSERT INTO card_orchestration_runs(id,policy_version,input_hash,snapshot,target,session_id,execution_token,lease_token,lease_expires_at,state)
-      VALUES(${runId},1,'hash','{}','{}',${sessionId},'execution-token','lease-token',NOW()+INTERVAL '1 hour','completed')`;
-    await h.sql`INSERT INTO card_orchestration_dispatches(run_id,card_id,session_id,node_id,input,launch_token,state)
-      VALUES(${runId},${cardId},${sessionId},'node-auto','{}','worker-token','launching')`;
-    const current = (await cards.getCard(cardId))!.card;
-    const started = await execution.execute({
-      actorKind: "user", actorSessionId: null, actorUserId: "auto-user", cardId,
-      expectedVersion: current.version, idempotencyKey: "runtime-auto",
-    });
-    expect(started.execution.state).toBe("pending");
-    const reserved = (await h.sql<Array<{ mode: string; target: Record<string, unknown> }>>`
-      SELECT mode,target FROM card_execution_requests WHERE id=${started.execution.requestId}`)[0]!;
-    expect(reserved.mode).toBe("observe");
-    expect(reserved.target).toEqual({ folderId: "work" });
-
-    await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,card_id,folder_id,model_preset)
-      VALUES(${sessionId},'node-auto','agent-a','running',${cardId},'work','model-a')`;
-    await h.sql`UPDATE card_orchestration_dispatches SET state='running',input=${h.sql.json({ execution: proof })} WHERE session_id=${sessionId}`;
-    await h.sql`UPDATE cards SET assignee_kind='session',assignee_session_id=${sessionId},assignee_agent_id=NULL,status='review' WHERE id=${cardId}`;
-
-    const launchesBefore = createCommandCount;
-    await runtime.kickPendingWorkForNode("node-auto");
-    expect(await h.sql`SELECT state,execution FROM card_execution_requests WHERE id=${started.execution.requestId}`)
-      .toEqual([{ state: "succeeded", execution: proof }]);
-    expect(createCommandCount).toBe(launchesBefore);
-    expect((await cards.getCard(cardId))!.card.status).toBe("review");
   }, 60000);
 
   async function tick() {

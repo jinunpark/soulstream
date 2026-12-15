@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import pino from "pino";
@@ -38,14 +37,13 @@ import { createInterventionCommandFamily } from
   "../../src/upstream/intervention_command_family.js";
 import { TaskRuntimeCommands } from
   "../../src/upstream/task_runtime_commands.js";
+import { decidePostgresTests } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import {
   createFullSchemaPostgresHarness,
-  hasFullSchemaPostgresBackend,
   type FullSchemaPostgresHarness,
 } from "./full_schema_postgres_harness.js";
 
-const describePostgres =
-  hasFullSchemaPostgresBackend || hasDockerBinary() ? describe : describe.skip;
+const describePostgres = decidePostgresTests().backendAvailable ? describe : describe.skip;
 
 const TERMINAL_VARIANTS: ReadonlyArray<{
   name: string;
@@ -87,8 +85,8 @@ describePostgres("Claude background delivery PostgreSQL integration", () => {
     await harness.sql`DELETE FROM claude_background_tasks`;
     await harness.sql`DELETE FROM sessions`;
     await harness.sql`
-      INSERT INTO sessions (session_id, node_id, session_type, status, agent_id)
-      VALUES ('caller-session', 'node-test', 'claude', 'completed', 'worker')
+      INSERT INTO sessions (created_by_user_id, session_id, node_id, session_type, status, agent_id)
+      VALUES (creation_owner(NULL, NULL), 'caller-session', 'node-test', 'claude', 'completed', 'worker')
     `;
   });
 
@@ -418,49 +416,14 @@ describePostgres("Claude background delivery PostgreSQL integration", () => {
     expect(deliveryConvergenceViolations(observations)).toEqual([]);
   });
 
-  it("keeps schema-only fresh install equal to the versioned background upgrade", async () => {
+  it("keeps a reapplied schema equal to a single fresh install for the background tables", async () => {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
     const freshSchema = `background_fresh_${suffix}`;
-    const upgradeSchema = `background_upgrade_${suffix}`;
+    const reappliedSchema = `background_reapplied_${suffix}`;
     const fresh = harness.createPeer();
-    const upgrade = harness.createPeer();
+    const reapplied = harness.createPeer();
     const schemaSql = readFileSync(
       new URL("../../../packages/db-schema/sql/schema.sql", import.meta.url),
-      "utf8",
-    );
-    const deliveryMigration = readFileSync(
-      new URL(
-        "../../../packages/db-schema/sql/migrations/045_session_deliveries.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    const backgroundMigration = readFileSync(
-      new URL(
-        "../../../packages/db-schema/sql/migrations/046_claude_background_tasks.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    const relationConsumptionMigration = readFileSync(
-      new URL(
-        "../../../packages/db-schema/sql/migrations/047_session_delivery_relation_consumptions.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    const generationMigration = readFileSync(
-      new URL(
-        "../../../packages/db-schema/sql/migrations/088_claude_background_task_generations.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    const startupReconciliationMigration = readFileSync(
-      new URL(
-        "../../../packages/db-schema/sql/migrations/155_claude_background_tasks_startup_reconciled.sql",
-        import.meta.url,
-      ),
       "utf8",
     );
 
@@ -469,25 +432,17 @@ describePostgres("Claude background delivery PostgreSQL integration", () => {
       await fresh.unsafe(`SET search_path TO ${freshSchema}`);
       await fresh.unsafe(schemaSql);
 
-      await upgrade.unsafe(`CREATE SCHEMA ${upgradeSchema}`);
-      await upgrade.unsafe(`SET search_path TO ${upgradeSchema}`);
-      await upgrade.unsafe("CREATE TABLE sessions (session_id TEXT PRIMARY KEY)");
-      await upgrade.unsafe(deliveryMigration);
-      await upgrade.unsafe(backgroundMigration);
-      await upgrade.unsafe(relationConsumptionMigration);
-      await upgrade.unsafe(generationMigration);
-      await upgrade.unsafe(startupReconciliationMigration);
-      await upgrade.unsafe(backgroundMigration);
-      await upgrade.unsafe(relationConsumptionMigration);
-      await upgrade.unsafe(generationMigration);
-      await upgrade.unsafe(startupReconciliationMigration);
+      await reapplied.unsafe(`CREATE SCHEMA ${reappliedSchema}`);
+      await reapplied.unsafe(`SET search_path TO ${reappliedSchema}`);
+      await reapplied.unsafe(schemaSql);
+      await reapplied.unsafe(schemaSql);
 
       await expect(runtimeV2Catalog(fresh, freshSchema)).resolves.toEqual(
-        await runtimeV2Catalog(upgrade, upgradeSchema),
+        await runtimeV2Catalog(reapplied, reappliedSchema),
       );
     } finally {
       await harness.sql.unsafe(`DROP SCHEMA IF EXISTS ${freshSchema} CASCADE`);
-      await harness.sql.unsafe(`DROP SCHEMA IF EXISTS ${upgradeSchema} CASCADE`);
+      await harness.sql.unsafe(`DROP SCHEMA IF EXISTS ${reappliedSchema} CASCADE`);
     }
   });
 });
@@ -819,9 +774,17 @@ async function tableCatalog(
       AND tablename = ${table}
     ORDER BY indexname
   `;
+  const withoutSchema = (value: unknown) =>
+    typeof value === "string" ? value.replaceAll(`${schema}.`, "") : value;
   return {
-    columns,
-    constraints,
+    columns: columns.map((row) => ({
+      ...row,
+      column_default: withoutSchema(row.column_default),
+    })),
+    constraints: constraints.map((row) => ({
+      ...row,
+      definition: withoutSchema(row.definition),
+    })),
     indexes: indexes.map((row) => ({
       indexname: row.indexname,
       indexdef: row.indexdef.replaceAll(schema, "<schema>"),
@@ -875,8 +838,4 @@ function updatedTerminal(
       ...(error ? { error } : {}),
     },
   };
-}
-
-function hasDockerBinary(): boolean {
-  return spawnSync("docker", ["--version"], { stdio: "ignore" }).status === 0;
 }

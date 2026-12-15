@@ -3,7 +3,6 @@ import { RenameSessionDialog } from "@seosoyoung/soul-ui/components/RenameSessio
 import { useEffect, useMemo, useState } from "react";
 import {
   FolderDialog,
-  FolderSettingsDialog,
   MarkdownDeleteDialog,
   SessionMenuOwnerProvider,
   useDashboardStore,
@@ -12,7 +11,7 @@ import { SessionDeleteDialog, SessionContinueErrorDialog } from "@seosoyoung/sou
 import { createPageApiClient } from "@seosoyoung/soul-ui/page";
 import { useLocalDialogueUpload } from "./use-local-dialogue-upload";
 import { ConfigModal } from "../components/ConfigModal";
-import { SearchModal } from "../components/SearchModal";
+import { V3SearchModal } from "./V3SearchModal";
 import {saveProjectFormContext} from "./project-form-actions";
 import { ProjectDialog } from "./ProjectDialog";
 import { FolderArchiveDialog } from "./FolderArchiveDialog";
@@ -21,8 +20,9 @@ import { FolderParentMoveDialog } from "./FolderParentMoveDialog";
 import { FolderMoveDialog } from "./FolderMoveDialog";
 import { CardCreateDialog } from "./CardCreateDialog";
 import { SessionSuccessionModal } from "./SessionSuccessionModal";
-import { RitualModal } from "./RitualModal";
 import { dialoguesFolders, dialoguesAssignment, createDialoguesApi } from "./dialogues-api";
+import { SAMPLE_RECENT_QUERIES, SAMPLE_RECENT_SESSION_IDS } from "./dialogues-api-search";
+import { useSearchSessionStore } from "../lib/search-session-store";
 import { reviewFolder, reviewSession } from "./components-review-fixtures";
 import type { DialogueId } from "./dialogues-inventory";
 import { DialoguesOverlaySamples } from "./DialoguesOverlaySamples";
@@ -43,6 +43,14 @@ export function DialoguesSamples({
   // 설정 탭의 폴더 선택기는 대시보드 저장소의 카탈로그를 읽는다. 검수 창에는 카탈로그 스트림이 없어 검수 폴더를 넣어 둔다.
   useEffect(() => {
     if (id === "settings" || id.startsWith("persistent-settings-window")) useDashboardStore.getState().setCatalog({ folders: dialoguesFolders, sessions: {} });
+    if (id === "search") {
+      useDashboardStore.getState().setCatalog({ folders: dialoguesFolders, sessions: {} });
+      useDashboardStore.setState({ selectedFolderId: dialoguesFolders[0]?.id ?? null });
+      useSearchSessionStore.setState({
+        recentQueries: [...SAMPLE_RECENT_QUERIES],
+        recentSessionIds: [...SAMPLE_RECENT_SESSION_IDS],
+      });
+    }
   }, [id]);
   const done = (name: string) => {
     api.record(name);
@@ -62,14 +70,17 @@ export function DialoguesSamples({
     initialPersistentSessionId="sample-pas-1"
     onOpenChange={openChange}
   />;
-  if (id === "project-create" || id === "project-edit")
+  if (id === "project-create" || id === "project-create-child" || id === "project-edit" || id === "project-edit-child")
     return (
       <ProjectDialog
         target={
           id === "project-create"
             ? { mode: "create", parentFolderId: null, parentName: null }
-            : { mode: "edit", folder }
+            : id === "project-create-child"
+              ? { mode: "create", parentFolderId: folder.id, parentName: folder.name }
+              : { mode: "edit", folder: id === "project-edit-child" ? dialoguesFolders[2]! : folder }
         }
+        folders={dialoguesFolders}
         request={api.request}
         assignment={dialoguesAssignment}
         onClose={onClose}
@@ -119,16 +130,6 @@ export function DialoguesSamples({
         onArchive={() => done("상세 폴더 보관")}
       />
     );
-  if (id === "folder-settings")
-    return (
-      <FolderSettingsDialog
-        folder={folder}
-        folders={dialoguesFolders}
-        open
-        onOpenChange={openChange}
-        onConfirm={() => done("폴더 설정 저장")}
-      />
-    );
   if (id === "parent-move")
     return (
       <FolderParentMoveDialog
@@ -139,7 +140,7 @@ export function DialoguesSamples({
         error={null}
         starredFolderIds={stars}
         onClose={onClose}
-        onMove={() => done("프로젝트 이동")}
+        onMove={() => done("폴더 이동")}
       />
     );
   if (id === "session-move" || id === "document-move")
@@ -180,7 +181,7 @@ export function DialoguesSamples({
   if (id === "continue-error")
     return (
       <SessionContinueErrorDialog
-        error="샘플 세션을 이어서 시작하지 못했습니다. 입력과 취소 동작을 확인합니다."
+        error={{ detail: "샘플 세션을 이어서 시작하지 못했습니다. 입력과 취소 동작을 확인합니다." }}
         onClose={onClose}
       />
     );
@@ -190,7 +191,7 @@ export function DialoguesSamples({
         folderTitle={folder.name}
         folderPageId={folder.id}
         folderId={folder.id}
-        contextItems={[{ id: "sample", icon: "📄", label: "검수 컨텍스트" }]}
+        contextItems={[{ id: "sample-guidance", kind: "guidance", icon: "✦", label: "검수 지침" }, { id: "sample-atom", kind: "atom", icon: "⚛", label: "검수 지식" }]}
         documentOptions={[{ pageId: "sample-document", title: "검수 문서" }]}
         contextPending={false}
         predecessorOptions={
@@ -200,7 +201,7 @@ export function DialoguesSamples({
         }
         pageDefaults={{
           nodeId: "sample-node",
-          agentId: "roselin",
+          agentId: "agent-q",
           modelPreset: "sample-sol",
           sourcePageId: folder.id,
           sourceBlockId: "sample-defaults",
@@ -227,13 +228,12 @@ export function DialoguesSamples({
   if (id === "search")
     return (
       <SessionMenuOwnerProvider onOpen={() => done("검색 결과 메뉴")}>
-        <SearchModal
+        <V3SearchModal
           open
           request={api.request}
-          sessions={[reviewSession]}
+          sessions={[{ ...reviewSession, folderId: dialoguesFolders[0]?.id ?? null }]}
           onOpenChange={openChange}
           onOpenSession={() => done("검색 세션 열기")}
-          onOpenFolder={() => done("검색 폴더 열기")}
         />
       </SessionMenuOwnerProvider>
     );
@@ -266,39 +266,6 @@ export function DialoguesSamples({
         initialTab={id === "settings" ? undefined : "users"}
         userEditor={id === "user-create" ? "create" : id === "user-edit" ? "edit" : undefined}
         onOpenChange={openChange}
-      />
-    );
-  if (id === "ritual")
-    return (
-      <RitualModal
-        open
-        today="2026-10-03"
-        reviewCount={1}
-        onClose={onClose}
-        onFocusSessionPanel={() => done("세션 패널 열기")}
-        onActionApplied={() => {
-          onChanged();
-        }}
-        actions={{
-          load: async () => ({
-            dailyPageId: "sample-daily",
-            items: [
-              {
-                kind: "task",
-                id: folder.id,
-                title: "어제에서 넘어온 폴더",
-                description: "오늘 할 일을 결정합니다.",
-                agentLabel: "로젤린",
-                sourceDate: "2026-10-02",
-                sourcePageId: "sample-yesterday",
-                task: reviewFolder(folder.name, folder.id),
-              },
-            ],
-          }),
-          apply: async (_, action) => {
-            api.record(`아침 정리 · ${action}`);
-          },
-        }}
       />
     );
   return <DialoguesOverlaySamples id={id} api={api} onClose={onClose} onChanged={onChanged} />;

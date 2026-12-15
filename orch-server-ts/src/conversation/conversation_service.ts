@@ -1,3 +1,4 @@
+import { moveFolderPolicy } from "../board/board_access.js";
 import { randomUUID } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import { PendingNodeCommandTimeoutError } from "../node/pending_commands.js";
@@ -13,19 +14,19 @@ import { defaultFolderIdForSessionType } from "../folders/folder_defaults.js";
 import { ConversationRepository } from "./conversation_repository.js";
 import { ConversationCatalog, type ConversationModel } from "./conversation_catalog.js";
 import { ConversationExecutions } from "./conversation_execution.js";
-import { ConversationError, type AdoptableCandidate, type Binding, type EnsureRequest, type Execution, type ExecutionRequest, type PatchRequest, type Thread } from "./conversation_types.js";
+import { ConversationError, type AdoptableCandidate, type Binding, type ConversationNoticeContent, type ConversationPhase, type EnsureRequest, type Execution, type ExecutionRequest, type PatchRequest, type Thread } from "./conversation_types.js";
 
 type Caller = FastifyRequest;
 type Deps = {
   sql: SqlClient;
-  access: Pick<SessionResourceAccessProvider, "requireFolderAccess" | "requireSessionAccess">;
+  access: Partial<Pick<SessionResourceAccessProvider, 'resolveAccess'>> & Pick<SessionResourceAccessProvider, "requireFolderAccess" | "requireSessionAccess">;
   reads: () => Promise<{ getSession(id: string): Promise<HostSessionRow | null> }>;
   persistent: Pick<PersistentSessionSettingsService, "get" | "update" | "list" | "listInstructions" | "addInstruction" | "updateInstruction">;
   catalog: ConversationCatalog;
   create: (request: Caller, body: Record<string, unknown>, id: string, logger: Pick<Caller["log"], "warn">) => Promise<SessionCreateRouteResponse>;
   waitForCreatedSession: (id: string, nodeId: string) => Promise<boolean>;
   /** PATCH /api/sessions/folder와 같은 세션 폴더 이동 서비스를 쓴다. */
-  moveSessionToFolder?: (sessionId: string, folderId: string | null) => Promise<void>;
+  moveSessionToFolder?: (sessionId: string, folderId: string | null, policy?: import('../board/folder_policy.js').FolderPolicy) => Promise<void>;
   responseTimeoutMs?: number;
 };
 
@@ -63,10 +64,13 @@ export class ConversationService {
       .filter((model): model is NonNullable<typeof model> => model !== undefined);
   }
   private notice(preferred: { id: string; label: string; group?: { label: string }; reason?: string },
-    selected: { label: string; group?: { label: string } }, reason: string) {
+    selected: { label: string; group?: { label: string } }, reason: string): ConversationNoticeContent {
     const preferredNode = preferred.group?.label ?? this.deps.catalog.defaultNodeId;
     const selectedNode = selected.group?.label ?? this.deps.catalog.defaultNodeId;
-    return `${preferred.label}(${preferredNode})은 ${reason}이라 ${selected.label}(${selectedNode})로 시작했습니다.`;
+    return {
+      text: `${preferred.label}(${preferredNode})은 ${reason}이라 ${selected.label}(${selectedNode})로 시작했습니다.`,
+      display: { code: "model_fallback", values: { preferredModel: preferred.label, preferredNode, selectedModel: selected.label, selectedNode, reason } },
+    };
   }
   async list(request: Caller, account: string, namespace: string, cursor?: string) {
     const bindings = await this.repo.list(account, namespace);
@@ -187,7 +191,7 @@ export class ConversationService {
     const id = execution?.session_id ?? binding.session_id;
     const body = execution?.request ?? binding.creation_request;
     if (execution) binding = { ...binding, selected_model: execution.selected_model!, phase: execution.phase, notices: execution.notices, instruction_id: execution.instruction_id };
-    const phase = (value: string) => execution ? this.repo.executionPhase(id, value) : this.repo.phase(id, value);
+    const phase = (value: ConversationPhase) => execution ? this.repo.executionPhase(id, value) : this.repo.phase(id, value);
     if (!body) throw new ConversationError(503, "unavailable", "Creation data is missing");
     let row = await (await this.deps.reads()).getSession(id);
     let selectedNodeId = this.deps.catalog.resolve(binding.selected_model)?.nodeId ?? this.deps.catalog.defaultNodeId;
@@ -208,8 +212,8 @@ export class ConversationService {
         selectedNodeId = reference.nodeId;
         if (candidate.id !== binding.selected_model) {
           binding.selected_model = candidate.id;
-          const text = candidate.id === body.selected_model ? undefined : this.notice(firstPreferred, candidate, failureReason ?? firstPreferred.reason ?? "사용할 수 없습니다");
-          binding.notices = text ? [{ id: "notice:0", text, at: binding.notices[0]?.at ?? new Date().toISOString() }] : [];
+          const notice = candidate.id === body.selected_model ? undefined : this.notice(firstPreferred, candidate, failureReason ?? firstPreferred.reason ?? "사용할 수 없습니다");
+          binding.notices = notice ? [{ ...notice, id: "notice:0", at: binding.notices[0]?.at ?? new Date().toISOString() }] : [];
           if (execution) await this.repo.executionSelection(id, candidate.id, binding.notices);
           else await this.repo.selection(id, candidate.id, binding.notices);
         }
@@ -361,7 +365,17 @@ export class ConversationService {
     if (patch.collection !== undefined) {
       const move = this.deps.moveSessionToFolder;
       if (move === undefined) throw new ConversationError(503, "unavailable", "Folder move unavailable");
-      await move(id, patch.collection);
+      const access = await this.deps.access.resolveAccess?.({request});
+      const policy = access && moveFolderPolicy(access);
+      try {
+        if (policy) await move(id, patch.collection, policy);
+        else await move(id, patch.collection);
+      } catch (error) {
+        if (error instanceof SessionResourceAccessError) {
+          throw new ConversationError(error.statusCode, error.code, error.message);
+        }
+        throw error;
+      }
     }
     return { thread: await this.thread(request, await this.requireBinding(account, threadId)) };
     });

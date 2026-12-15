@@ -9,18 +9,15 @@ import { createInProcessTaskRunnerRuntime } from
   "../../src/runner/task_runner_runtime.js";
 import { TaskDeliveryRoute } from "../../src/task/task_delivery_route.js";
 import type { Task } from "../../src/task/task_models.js";
+import { makeTaskFixture } from "../helpers/task_fixture.js";
 
 function makeTask(overrides: Partial<Task> = {}): Task {
-  return {
+  return makeTaskFixture({
     agentSessionId: "sess-delivery",
     prompt: "waiting for external response",
-    status: "running",
     createdAt: new Date("2026-05-23T01:00:00.000Z"),
-    lastEventId: 0,
-    lastReadEventId: 0,
-    interventionQueue: [],
     ...overrides,
-  };
+  });
 }
 
 function makeBaseEngine(overrides: Partial<EnginePort> = {}): EnginePort {
@@ -58,7 +55,7 @@ function makeSubject(
   };
   const agentRegistry = {
     get: vi.fn((id: string) => {
-      if (id === "agent-openai") return { backend: "openai-agents" };
+      if (id === "agent-openai") return { backend: "codex" };
       if (id === "agent-codex") return { backend: "codex" };
       return undefined;
     }),
@@ -232,7 +229,7 @@ describe("TaskDeliveryRoute.deliverToolApproval", () => {
     const deliverToolApproval = vi.fn().mockResolvedValue({ status: "delivered" });
     const task = makeTask({
       runner: createInProcessTaskRunnerRuntime({
-        ...makeBaseEngine({ backendId: "openai-agents" }),
+        ...makeBaseEngine({ backendId: "codex" }),
         deliverToolApproval,
       } as EnginePort & SupportsToolApproval),
     });
@@ -264,7 +261,7 @@ describe("TaskDeliveryRoute.deliverToolApproval", () => {
     const task = makeTask({
       profileId: "agent-openai",
       runner: createInProcessTaskRunnerRuntime(
-        makeBaseEngine({ backendId: "openai-agents" }),
+        makeBaseEngine({ backendId: "codex" }),
       ),
     });
     const { route, toolApprovalRecovery, responseEventPublisher } = makeSubject([task]);
@@ -300,7 +297,7 @@ describe("TaskDeliveryRoute.deliverToolApproval", () => {
       status: "not_supported",
       approvalId: "approval-2",
       decision: "rejected",
-      backend: "openai-agents",
+      backend: "codex",
     });
   });
 
@@ -309,7 +306,7 @@ describe("TaskDeliveryRoute.deliverToolApproval", () => {
     const failingTask = makeTask({
       agentSessionId: "sess-failure",
       runner: createInProcessTaskRunnerRuntime({
-        ...makeBaseEngine({ backendId: "openai-agents" }),
+        ...makeBaseEngine({ backendId: "codex" }),
         deliverToolApproval: vi.fn().mockResolvedValue({
           status: "already_resolved",
           message: "already done",

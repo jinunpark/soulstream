@@ -1,6 +1,8 @@
+import { useTranslation } from "react-i18next";
 import { useTextareaAutoHeight } from "@seosoyoung/soul-ui/components/chat/useTextareaAutoHeight";
 import { appendAttachmentPathNotes } from "../../../packages/wire-schema/src/attachment_path_notes";
-import { ProjectAtomFields, isProjectAtomValid, type ProjectAtomFieldValue } from "./ProjectContextFormFields";
+import { NEW_REFERENCE, ReferencePicker, ReferenceRows, type ReferenceDraft } from "./FolderContextParts";
+import { ArrowUpRight, Pencil, Plus } from "lucide-react";
 import {CreationDisclosure} from "./CreationDisclosure";
 import {SessionAttachmentFields} from "./SessionAttachmentFields";
 import { handleClipboardFiles } from "@seosoyoung/soul-ui/lib/clipboard-files";
@@ -14,6 +16,7 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
+  Switch,
   useFileUpload,
   useDashboardStore,
   type AgentInfo,
@@ -41,6 +44,7 @@ import { useReasoningEffortSelection } from "../hooks/useReasoningEffortSelectio
 
 export interface SuccessionContextItem {
   id: string;
+  kind?: "guidance" | "atom" | "page";
   icon: string;
   label: string;
 }
@@ -61,6 +65,7 @@ export function SessionSuccessionModal({
   predecessorOptions,
   pageDefaults,
   currentSession,
+  startFresh = false,
   returnFocusRef,
   onClose,
   onCreated,
@@ -78,10 +83,14 @@ export function SessionSuccessionModal({
   predecessorOptions: readonly SuccessionSessionOption[];
   pageDefaults: PageSessionDefaults | null;
   currentSession: SessionSummary | null;
+  startFresh?: boolean;
   returnFocusRef?: RefObject<HTMLButtonElement | null>;
   onClose(): void;
   onCreated(session: SessionSummary): void;
 }) {
+  const { t, i18n } = useTranslation();
+  const language = i18n.resolvedLanguage ?? i18n.language;
+  const formatNumber = new Intl.NumberFormat(language).format;
   const api = useMemo(() => createPageApiClient(), []);
   const queryClient = useQueryClient();
   const resolvedDefaults = useMemo(() => resolveRunAssignmentDefaults({
@@ -100,11 +109,10 @@ export function SessionSuccessionModal({
     : -1;
   const predecessorId = selectedPredecessor?.sessionId ?? null;
   const [inheritCard, setInheritCard] = useState(Boolean(folderPageId));
-  const [inheritSummary, setInheritSummary] = useState(Boolean(predecessorId));
+  const [inheritSummary, setInheritSummary] = useState(!startFresh && Boolean(predecessorId));
   const [selectedDocumentIds, setSelectedDocumentIds] = useState<Set<string>>(() => new Set());
   const [pendingSessionId] = useState(() => crypto.randomUUID());
-  const [atomValue, setAtomValue] = useState<ProjectAtomFieldValue>({instance: "atom", nodeId: "", nodeTitle: "", depth: 3, titlesOnly: false});
-  const {nodeId: atomNodeId, nodeTitle: atomNodeTitle} = atomValue;
+  const [references, setReferences] = useState<ReferenceDraft[]>([]);
   const [initialInstruction, setInitialInstruction] = useState("");
   const textarea = useRef<HTMLTextAreaElement>(null);
   const effortTrigger = useRef<HTMLButtonElement>(null);
@@ -136,11 +144,30 @@ export function SessionSuccessionModal({
   const [preparedPageAnchor, setPreparedPageAnchor] = useState<Awaited<ReturnType<typeof createFolderPageAnchor>> | null>(null);
   const submitting = useRef(false);
   const completed = useRef(false);
-  const atomTrigger = useRef<HTMLButtonElement>(null);
-  const [atomDraft, setAtomDraft] = useState<ProjectAtomFieldValue | null>(null);
+  const atomTrigger = useRef<HTMLElement | null>(null);
+  const [atomDraft, setAtomDraft] = useState<{ index: number | null; value: ReferenceDraft } | null>(null);
   const [atomOpen, setAtomOpen] = useState(false);
   const [atomStatus, setAtomStatus] = useState<"loading" | "ready" | "error">("ready");
+  const openAtom = (index: number | null, element: HTMLElement) => {
+    atomTrigger.current = element;
+    setAtomStatus(index === null ? "loading" : "ready");
+    setAtomOpen(index === null);
+    setAtomDraft({ index, value: index === null ? NEW_REFERENCE : references[index] });
+  };
   const closeAtom = () => { setAtomDraft(null); queueMicrotask(() => atomTrigger.current?.focus()); };
+  const closeNodeList = () => {
+    setAtomOpen(false);
+    queueMicrotask(() => document.querySelector<HTMLElement>('[data-slot="dialog-popup"] [data-slot="atom-node-selector-trigger"]')?.focus());
+  };
+  const confirmAtom = () => {
+    if (!atomDraft) return;
+    const duplicate = references.findIndex((item) => item.instance === atomDraft.value.instance && item.nodeId === atomDraft.value.nodeId);
+    const next = references.filter((_, index) => index !== atomDraft.index || duplicate === atomDraft.index);
+    const target = duplicate >= 0 ? next.indexOf(references[duplicate]) : atomDraft.index === null ? -1 : next.indexOf(references[atomDraft.index]);
+    if (target >= 0) next[target] = atomDraft.value; else next.push(atomDraft.value);
+    setReferences(next);
+    closeAtom();
+  };
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const uploadUrl = selectedNodeId
@@ -163,11 +190,11 @@ export function SessionSuccessionModal({
     documentPageIds: documentOptions
       .filter((document) => selectedDocumentIds.has(document.pageId))
       .map((document) => document.pageId),
-    atomNode: atomNodeId ? { nodeId: atomNodeId, title: atomNodeTitle, depth: atomValue.depth, titlesOnly: atomValue.titlesOnly, mode: atomValue.mode } : null,
+    atomNodes: references.map((reference) => ({ nodeId: reference.nodeId, title: reference.nodeTitle, depth: reference.depth, titlesOnly: reference.titlesOnly, mode: reference.mode })),
     guidance: "",
-  }), [atomValue, atomNodeId, atomNodeTitle, documentOptions, inheritCard, selectedDocumentIds, folderPageId]);
+  }), [references, documentOptions, inheritCard, selectedDocumentIds, folderPageId]);
   const handleAssignmentError = useCallback((message: string) => {
-    console.error("[v3/session-succession] 실행 대상 조회 실패", message);
+    console.error("[v3/session-succession] 실행 대상 조회 실패", message); // i18n-ignore: diagnostic log
     setError(message);
   }, []);
   const handleAgentInfoChange = useCallback((agent: AgentInfo | null) => {
@@ -233,7 +260,7 @@ export function SessionSuccessionModal({
         eventCount: 0,
         createdAt: now,
         updatedAt: now,
-        displayName: `${folderTitle} 세션`,
+        displayName: t("sessions.createdSessionTitle", { folder: folderTitle }),
         nodeId: result.nodeId ?? selectedNodeId,
         agentId: selectedAgentId,
         agentName: selectedAgent?.name ?? selectedAgentId,
@@ -243,7 +270,7 @@ export function SessionSuccessionModal({
       });
       onClose();
     } catch (caught) {
-      console.error("[v3/session-succession] 세션 시작 실패", caught);
+      console.error("[v3/session-succession] 세션 시작 실패", caught); // i18n-ignore: diagnostic log
       setError(errorText(caught));
     } finally {
       submitting.current = false;
@@ -253,7 +280,6 @@ export function SessionSuccessionModal({
 
   const close = async () => {
     if (submitting.current) return;
-    if (atomDraft) { closeAtom(); return; }
     if (uploadUrl) await cancel();
     else resetLocal();
     onClose();
@@ -262,70 +288,95 @@ export function SessionSuccessionModal({
   const effortNoticeId = useId();
   const effortNotice = effort.unsupported && selectedModelPresetInfo !== null ? <span data-testid="succession-effort-unsupported">
     <span data-v3-selectable-content="true">{effort.options.length > 0
-      ? `이어받은 추론 강도 “${reasoningEffortLabel(effort.selected ?? "")}”를 이 모델에서는 쓸 수 없습니다. 다른 강도를 고르거나 기본값으로 시작하세요.`
-      : `이 모델이 광고한 추론 강도 목록이 없어 “${reasoningEffortLabel(effort.selected ?? "")}”를 그대로 쓸 수 없습니다. 기본값으로 시작하세요.`}</span>{" "}
+      ? t("sessions.unsupportedEffort", { effort: reasoningEffortLabel(effort.selected ?? "") })
+      : t("sessions.unknownEffort", { effort: reasoningEffortLabel(effort.selected ?? "") })}</span>{" "}
     <Button type="button" variant="outline" size="xs" className="align-middle" data-testid="succession-effort-use-default" onClick={() => {
       (effortTrigger.current ?? textarea.current)?.focus();
       effort.setSelected(null);
-    }}>기본값 사용</Button>
+    }}>{t("sessions.useDefault")}</Button>
   </span> : null;
   const effortOptions = [
-    ...(effort.unsupported ? [{ value: effort.selected ?? "", label: `${reasoningEffortLabel(effort.selected ?? "")} (지원 안 함)` }] : []),
-    ...(effort.unsupported || !presetHasDefaultEffort ? [{ value: "", label: effort.unsupported ? "기본값 사용" : "기본값" }] : []),
+    ...(effort.unsupported ? [{ value: effort.selected ?? "", label: t("sessions.unsupportedEffortLabel", { effort: reasoningEffortLabel(effort.selected ?? "") }) }] : []),
+    ...(effort.unsupported || !presetHasDefaultEffort ? [{ value: "", label: effort.unsupported ? t("sessions.useDefault") : t("sessions.default") }] : []),
     ...effort.options.map((option) => ({ value: option, label: reasoningEffortLabel(option) })),
   ];
   const predecessorChoices = predecessorOptions.map((option, index) => ({
-    value: String(index), label: `${option.label}${option.runNumber === null ? "" : ` · 세션 #${option.runNumber}`}`,
+    value: String(index), label: `${option.label ?? t("sessions.untitledSession")}${option.runNumber === null ? "" : ` · ${t("sessions.sessionNumber", { number: formatNumber(option.runNumber) })}`}`,
   }));
 
+  const environmentSummary = [
+    selectedAgent?.name ?? (selectedAgentId || t("sessions.selectAgent")),
+    selectedNodeId || t("sessions.selectNode"),
+    selectedModelPresetInfo?.label ?? (selectedModelPreset || t("sessions.defaultModel")),
+  ].join(" · ");
+  const contextKinds = contextItems.map((item) => item.kind);
+  const referenceCount = contextKinds.filter((kind) => kind === "atom").length;
+  const documentCount = contextKinds.filter((kind) => kind === "page").length;
+  const folderContextMeta = [
+    contextKinds.includes("guidance") ? t("sessions.contextGuidance") : null,
+    referenceCount ? t("sessions.referenceCount", { count: referenceCount }) : null,
+    documentCount ? t("sessions.documentCount", { count: documentCount }) : null,
+    pageDefaults ? t("sessions.contextDefaults") : null,
+  ].filter(Boolean).join(" · ") || t("sessions.noLinkedContext");
+  const materialsSummary = [
+    inheritCard ? t("sessions.folderContext") : null,
+    inheritSummary && predecessorId ? t("sessions.previousSession") : null,
+    selectedDocumentIds.size ? t("sessions.documentCount", { count: selectedDocumentIds.size }) : null,
+    references.length ? t("sessions.referenceCount", { count: references.length }) : null,
+  ].filter(Boolean).join(" · ") || t("sessions.materialsNone");
+
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !pending) void close(); }}>
+    <Dialog open onOpenChange={(open, details) => {
+      if (open || pending) return;
+      if (!atomDraft) { void close(); return; }
+      details.cancel();
+      if (details.reason === "escape-key" && atomOpen) closeNodeList(); else closeAtom();
+    }}>
       <DialogPopup
         className="v3-surface v3-succession-modal max-w-[640px]"
         {...(returnFocusRef ? { finalFocus: () => completed.current ? true : returnFocusRef.current } : {})}
-        closeProps={{ "aria-label": "승계 닫기", disabled: pending }}
-        onKeyDown={event => { if(event.key === "Escape" && atomDraft) { event.preventDefault(); event.stopPropagation(); if(atomOpen) setAtomOpen(false); else closeAtom(); } }}
+        closeProps={{ "aria-label": t("sessions.closeSuccession"), disabled: pending }}
       >
         <DialogHeader className="v3-succession-head">
-          <span aria-hidden="true">↗</span>
-          <DialogTitle>{atomDraft ? "추가 참고 자료" : "새 세션"}</DialogTitle>
+          <span aria-hidden="true">{atomDraft ? atomDraft.index === null ? <Plus /> : <Pencil /> : <ArrowUpRight />}</span>
+          <DialogTitle>{atomDraft ? atomDraft.index === null ? t("folders.settings.addReference") : t("folders.settings.editReference") : t("sessions.newSession")}</DialogTitle>
         </DialogHeader>
         <DialogPanel className="v3-succession-body" scrollFade={false}>
           {(error || files.find(file => file.status === "error")?.errorMessage) ? (
             <V3ErrorNotice
               className="v3-succession-error"
-              message={error ? "새 세션을 시작하지 못했습니다." : "첨부를 업로드하지 못했습니다."}
+              message={error ? t("sessions.startFailed") : t("sessions.uploadFailed")}
               detail={error || files.find(file => file.status === "error")?.errorMessage}
             />
           ) : null}
-          {atomDraft ? <div className="v3-succession-context-editor">
-            <ProjectAtomFields request={atomRequest} value={atomDraft} disabled={pending} supportsLimit={false}
-              selectorOpen={atomOpen} onSelectorOpenChange={setAtomOpen} onSelectorStatusChange={setAtomStatus} onChange={setAtomDraft} />
-          </div> : null}
+          {atomDraft ? <ReferencePicker request={atomRequest} value={atomDraft.value} disabled={pending}
+            selectorOpen={atomOpen} onSelectorOpenChange={setAtomOpen} onSelectorStatusChange={setAtomStatus}
+            onChange={(value) => setAtomDraft({ ...atomDraft, value })} /> : null}
           <div hidden={atomDraft !== null}>
           <fieldset disabled={pending} className="v3-succession-context-editor">
-            <div className="v3-form-context"><span>시작할 폴더</span><strong>{folderTitle}</strong></div>
-            <label className="v3-creation-text-field">
-              <strong>무엇을 시작할까요?</strong>
-              <textarea
-                ref={textarea}
-                className="v3-creation-request max-h-[120px]"
-                aria-label="초기 지시"
-                autoFocus
-                value={initialInstruction}
-                disabled={pending}
-                rows={1}
-                placeholder="세션을 시작하자마자 수행할 지시…"
-                onChange={(event) => setInitialInstruction(event.target.value)}
-                onPaste={event => { if (uploadUrl && !pending) handleClipboardFiles(event, addFiles); }}
-              />
-            </label>
-            <SessionAttachmentFields files={files} pending={pending} nodeId={selectedNodeId} isUploading={isUploading} addFiles={addFiles} removeFile={removeFile}/>
+            <div className="v3-form-context"><span>{t("sessions.targetFolder")}</span><strong>{folderTitle}</strong></div>
+            <section className="v3-session-request">
+              <label className="v3-session-request-field">
+                <strong>{t("sessions.startPrompt")}</strong>
+                <textarea
+                  ref={textarea}
+                  className="v3-creation-request max-h-[120px]"
+                  aria-label={t("sessions.initialInstruction")}
+                  autoFocus
+                  value={initialInstruction}
+                  disabled={pending}
+                  rows={1}
+                  placeholder={t("sessions.initialInstructionPlaceholder")}
+                  onChange={(event) => setInitialInstruction(event.target.value)}
+                  onPaste={event => { if (uploadUrl && !pending) handleClipboardFiles(event, addFiles); }}
+                />
+              </label>
+              <SessionAttachmentFields files={files} pending={pending} nodeId={selectedNodeId} isUploading={isUploading} addFiles={addFiles} removeFile={removeFile}/>
+            </section>
 
-            <CreationDisclosure title="실행 환경" invalid={!modelPresetValid || effort.unsupported || !selectedNodeId || !selectedAgentId} summary={`${selectedNodeId || "노드 선택"} / ${selectedAgent?.name ?? "에이전트 선택"} / ${selectedModelPreset || "기본 모델"}`}>
-              <section className="v3-succession-assignment">
+            <CreationDisclosure title={t("sessions.environment")} invalid={!modelPresetValid || effort.unsupported || !selectedNodeId || !selectedAgentId} summary={environmentSummary}>
+              <section className="v3-succession-environment">
               <AgentNodeAssignmentFields data={assignment}
-                presentation="session"
                 disabled={pending}
                 agentId={selectedAgentId}
                 nodeId={selectedNodeId}
@@ -342,8 +393,8 @@ export function SessionSuccessionModal({
                 onError={handleAssignmentError}
               />
               {effort.options.length > 0 ? (
-                <div role="group" aria-label="추론 강도" aria-describedby={effortNotice ? effortNoticeId : undefined}>
-                <CatalogSelectionField className="v3-assignment-field" label="추론 강도" ariaLabel="추론 강도 선택"
+                <div className="v3-succession-assignment" role="group" aria-label={t("sessions.reasoningEffort")} aria-describedby={effortNotice ? effortNoticeId : undefined}>
+                <CatalogSelectionField className="v3-assignment-field" label={t("sessions.reasoningEffort")} ariaLabel={t("sessions.selectReasoningEffort")}
                   triggerRef={effortTrigger}
                   value={effort.effective ?? ""} options={effortOptions}
                   selectedLabel={effortOptions.find((option) => option.value === (effort.effective ?? ""))?.label ?? ""}
@@ -353,101 +404,66 @@ export function SessionSuccessionModal({
               {effortNotice ? <small id={effortNoticeId} className="v3-succession-effort-notice" role="alert">{effortNotice}</small> : null}
               </section>
             </CreationDisclosure>
-            <CreationDisclosure title="함께 전달할 자료" summary={<span>{inheritCard ? "폴더 정보" : "폴더 정보 제외"}{inheritSummary ? " / 이전 세션 포함" : ""}{selectedDocumentIds.size ? ` / 문서 ${selectedDocumentIds.size}개` : ""}{atomNodeId ? " / 추가 참고 자료" : ""}</span>}>
-              <section>
-              <ol>
-                <li>
-                  <label>
-                    <input
-                      type="checkbox"
-                      aria-label="카드 본문과 컨텍스트 포함"
-                      checked={inheritCard}
-                      disabled={!folderPageId}
-                      onChange={(event) => setInheritCard(event.target.checked)}
-                    />
-                    <span>
-                      <strong>폴더 정보</strong>
-                      <span className="v3-succession-context-chips">
-                        {contextItems.map((context) => (
-                          <span key={context.id}>
-                            <span aria-hidden="true">{context.icon}</span>
-                            <span className="v3-succession-context-label">{context.label}</span>
-                          </span>
-                        ))}
-                        {contextItems.length === 0 ? <small>연결된 컨텍스트 없음</small> : null}
-                      </span>
-                    </span>
+            <CreationDisclosure title={t("sessions.sharedMaterials")} summary={materialsSummary}>
+              <div className="v3-session-materials">
+                <label className="v3-material-toggle">
+                  <span className="v3-material-text"><strong>{t("sessions.folderContext")}</strong><small>{folderContextMeta}</small></span>
+                  <Switch aria-label={t("sessions.folderContext")} checked={inheritCard} disabled={!folderPageId} onCheckedChange={setInheritCard} />
+                </label>
+                <div className="v3-material">
+                  <label className="v3-material-toggle">
+                    <span className="v3-material-text"><strong>{t("sessions.previousSession")}</strong><small>{predecessorId ? t("sessions.successionDescription") : t("sessions.noPreviousSession")}</small></span>
+                    <Switch aria-label={t("sessions.continuePrevious")} checked={inheritSummary && Boolean(predecessorId)} disabled={!predecessorId} onCheckedChange={setInheritSummary} />
                   </label>
-                </li>
-                <li>
-                  <div className="v3-succession-previous">
-                    <label>
-                      <input
-                        type="checkbox"
-                        aria-label="이전 세션 이어받기"
-                        checked={inheritSummary}
-                        disabled={!predecessorId}
-                        onChange={(event) => setInheritSummary(event.target.checked)}
-                      />
-                      <span>
-                        <strong>이전 세션</strong>
-                        {predecessorId ? <small>이전 세션을 이어 받을 경우 세션을 승계한 것으로 간주됩니다.</small> : null}
-                      </span>
-                    </label>
-                    <div className="v3-succession-previous-field">
-                      <CatalogSelectionField className="v3-assignment-field" label="이전 세션" ariaLabel="이어받을 이전 세션"
-                        value={selectedPredecessorIndex < 0 ? "" : String(selectedPredecessorIndex)}
-                        disabled={!inheritSummary || predecessorOptions.length === 0}
-                        selectedLabel={predecessorChoices[selectedPredecessorIndex]?.label ?? "이전 세션 없음"}
-                        options={predecessorChoices.length ? predecessorChoices : [{ value: "", label: "이전 세션 없음" }]}
-                        onValueChange={(value) => {
-                          const option = predecessorOptions[Number(value)];
-                          setSelectedPredecessorId(option?.sessionId ?? null);
-                        }} />
-                    </div>
-                  </div>
-                </li>
-              </ol>
-              <strong>보드 문서</strong>
-              <div className="v3-succession-document-options">
-                {documentOptions.map((document) => (
-                  <label key={document.pageId}>
-                    <input
-                      type="checkbox"
-                      checked={selectedDocumentIds.has(document.pageId)}
-                      onChange={() => setSelectedDocumentIds((current) => {
+                  {inheritSummary && predecessorOptions.length > 0 ? <CatalogSelectionField className="v3-assignment-field" label={t("sessions.previousSession")} labelClassName="sr-only" ariaLabel={t("sessions.choosePrevious")}
+                    value={selectedPredecessorIndex < 0 ? "" : String(selectedPredecessorIndex)}
+                    selectedLabel={predecessorChoices[selectedPredecessorIndex]?.label ?? t("sessions.noPreviousSession")}
+                    options={predecessorChoices}
+                    onValueChange={(value) => {
+                      const option = predecessorOptions[Number(value)];
+                      setSelectedPredecessorId(option?.sessionId ?? null);
+                    }} /> : null}
+                </div>
+                {documentOptions.length > 0 ? <div className="v3-material">
+                  <strong>{t("sessions.boardDocuments")}</strong>
+                  <div className="v3-material-documents">
+                  {documentOptions.map((document) => (
+                    <label key={document.pageId} className="v3-material-toggle">
+                      <span className="v3-material-text"><span>{document.title}</span></span>
+                      <Switch aria-label={document.title} checked={selectedDocumentIds.has(document.pageId)} onCheckedChange={() => setSelectedDocumentIds((current) => {
                         const next = new Set(current);
                         if (next.has(document.pageId)) next.delete(document.pageId);
                         else next.add(document.pageId);
                         return next;
-                      })}
-                    />
-                    <span>{document.title}</span>
-                  </label>
-                ))}
-                {documentOptions.length === 0 ? <small>폴더에 마운트된 보드 문서가 없습니다.</small> : null}
+                      })} />
+                    </label>
+                  ))}
+                  </div>
+                </div> : null}
+                <div className="v3-material">
+                  <div className="v3-context-section-head">
+                    <strong>{t("sessions.references")}</strong>
+                    <Button type="button" size="sm" variant="outline" disabled={pending} onClick={(event) => openAtom(null, event.currentTarget)}>
+                      <Plus aria-hidden="true" />{t("sessions.addReference")}
+                    </Button>
+                  </div>
+                  <ReferenceRows own={references.map((reference) => ({ ...reference, blockId: null }))} disabled={pending}
+                    onEdit={(index, element) => openAtom(index, element)}
+                    onRemove={(index) => setReferences(references.filter((_, i) => i !== index))} />
+                </div>
               </div>
-              <label className="flex min-w-0 flex-col gap-2">
-                <strong>추가 참고 자료</strong>
-                <Button ref={atomTrigger} variant="outline" disabled={pending} onClick={() => {
-                  setAtomDraft({ ...atomValue }); setAtomStatus("loading"); setAtomOpen(true);
-                }}>{atomNodeTitle || "atom에서 추가"}</Button>
-                {atomNodeId ? <Button variant="ghost" disabled={pending} onClick={() => { setAtomValue({instance: "atom", nodeId: "", nodeTitle: "", depth: 3, titlesOnly: false}); }}>제거</Button> : null}
-              </label>
-              </section>
             </CreationDisclosure>
           </fieldset>
           </div>
         </DialogPanel>
         <DialogFooter className="v3-succession-footer">
           {atomDraft ? <>
-            <Button variant="ghost" onClick={closeAtom}>취소</Button>
-            <Button disabled={!isProjectAtomValid(atomDraft) || atomOpen || atomStatus !== "ready"} onClick={() => {
-              setAtomValue(atomDraft); closeAtom();
-            }}>자료 추가</Button>
+            <Button variant="ghost" onClick={closeAtom}>{t("sessions.cancel")}</Button>
+            <Button disabled={!atomDraft.value.nodeId.trim() || atomOpen || atomStatus !== "ready"} onClick={confirmAtom}>
+              {atomDraft.index === null ? t("folders.settings.add") : t("folders.common.confirm")}
+            </Button>
           </> : <>
-          <p className="v3-form-submit-note">시작하면 선택한 환경에서 실행합니다</p>
-          <Button variant="ghost" disabled={pending} onClick={() => { void close(); }}>취소</Button>
+          <Button variant="ghost" disabled={pending} onClick={() => { void close(); }}>{t("sessions.cancel")}</Button>
           <Button
             disabled={
               pending
@@ -464,7 +480,7 @@ export function SessionSuccessionModal({
             }
             onClick={() => { void start(); }}
           >
-            {pending ? "시작 중…" : isUploading ? "첨부 중…" : contextPending ? "컨텍스트 확인 중…" : "세션 시작"}
+            {pending ? t("sessions.starting") : isUploading ? t("sessions.attaching") : contextPending ? t("sessions.checkingContext") : t("sessions.startSession")}
           </Button>
           </>}
         </DialogFooter>

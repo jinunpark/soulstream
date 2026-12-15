@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import functools
 import http.server
+import io
 import json
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect
 
@@ -48,15 +50,32 @@ SETTINGS = {
     "show_work_details": False, "show_turn_usage": True, "turn_usage_mode": "collapsed",
 }
 PAS = {
-    "session_id": SESSION_ID, "display_name": "검수 PAS", "node_id": "eiaserinnys", "folder_id": None, "agent_id": "roselin",
-    "agent_name": "로젤린", "persistent": True, "settings": SETTINGS,
+    "session_id": SESSION_ID, "display_name": "검수 PAS", "node_id": "node-m", "folder_id": None, "agent_id": "agent-q",
+    "agent_name": "라온빈", "persistent": True, "settings": SETTINGS,
     "runtime": {"current_model": {"model_preset": "sample-sol", "reasoning_effort": None, "model": "sample-sol-model"}, "pending": None},
 }
-SUMMARY = {"agentSessionId": SESSION_ID, "displayName": "검수 PAS", "status": "running", "eventCount": 3, "agentId": "roselin", "agentName": "로젤린", "nodeId": "eiaserinnys", "backend": "codex", "createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T00:00:00Z"}
-NODE = {"nodeId": "eiaserinnys", "host": "localhost", "port": 3105, "status": "connected", "capabilities": {}, "connectedAt": 0, "sessionCount": 1}
-MODEL_PRESETS = [{"id": "sample-sol", "label": "Sol", "backend": "codex", "available": True, "reason": None, "reason_label": None, "resets_at": None, "usage_warning": False}]
-CREATE_DEFAULTS = {"node_id": "eiaserinnys", "preferred_agent_id": "roselin", "settings": SETTINGS, "initial_instruction": "새 영구 에이전트 세션입니다."}
-UNAVAILABLE = "기본 모델 sample-sol을(를) 지금 쓸 수 없습니다."
+SUMMARY = {"agentSessionId": SESSION_ID, "displayName": "검수 PAS", "status": "running", "eventCount": 3, "agentId": "agent-q", "agentName": "라온빈", "nodeId": "node-m", "backend": "codex", "createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T00:00:00Z"}
+NODE = {"nodeId": "node-m", "host": "localhost", "port": 3105, "status": "connected", "capabilities": {}, "connectedAt": 0, "sessionCount": 1}
+MODEL_PRESETS = [{"id": "sample-sol", "label": "Quebec", "backend": "codex", "available": True, "reason": None, "reason_label": None, "resets_at": None, "usage_warning": False}]
+CREATE_DEFAULTS = {"node_id": "node-m", "preferred_agent_id": "agent-q", "settings": SETTINGS, "initial_instruction": "새 영구 에이전트 세션입니다."}
+UNAVAILABLE = "기본 모델 sample-neon이(가) 노드 local에 없습니다. 기본 모델 sample-opus을(를) 지금 쓸 수 없습니다. 기본 모델 sample-sol을(를) 지금 쓸 수 없습니다."
+
+
+def uploaded_photo_png() -> bytes:
+    """사용자가 올린 사진 대역. 번들 그림과 겹치지 않게 따뜻한 색 가로 줄무늬로 그린다."""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (480, 270))
+    draw = ImageDraw.Draw(image)
+    for y in range(270):
+        draw.line([(0, y), (480, y)], fill=(230 - y // 4, 150 + y // 6, 90 + y // 3))
+    draw.ellipse([300, 40, 380, 120], fill=(255, 236, 190))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+BUNDLED_WALLPAPER = re.compile(r"^/wallpapers/[a-z0-9-]+\.webp$")
 
 
 def quota(qid, label, window, percent):
@@ -75,7 +94,7 @@ def usage_summary(login_supported: bool):
     extra = {"login_supported": True} if login_supported else {"login_supported": False}
     return {
         "generatedAt": "2026-11-24T00:00:00Z", "collectedAt": None,
-        "nodes": [{"nodeId": "eiaserinnys", "fetchedAt": "2026-11-24T00:00:00Z", "stale": False, "staleSince": None, "providers": {
+        "nodes": [{"nodeId": "node-m", "fetchedAt": "2026-11-24T00:00:00Z", "stale": False, "staleSince": None, "providers": {
             "claude": provider("auto", [quota("claude:weekly", "7일", "7d", 66)], mode="legacy"),
             "opencode_go": None,
             "codex": provider("not_configured", **extra),
@@ -97,7 +116,7 @@ def flow(provider_id, state, **patch):
 class Fake:
     """한 페이지가 부르는 API의 가짜 응답. 장면별 값은 속성으로 바꾼다."""
 
-    def __init__(self, atom=True, sessions="one", login_supported=True, admin=True, nodes="one", hold_usage=False, bootstrap="hold", hold_login_post=False, login_post_error=None, agent_name="로젤린"):
+    def __init__(self, atom=True, sessions="one", login_supported=True, admin=True, nodes="one", hold_usage=False, bootstrap="hold", hold_login_post=False, login_post_error=None, agent_name="라온빈", defaults_node="node-m", user_prefs=None):
         self.atom = atom
         self.sessions = sessions  # one | two | manual | unavailable | bootstrap
         self.login_supported = login_supported
@@ -110,16 +129,39 @@ class Fake:
         self.held_login_post = None
         self.login_post_error = login_post_error  # (status, code)
         self.agent_name = agent_name
+        self.defaults_node = defaults_node  # 영구 세션 만들기 기본 노드. 연결된 노드가 없으면 서버가 빈 값을 준다
+        # None이면 /api/user/preferences를 가짜로 받지 않는다. 딕셔너리면 {"wallpaper": {...}, "uploaded": bool}로 서버 저장값을 흉내 낸다.
+        self.user_prefs = user_prefs
         self.flows: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
+        self.discovery_reads = 0
         self.held_bootstrap = None
         self.login_posts = 0
+        # Antigravity 설치 스위치(GET/PUT /api/admin/settings/antigravity-backend). 읽기는 ok | fail | hold, 저장은 ok | fail.
+        self.agy = {"enabled": False, "version": 0}
+        self.agy_read = "ok"
+        self.agy_put = "ok"
+        self.agy_puts: list[dict] = []
+        self.held_agy: list = []
 
     def handle(self, route):
         request = route.request
         path = urlsplit(request.url).path
         method = request.method
         self.calls.append((method, path))
+        if path == "/api/admin/settings/model-catalog/discovered":
+            state = parse_qs(urlsplit(request.frame.url).query).get("discovered", [""])[0]
+            self.discovery_reads += 1
+            if state == "failure" or (state == "failure-once" and self.discovery_reads == 1):
+                return route.fulfill(status=503, json={"error": "unavailable"})
+            if state == "long":
+                return route.fulfill(json={"models": [{"id": "auto-long", "label": "긴 모델 이름 " + "가상 모델 " * 10,
+                    "backend": "codex", "model": "model-b-" * 20 + "end", "nodes": ["node-a-long-identifier", "node-b-long-identifier", "node-c", "node-d-long-identifier"]}]})
+            models = [] if state == "empty" else [
+                {"id": "auto-b", "label": "Auto B", "backend": "codex", "model": "model-b", "supported_efforts": ["low", "high"], "default_effort": "high", "nodes": ["node-a", "node-b"]},
+                {"id": "auto-c", "label": "Auto C", "backend": "claude", "model": "model-c", "nodes": ["node-a"]},
+            ]
+            return route.fulfill(json={"models": models})
         if path == "/api/health":
             return route.fulfill(json={"healthy": True, "ready": True, "draining": False, "build_id": "dev"})
         if path == "/api/status":
@@ -128,8 +170,12 @@ class Fake:
             return route.fulfill(json={"authenticated": True, "user": {"email": "qa@example.test", "name": "QA", "isAdmin": self.admin}})
         if path == "/api/auth/config":
             return route.fulfill(json={"authEnabled": True, "devModeEnabled": False})
+        if self.user_prefs is not None and path == "/api/user/preferences":
+            return self.user_preferences(route, method, request)
+        if self.user_prefs is not None and path == "/api/user/background" and method == "GET":
+            return route.fulfill(body=uploaded_photo_png(), content_type="image/png")
         if path == "/api/persistent-sessions" and method == "GET":
-            defaults = {**CREATE_DEFAULTS, "unavailable_reason": UNAVAILABLE if self.sessions == "unavailable" else None}
+            defaults = {**CREATE_DEFAULTS, "node_id": self.defaults_node, "unavailable_reason": UNAVAILABLE if self.sessions == "unavailable" else None}
             if self.sessions in ("unavailable", "bootstrap"):
                 defaults["bootstrap_enabled"] = True
             first = {**PAS, "agent_name": self.agent_name}
@@ -151,7 +197,7 @@ class Fake:
         if path == "/api/nodes/stream":
             return route.fulfill(content_type="text/event-stream", body=f"event: snapshot\ndata: {json.dumps(self.node_list())}\n\n")
         if path.endswith("/agents") and path.startswith("/api/nodes/"):
-            return route.fulfill(json={"agents": [{"id": "roselin", "name": "로젤린", "backend": "codex", "default_preset": "sample-sol"}]})
+            return route.fulfill(json={"agents": [{"id": "agent-q", "name": "라온빈", "backend": "codex", "default_preset": "sample-sol"}]})
         if path == "/api/sessions/stream":
             return route.fulfill(content_type="text/event-stream", body=f"event: session_list\ndata: {json.dumps({'type': 'session_list', 'sessions': [SUMMARY], 'total': 1})}\n\n")
         if path.endswith("/events"):
@@ -166,23 +212,66 @@ class Fake:
             if self.hold_usage:
                 self.held_usage.append(route)  # 불러오는 중 화면을 찍는 동안 응답하지 않는다.
                 return
-            return route.fulfill(json=usage_summary(self.login_supported))
+            return route.fulfill(json=self.usage_body())
+        if path == "/api/usage/refresh":
+            return route.fulfill(json=self.refresh_usage())
         if path == "/api/config/settings":
             return route.fulfill(json={"categories": []})
         if path.endswith("/claude-auth/accounts"):
-            return route.fulfill(json={"mode": "legacy", "accounts": [], "pool": None, "fable_pool": None})
+            return route.fulfill(json={"mode": "legacy", "accounts": [], "pool": None, "scoped_pools": {}})
         if path.endswith("/claude-auth/status"):
             return route.fulfill(json={"has_token": True})
         if path.endswith("/claude-auth/profile"):
             return route.fulfill(json={"account": {"email": "qa@example.test", "display_name": "QA", "has_claude_max": True}})
         if path.startswith("/api/claude-auth/central"):
-            return route.fulfill(json={"mode": "pool", "accounts": [], "pool": None, "fable_pool": None, "default_receive": True, "nodes": {}, "effective": []})
+            return route.fulfill(json={"mode": "pool", "accounts": [], "pool": None, "scoped_pools": {}, "default_receive": True, "nodes": {}, "effective": []})
+        if path == "/api/admin/settings/antigravity-backend":
+            return self.antigravity_backend(route, method, request)
         if path == "/cogito/briefs":
             return route.fulfill(json={"nodes": []})
         parts = path.split("/")
         if "agent-logins" in parts:
             return self.agent_login(route, method, parts)
         return route.continue_()
+
+    def usage_body(self):
+        return usage_summary(self.login_supported)
+
+    def refresh_usage(self):
+        return self.usage_body()
+
+    def user_preferences(self, route, method, request):
+        """서버 serializePreferences와 같은 꼴: 올린 그림이 있어도 번들 경로의 customImage는 덮어쓰지 않는다."""
+        state = self.user_prefs
+        if method == "PUT":
+            body = request.post_data_json or {}
+            state["wallpaper"] = body.get("wallpaper", state["wallpaper"])
+            state["last_put"] = body
+            if body.get("clearBackground"):
+                state["uploaded"] = False
+        background = "/api/user/background?v=1" if state["uploaded"] else None
+        wallpaper = dict(state["wallpaper"])
+        if background and wallpaper.get("mode") == "photo" and not BUNDLED_WALLPAPER.match(wallpaper.get("customImage", "")):
+            wallpaper["customImage"] = background
+        return route.fulfill(json={"email": "qa@example.test", "preferences": {"appearance": "system", "wallpaper": wallpaper}, "hasBackground": state["uploaded"], "backgroundUrl": background, "updatedAt": None})
+
+    def antigravity_backend(self, route, method, request):
+        """서버 AntigravityBackendSettings와 같은 꼴. 켜는 PUT은 확인 문구가 있어야 받고, 저장되면 버전이 오른다."""
+        if method == "PUT":
+            body = request.post_data_json or {}
+            self.agy_puts.append(body)
+            if self.agy_put == "fail":
+                return route.fulfill(status=500, json={"detail": {"error": {"code": "X", "message": "boom"}}})
+            value = body.get("value", {})
+            if value.get("enabled") and value.get("acknowledgement") != "인지했습니다":
+                return route.fulfill(status=422, json={"detail": {"error": {"code": "ANTIGRAVITY_ACKNOWLEDGEMENT_REQUIRED", "message": "x"}}})
+            self.agy = {"enabled": bool(value.get("enabled")), "version": self.agy["version"] + 1}
+        elif self.agy_read == "fail":
+            return route.fulfill(status=503, json={"detail": "down"})
+        elif self.agy_read == "hold":
+            self.held_agy.append(route)  # 불러오는 중 화면을 찍는 동안 응답하지 않는다.
+            return
+        return route.fulfill(json={"value": {"enabled": self.agy["enabled"]}, "version": self.agy["version"], "source": "settings" if self.agy["version"] else "default"})
 
     def agent_login(self, route, method, parts):
         tail = parts[parts.index("agent-logins") + 1:]
@@ -212,12 +301,40 @@ class Fake:
         if self.nodes == "down":
             return [{**NODE, "status": "disconnected"}]
         if self.nodes == "many":
-            return [NODE, {**NODE, "nodeId": "eias-linegames", "port": 3106}, {**NODE, "nodeId": "silent-manari-ts", "port": 3107, "status": "disconnected"}]
+            return [NODE, {**NODE, "nodeId": "node-k", "port": 3106}, {**NODE, "nodeId": "node-n-ts", "port": 3107, "status": "disconnected"}]
         return [NODE]
 
 
-def new_page(browser, base, fake, width, height=900, theme="dark", preferences=None):
-    context = browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme, reduced_motion="reduce", locale="ko-KR", timezone_id="Asia/Seoul", service_workers="block")
+class OrchLikeFake(Fake):
+    """사용량 요약이 Antigravity 스위치를 따른다(서버 getSummary와 같은 꼴).
+
+    꺼져 있으면 antigravity는 null이다. 꺼진 동안 모은 값에는 antigravity가 not_configured로 남아 있어, 켠 직후의
+    GET /api/usage/summary는 not_configured를 주고, POST /api/usage/refresh(새로 모으기) 뒤에야 auto로 돌아온다.
+    """
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.collected_agy = "not_configured"
+        self.refresh_posts = 0
+
+    def usage_body(self):
+        body = usage_summary(self.login_supported)
+        providers = body["nodes"][0]["providers"]
+        if not self.agy["enabled"]:
+            providers["antigravity"] = None
+        elif self.collected_agy == "not_configured":
+            providers["antigravity"] = provider("not_configured", login_supported=True)
+        return body
+
+    def refresh_usage(self):
+        self.refresh_posts += 1
+        if self.agy["enabled"]:
+            self.collected_agy = "auto"
+        return self.usage_body()
+
+
+def new_page(browser, base, fake, width, height=900, theme="dark", preferences=None, scale=1):
+    context = browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=scale, color_scheme=theme, reduced_motion="reduce", locale="ko-KR", timezone_id="Asia/Seoul", service_workers="block")
     page = context.new_page()
     init = f"localStorage.setItem('soul-dashboard-theme','{theme}'); localStorage.setItem('ls.webglGlass','0');"
     if preferences is not None:
@@ -262,6 +379,56 @@ def check(label, condition, detail):
     assert condition, f"{label}: {json.dumps(detail, ensure_ascii=False)}"
 
 
+# 서버가 보내는 사유 문장의 조각. 어느 것도 화면에 그려지면 안 된다.
+UNAVAILABLE_FRAGMENTS = ("sample-neon", "sample-opus", "sample-sol", "지금 쓸 수 없습니다", "에 없습니다", "unavailable")
+
+CONNECT_GUIDE_MEASURE = """() => {
+    const root = document.querySelector('[data-testid="persistent-empty-unavailable"]');
+    const group = root.querySelector('.persistent-empty-state');
+    const title = group.querySelector(':scope > p');
+    const lines = [...title.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => {
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        const rects = [...range.getClientRects()];
+        return {text: n.textContent, rects: rects.length, left: Math.min(...rects.map((r) => r.left)), right: Math.max(...rects.map((r) => r.right)), top: Math.min(...rects.map((r) => r.top))};
+    });
+    const steps = [...group.querySelectorAll('.persistent-empty-steps > li')];
+    const list = group.querySelector('.persistent-empty-steps');
+    const button = [...group.querySelectorAll('button')].find((b) => b.textContent.trim() === '코딩 에이전트 연결');
+    const frame = group.parentElement.getBoundingClientRect();
+    const box = group.getBoundingClientRect();
+    return {
+        lines, steps: steps.map((li) => li.textContent), listLeft: list ? list.getBoundingClientRect().left : null,
+        stepLeft: steps.map((li) => li.getBoundingClientRect().left), buttonLeft: button ? button.getBoundingClientRect().left : null,
+        buttonCount: group.querySelectorAll('button').length, groupLeft: box.left, groupRight: box.right,
+        frameLeft: frame.left, frameRight: frame.right, text: root.innerText,
+        reasonNodes: document.querySelectorAll('.persistent-empty-reason').length,
+        docScrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth,
+    };
+}"""
+
+TITLE_ADMIN = ("기본 영구 세션을 만들기 위해", "코딩 에이전트에 로그인해주세요.")
+TITLE_USER = ("기본 영구 세션을 만들기 위해", "관리자가 코딩 에이전트에 로그인해야 합니다.")
+
+
+def assert_connect_guide(page, label, admin):
+    """연결 필요 안내의 실측. 제목 두 줄, 사유 문장 없음, 단계와 단추의 왼쪽 끝이 제목과 같음, 묶음이 프레임 가운데, 가로 넘침 없음."""
+    m = page.evaluate(CONNECT_GUIDE_MEASURE)
+    want = TITLE_ADMIN if admin else TITLE_USER
+    check(f"{label}: 제목이 두 줄이고 정해진 자리에서 끊김", [line["text"] for line in m["lines"]] == list(want) and all(line["rects"] == 1 for line in m["lines"]) and m["lines"][0]["top"] < m["lines"][1]["top"], m["lines"])
+    check(f"{label}: 서버 사유 문장이 화면에 없음", not any(piece in m["text"] for piece in UNAVAILABLE_FRAGMENTS) and m["reasonNodes"] == 0, m["text"])
+    left = min(line["left"] for line in m["lines"])
+    if admin:
+        check(f"{label}: 단계 두 줄과 단추", len(m["steps"]) == 2 and m["buttonCount"] == 1, {"steps": m["steps"], "buttons": m["buttonCount"]})
+        check(f"{label}: 단계와 단추의 왼쪽 끝이 제목과 같음", abs(m["listLeft"] - left) <= 1 and all(abs(x - left) <= 1 for x in m["stepLeft"]) and abs(m["buttonLeft"] - left) <= 1, {"title": left, "list": m["listLeft"], "steps": m["stepLeft"], "button": m["buttonLeft"]})
+    else:
+        check(f"{label}: 비관리자는 제목만(단계와 단추 없음)", not m["steps"] and m["buttonCount"] == 0 and m["listLeft"] is None, {"steps": m["steps"], "buttons": m["buttonCount"]})
+    center_gap = abs((m["groupLeft"] + m["groupRight"]) / 2 - (m["frameLeft"] + m["frameRight"]) / 2)
+    check(f"{label}: 묶음이 프레임 가운데에 섬", center_gap <= 2, {"group": [m["groupLeft"], m["groupRight"]], "frame": [m["frameLeft"], m["frameRight"]]})
+    check(f"{label}: 글이 프레임 밖으로 나가지 않고 가로 넘침 없음", m["groupLeft"] >= m["frameLeft"] - 1 and m["groupRight"] <= m["frameRight"] + 1 and max(line["right"] for line in m["lines"]) <= m["frameRight"] + 1 and m["docScrollWidth"] <= m["innerWidth"], m)
+    return m
+
+
 def listen(page, sink):
     page.on("console", lambda message: sink.append(message.text))
     page.on("pageerror", lambda error: sink.append(str(error)))
@@ -273,6 +440,6 @@ def assert_no_secret_output(sink, label):
 
 
 def open_settings(page):
-    page.get_by_role("button", name="서버 설정").click()
+    page.get_by_test_id("config-button").click()
     expect(page.locator('[data-slot="dialog-popup"]')).to_be_visible(timeout=15000)
 

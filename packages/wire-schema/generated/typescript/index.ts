@@ -1,7 +1,7 @@
 /* AUTO-GENERATED — do not edit. Run packages/wire-schema/scripts/generate.sh */
 
 /**
- * 노드 ↔ 오케스트레이터 WebSocket 메시지 정본. 219개 $defs (top-level wire 108 + supporting/SSE 111). 출처: soul-server-ts/src/upstream/* · packages/wire-schema generated SSE types + OpenAI Agents SDK parity.
+ * 노드 ↔ 오케스트레이터 WebSocket 메시지 정본. 출처: soul-server-ts/src/upstream/* · packages/wire-schema generated SSE types.
  */
 export type SoulstreamUpstreamProtocol =
   | NodeRegister
@@ -45,8 +45,6 @@ export type SoulstreamUpstreamProtocol =
   | DownloadAttachmentResult
   | ReadAttachmentSourceResult
   | CreateSession
-  | CreateCardOrchestrationDecision
-  | PrepareCardOrchestrationDecision
   | Intervene
   | EnsureSessionRunning
   | EnsureSessionRunningAck
@@ -72,10 +70,6 @@ export type SoulstreamUpstreamProtocol =
   | DeleteSessionAttachments
   | DownloadAttachment
   | ReadAttachmentSource
-  | PlanAgentProfileUpdate
-  | ApplyAgentProfileUpdate
-  | ListAgentsConfigSnapshots
-  | RollbackAgentsConfig
   | HealthCheck
   | SubscribeEvents
   | ClaudeAuthStatus
@@ -94,10 +88,18 @@ export type SoulstreamUpstreamProtocol =
   | AgentLoginStatus
   | AgentLoginSubmitCode
   | AgentLoginCancel
+  | NodeGitStatus
+  | NodeGitIdentitySet
+  | NodeGitSshKeyCreate
+  | NodeGitSshCheck
+  | NodeGitCloneStart
+  | NodeGitCloneStatus
   | ClaudeCentralPoolSync
+  | ModelPresetSecretsSync
   | McpCentralSync
   | McpTestServer
   | McpPreviewAgent
+  | ContextPreviewAgent
   | ClaudeRuntimeListTasks
   | ClaudeRuntimeTaskOutput
   | ClaudeRuntimeStopTask
@@ -147,7 +149,15 @@ export interface NodeRegister {
      * Codex와 Antigravity 로그인 명령(agent_login_*)을 처리할 수 있다.
      */
     agent_login_v1?: boolean;
+    /**
+     * 노드 Git 설정과 저장소 명령(node_git_*)을 처리할 수 있다.
+     */
+    node_git_setup_v1?: boolean;
     central_mcp_config_v1?: boolean;
+    /**
+     * 모델 프리셋이 참조하는 중앙 비밀 명령(model_preset_secrets_sync)을 처리할 수 있다.
+     */
+    model_preset_secrets_v1?: boolean;
     control_channel_v1?: boolean;
     [k: string]: unknown;
   };
@@ -161,7 +171,11 @@ export interface NodeRegister {
   model_presets?: {
     id: string;
     label: string;
-    backend: "claude" | "codex" | "openai-agents" | "antigravity" | "opencode";
+    /**
+     * 패밀리 이름 항목일 때 가리키는 넘버링 preset id. 세션에는 이 id가 저장된다.
+     */
+    alias_of?: string;
+    backend: "claude" | "codex" | "antigravity" | "opencode";
     /**
      * 이 preset이 실행할 실제 모델 식별자. PAS 노드 간 핸드오프의 세션 row 투영에 사용한다.
      */
@@ -182,13 +196,13 @@ export interface NodeRegister {
      * @minItems 1
      */
     supported_efforts?: [
-      "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra",
-      ...("minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")[]
+      "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent",
+      ...("minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent")[]
     ];
     /**
      * 생성 요청이 effort를 생략했을 때 적용. 항상 supported_efforts의 원소.
      */
-    default_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+    default_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
   }[];
   agents?: {
     id?: string;
@@ -451,12 +465,8 @@ export interface SessionEventEnvelope {
     | SSEEventTextSnapshot
     | SSEEventToolStart
     | SSEEventToolResult
-    | SSEEventAgentUpdated
-    | SSEEventHandoffRequested
-    | SSEEventHandoffOccurred
     | SSEEventToolApprovalRequested
     | SSEEventToolApprovalResolved
-    | SSEEventGuardrailTripwire
     | SSEEventRealtimeStatus
     | SSEEventRealtimeTranscript
     | SSEEventResult
@@ -537,12 +547,14 @@ export interface SSEEventInterventionSent {
   attachments?: string[];
   purpose?: unknown;
   input_id?: string;
+  delivery_id?: string;
   caller_info?: CallerInfo;
   context?: ContextItem[];
   [k: string]: unknown;
 }
 export interface CallerInfo {
   source: CallerInfoSource;
+  language?: "ko" | "en" | "ja" | "zh-Hans";
   display_name?: string | null;
   user_id?: string | null;
   avatar_url?: string | null;
@@ -596,6 +608,7 @@ export interface SSEEventUserMessage {
   text?: string;
   purpose?: "cache_keepalive" | "card_orchestration";
   input_id?: string;
+  delivery_id?: string;
   caller_info?: CallerInfo;
   attachments?: string[];
   context?: ContextItem[];
@@ -903,8 +916,8 @@ export interface SSEEventComplete {
 }
 export interface UsageSnapshotV1 {
   schema_version: 1;
-  backend: "claude" | "codex" | "openai-agents" | "antigravity" | "opencode";
-  provider: "claude" | "codex" | "antigravity" | "deepseek" | "kimi" | "unknown";
+  backend: "claude" | "codex" | "antigravity" | "opencode";
+  provider: string;
   preset_id: string | null;
   requested_model: string | null;
   provider_attribution: "configured_alias" | "unknown";
@@ -1082,38 +1095,6 @@ export interface SSEEventToolResult {
   [k: string]: unknown;
 }
 /**
- * SSE: OpenAI Agents SDK active agent 변경.
- */
-export interface SSEEventAgentUpdated {
-  type: "agent_updated";
-  agent_name: string;
-  timestamp: number;
-  [k: string]: unknown;
-}
-/**
- * SSE: OpenAI Agents SDK handoff 요청.
- */
-export interface SSEEventHandoffRequested {
-  type: "handoff_requested";
-  source_agent: string;
-  target_agent: string;
-  tool_use_id?: string;
-  handoff_input?: unknown;
-  timestamp: number;
-  [k: string]: unknown;
-}
-/**
- * SSE: OpenAI Agents SDK handoff 완료.
- */
-export interface SSEEventHandoffOccurred {
-  type: "handoff_occurred";
-  source_agent: string;
-  target_agent: string;
-  tool_use_id?: string;
-  timestamp: number;
-  [k: string]: unknown;
-}
-/**
  * SSE: OpenAI Agents SDK tool approval 요청.
  */
 export interface SSEEventToolApprovalRequested {
@@ -1138,18 +1119,6 @@ export interface SSEEventToolApprovalResolved {
   approved?: boolean;
   rejected?: boolean;
   message?: string;
-  timestamp: number;
-  [k: string]: unknown;
-}
-/**
- * SSE: OpenAI Agents SDK guardrail tripwire로 run 중단.
- */
-export interface SSEEventGuardrailTripwire {
-  type: "guardrail_tripwire";
-  guardrail_type: string;
-  guardrail_name: string;
-  message: string;
-  output_info?: unknown;
   timestamp: number;
   [k: string]: unknown;
 }
@@ -1505,7 +1474,7 @@ export interface SSEEventContextUsage {
   [k: string]: unknown;
 }
 /**
- * SSE: 신규 세션의 컨텍스트 컴파일 명세와 관측 실적. token_estimate는 자수 기반 근사값이다.
+ * SSE: 신규 세션의 컨텍스트 컴파일 명세와 UTF-16 길이. 이전 이벤트의 토큰 추정 필드는 자수 기반 근사값이다.
  */
 export interface SSEEventContextManifest {
   type: "context_manifest";
@@ -1514,13 +1483,13 @@ export interface SSEEventContextManifest {
   source_count: number;
   total_chars: number;
   /**
-   * 주입된 총 자수를 4로 나눈 올림 근사값.
+   * 이전 이벤트의 총 자수 기반 추정값. 새 이벤트는 null.
    */
-  total_token_estimate: number;
+  total_token_estimate: number | null;
   sources: {
     id: string;
     label: string;
-    instance: "atom" | "atom-nl";
+    instance: "atom";
     node_id: string;
     mode: "full" | "index" | "titles";
     depth: number;
@@ -1537,9 +1506,9 @@ export interface SSEEventContextManifest {
     };
     chars: number;
     /**
-     * 소스 렌더 자수를 4로 나눈 올림 근사값.
+     * 이전 이벤트의 소스 자수 기반 추정값. 새 이벤트는 null.
      */
-    token_estimate: number;
+    token_estimate: number | null;
     status: "ok" | "empty" | "error" | "filtered";
     truncated: boolean;
     anchor_count: number;
@@ -1943,6 +1912,10 @@ export interface EventAppendAck {
     (
       | {
           source_seq: number;
+          message_registration: "registered" | "rejected";
+        }
+      | {
+          source_seq: number;
           event_id: number;
           effect_application?: EventSessionEffectApplication;
         }
@@ -1956,6 +1929,10 @@ export interface EventAppendAck {
         }
     ),
     ...(
+      | {
+          source_seq: number;
+          message_registration: "registered" | "rejected";
+        }
       | {
           source_seq: number;
           event_id: number;
@@ -2113,6 +2090,10 @@ export interface InterveneAck {
   retryWhen?: "engine_available" | "terminal_state";
   deliveryId?: string;
   reason?: string;
+  /**
+   * The node skipped its delivery ledger calls for a pre-dispatched intervene; the orchestrator records the result.
+   */
+  deliveryLedgerDeferred?: boolean;
   [k: string]: unknown;
 }
 /**
@@ -2409,7 +2390,7 @@ export interface CreateSession {
   /**
    * Reasoning effort accept-set. Legacy values (minimal) stay readable; new sessions are validated against the selected model preset's advertised supported_efforts. Missing means the preset default, then the backend default.
    */
-  reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+  reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
   /**
    * Optional page block converted to the canonical primary session_ref before the first turn.
    */
@@ -2419,30 +2400,6 @@ export interface CreateSession {
     expectedVersion: number;
   };
   [k: string]: unknown;
-}
-/**
- * 서버 저장 run 권한으로만 실행하는 도구 없는 카드 판단 명령
- */
-export interface CreateCardOrchestrationDecision {
-  type: "create_card_orchestration_decision";
-  requestId: string;
-  agentSessionId: string;
-  runId: string;
-  leaseToken: string;
-  profile: string;
-  model_preset: string;
-  folderId: string;
-  prompt: string;
-  instructionsRevision?: string;
-  outputSchema: {
-    [k: string]: unknown;
-  };
-}
-export interface PrepareCardOrchestrationDecision {
-  type: "prepare_card_orchestration_decision";
-  requestId: string;
-  profile: string;
-  model_preset: string;
 }
 /**
  * orch→노드: 개입 명령. attachment_paths/caller_info 포함.
@@ -2487,6 +2444,18 @@ export interface Intervene {
    * Opaque attempt token fencing one delivery attempt.
    */
   delivery_attempt_token?: string;
+  /**
+   * The orchestrator already registered and claimed this delivery; the node may skip its ledger calls and answer with deliveryLedgerDeferred.
+   */
+  delivery_pre_dispatched?: boolean;
+  /**
+   * Canonical payload hash the orchestrator registered.
+   */
+  delivery_payload_hash?: string;
+  /**
+   * Attempt count of the claimed delivery row.
+   */
+  delivery_attempt_count?: number;
   rate_limit_type?: string;
   resets_at?: string;
   [k: string]: unknown;
@@ -2604,6 +2573,7 @@ export interface SetPersistentSessionSettings {
     show_turn_usage?: boolean;
     animate_character?: boolean;
     show_work_details?: boolean;
+    notify_node_connected?: boolean;
   };
   requestId?: string;
   request_id?: string;
@@ -2853,306 +2823,6 @@ export interface ReadAttachmentSource {
   [k: string]: unknown;
 }
 /**
- * orch→노드: agents.yaml 단일 agent profile 교체 계획(semantic object diff) read-only 조회. text diff는 include_text_diff=true일 때만 응답 diff에 포함한다.
- */
-export interface PlanAgentProfileUpdate {
-  type: "plan_agent_profile_update";
-  request_id?: string;
-  requestId?: string;
-  profile: {
-    [k: string]: unknown;
-  };
-  create_if_missing?: boolean;
-  createIfMissing?: boolean;
-  include_text_diff?: boolean;
-  includeTextDiff?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  ok?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  config_path?: string;
-  /**
-   * 응답에만 존재. plan 시점 현재 config raw bytes의 sha256.
-   */
-  config_checksum?: string;
-  /**
-   * 응답에만 존재. expected_config_checksum에 넘길 수 있는 base checksum.
-   */
-  base_config_checksum?: string;
-  /**
-   * 응답에만 존재.
-   */
-  changed?: boolean;
-  /**
-   * 응답에만 존재. agent profile plan의 의미 변화 목록.
-   */
-  semantic_changes?: {
-    op: "add_agent" | "replace_agent" | "update_agent_atom_contexts" | "no_change";
-    agent_id: string;
-    before: unknown;
-    after: unknown;
-    [k: string]: unknown;
-  }[];
-  /**
-   * 응답에만 존재. diff가 실제 text diff를 포함하는지 여부.
-   */
-  text_diff_included?: boolean;
-  /**
-   * 응답에만 존재. include_text_diff=false이면 빈 문자열.
-   */
-  diff?: string;
-  /**
-   * 응답에만 존재. read-only plan은 snapshot 파일을 만들지 않는다.
-   */
-  snapshot_root?: string;
-  /**
-   * 응답에만 존재.
-   */
-  comment_preservation?: "not_preserved";
-  [k: string]: unknown;
-}
-/**
- * orch→노드: agents.yaml 단일 agent profile 교체를 대상 노드에서 실제 적용. expected_config_checksum이 있으면 현재 raw config sha256과 일치해야 한다.
- */
-export interface ApplyAgentProfileUpdate {
-  type: "apply_agent_profile_update";
-  request_id?: string;
-  requestId?: string;
-  profile: {
-    [k: string]: unknown;
-  };
-  create_if_missing?: boolean;
-  createIfMissing?: boolean;
-  include_text_diff?: boolean;
-  includeTextDiff?: boolean;
-  /**
-   * 선택. plan 응답의 config_checksum/base_config_checksum과 비교하여 stale apply를 거부.
-   */
-  expected_config_checksum?: string | null;
-  expectedConfigChecksum?: string | null;
-  /**
-   * 응답에만 존재.
-   */
-  ok?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  config_path?: string;
-  /**
-   * 응답에만 존재. 적용 후 config raw bytes의 sha256.
-   */
-  config_checksum?: string;
-  /**
-   * 응답에만 존재. 적용 직전 config raw bytes의 sha256.
-   */
-  base_config_checksum?: string;
-  /**
-   * 응답에만 존재.
-   */
-  changed?: boolean;
-  /**
-   * 응답에만 존재. agent profile apply의 의미 변화 목록.
-   */
-  semantic_changes?: {
-    op: "add_agent" | "replace_agent" | "update_agent_atom_contexts" | "no_change";
-    agent_id: string;
-    before?: unknown;
-    after?: unknown;
-    [k: string]: unknown;
-  }[];
-  /**
-   * 응답에만 존재. diff가 실제 text diff를 포함하는지 여부.
-   */
-  text_diff_included?: boolean;
-  /**
-   * 응답에만 존재. include_text_diff=false이면 빈 문자열.
-   */
-  diff?: string;
-  /**
-   * 응답에만 존재. 변경 전 raw config snapshot path.
-   */
-  snapshot_path?: string | null;
-  /**
-   * 응답에만 존재.
-   */
-  applied_at?: string | null;
-  /**
-   * 응답에만 존재.
-   */
-  reload_ok?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  snapshot_root?: string;
-  /**
-   * 응답에만 존재.
-   */
-  comment_preservation?: "not_preserved";
-  /**
-   * 응답에만 존재.
-   */
-  agent_count?: number;
-  /**
-   * 응답에만 존재. apply 후 target node registry가 광고하는 최신 agent summary.
-   */
-  agents?: {
-    id?: string;
-    name?: string;
-    backend?: string;
-    portrait_url?: string;
-    max_turns?: number | null;
-    portrait_b64?: string;
-    [k: string]: unknown;
-  }[];
-  /**
-   * 응답에만 존재. apply 후 target node registry의 backend 목록.
-   */
-  supported_backends?: string[];
-  /**
-   * 응답에만 존재. apply 후 target node agent catalog 기반 capability.
-   */
-  capabilities?: {
-    [k: string]: unknown;
-  };
-  [k: string]: unknown;
-}
-/**
- * orch→노드: 대상 노드의 managed agents.yaml snapshot inventory 조회.
- */
-export interface ListAgentsConfigSnapshots {
-  type: "list_agents_config_snapshots";
-  request_id?: string;
-  requestId?: string;
-  /**
-   * 응답에만 존재.
-   */
-  ok?: boolean;
-  /**
-   * 응답에만 존재. 최신순 snapshot 목록.
-   */
-  snapshots?: {
-    snapshot_id?: string;
-    snapshot_path?: string;
-    created_at?: string;
-    mtime?: string;
-    size_bytes?: number;
-    config_path?: string;
-    config_name?: string;
-    config_hash?: string;
-    [k: string]: unknown;
-  }[];
-  [k: string]: unknown;
-}
-/**
- * orch→노드: managed snapshot path 또는 snapshot id로 agents.yaml rollback.
- */
-export interface RollbackAgentsConfig {
-  type: "rollback_agents_config";
-  request_id?: string;
-  requestId?: string;
-  /**
-   * 요청에서는 restore 대상 snapshot path. 응답에서는 rollback 직전 raw config snapshot path.
-   */
-  snapshot_path?: string | null;
-  snapshotPath?: string;
-  snapshot_id?: string;
-  snapshotId?: string;
-  include_text_diff?: boolean;
-  includeTextDiff?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  ok?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  config_path?: string;
-  /**
-   * 응답에만 존재. rollback 후 config raw bytes의 sha256.
-   */
-  config_checksum?: string;
-  /**
-   * 응답에만 존재. rollback 직전 config raw bytes의 sha256.
-   */
-  base_config_checksum?: string;
-  /**
-   * 응답에만 존재.
-   */
-  changed?: boolean;
-  /**
-   * 응답에만 존재. rollback은 보통 빈 배열.
-   */
-  semantic_changes?: {
-    [k: string]: unknown;
-  }[];
-  /**
-   * 응답에만 존재. diff가 실제 text diff를 포함하는지 여부.
-   */
-  text_diff_included?: boolean;
-  /**
-   * 응답에만 존재. include_text_diff=false이면 빈 문자열.
-   */
-  diff?: string;
-  /**
-   * 응답에만 존재. rollback 직전 raw config snapshot path alias.
-   */
-  rollback_snapshot_path?: string | null;
-  /**
-   * 응답에만 존재. 요청에서 지정한 restore 대상 path.
-   */
-  restored_snapshot_path?: string | null;
-  /**
-   * 응답에만 존재. 요청에서 지정한 restore 대상 id.
-   */
-  restored_snapshot_id?: string | null;
-  /**
-   * 응답에만 존재.
-   */
-  applied_at?: string | null;
-  /**
-   * 응답에만 존재.
-   */
-  reload_ok?: boolean;
-  /**
-   * 응답에만 존재.
-   */
-  snapshot_root?: string;
-  /**
-   * 응답에만 존재.
-   */
-  comment_preservation?: "not_preserved";
-  /**
-   * 응답에만 존재.
-   */
-  agent_count?: number;
-  /**
-   * 응답에만 존재. rollback 후 target node registry가 광고하는 최신 agent summary.
-   */
-  agents?: {
-    id?: string;
-    name?: string;
-    backend?: string;
-    portrait_url?: string;
-    max_turns?: number | null;
-    portrait_b64?: string;
-    [k: string]: unknown;
-  }[];
-  /**
-   * 응답에만 존재. rollback 후 target node registry의 backend 목록.
-   */
-  supported_backends?: string[];
-  /**
-   * 응답에만 존재. rollback 후 target node agent catalog 기반 capability.
-   */
-  capabilities?: {
-    [k: string]: unknown;
-  };
-  [k: string]: unknown;
-}
-/**
  * orch→노드: 헬스체크 명령.
  */
 export interface HealthCheck {
@@ -3275,7 +2945,12 @@ export interface ClaudeAccountList {
   mode: "legacy" | "pool";
   accounts: ClaudeAccount[];
   pool: ClaudeAccountPool | null;
-  fable_pool: ClaudeAccountPool | null;
+  /**
+   * 모델 범위 창 key별 풀 요약.
+   */
+  scoped_pools?: {
+    [k: string]: ClaudeAccountPool;
+  };
 }
 /**
  * 비밀값을 포함하지 않는 Claude 계정 메타데이터.
@@ -3306,7 +2981,7 @@ export interface ClaudeAccount {
 export interface ClaudeAccountUsage {
   five_hour: ClaudeAccountUsageWindow | null;
   seven_day: ClaudeAccountUsageWindow | null;
-  fable_weekly: ClaudeAccountUsageWindow | null;
+  scoped?: ClaudeAccountScopedWindow[];
 }
 /**
  * Claude 계정 사용 창. 시각은 UTC ISO 8601.
@@ -3318,9 +2993,21 @@ export interface ClaudeAccountUsageWindow {
    */
   resets_at: string | null;
 }
+/**
+ * 모델 범위 주간 창. key는 공급사 model id(없으면 display_name)를 소문자로 URI 인코딩한 값, label은 공급사 표시값.
+ */
+export interface ClaudeAccountScopedWindow {
+  key: string;
+  label: string;
+  used_percent: number;
+  resets_at: string | null;
+}
 export interface ClaudeAccountBlocked {
   until: string | null;
-  scope: "all" | "fable";
+  /**
+   * all 또는 모델 범위 창 key.
+   */
+  scope: string;
 }
 export interface ClaudeAccountPool {
   available_count: number;
@@ -3525,6 +3212,167 @@ export interface AgentLoginCancel {
   [k: string]: unknown;
 }
 /**
+ * orch→노드: Git 사용자, SSH 키, 저장소 목록 조회.
+ */
+export interface NodeGitStatus {
+  type: "node_git_status";
+  requestId?: string;
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
+  data?: NodeGitSetupSnapshot;
+  error?: NodeGitError;
+  [k: string]: unknown;
+}
+/**
+ * 노드 워커 계정의 Git 사용자, SSH 키, 저장소 목록, 최근 클론 작업 스냅샷. 비밀키 내용은 담지 않는다.
+ */
+export interface NodeGitSetupSnapshot {
+  identity: {
+    name: string | null;
+    email: string | null;
+  };
+  ssh: {
+    state: "ready" | "missing" | "public_missing";
+    key_path: string;
+    public_key: string | null;
+  };
+  projects: {
+    state: "ready" | "root_unset" | "root_missing";
+    root: string | null;
+    repos: NodeGitRepoSummary[];
+  };
+  clone: NodeGitCloneJob | null;
+}
+/**
+ * WORKTREE_PROJECTS_ROOT 바로 아래 저장소 한 건의 요약.
+ */
+export interface NodeGitRepoSummary {
+  name: string;
+  origin_url: string | null;
+  /**
+   * detached HEAD면 null.
+   */
+  branch: string | null;
+  /**
+   * 추적 파일의 변경이 있거나 상태를 끝까지 읽지 못하면 true.
+   */
+  dirty: boolean;
+}
+/**
+ * 노드 메모리에 보관되는 클론 작업 한 건.
+ */
+export interface NodeGitCloneJob {
+  clone_id: string;
+  repo_name: string;
+  url: string;
+  state: "running" | "done" | "failed";
+  error: NodeGitError | null;
+  /**
+   * UTC ISO 8601.
+   */
+  started_at: string;
+  /**
+   * UTC ISO 8601.
+   */
+  finished_at: string | null;
+}
+export interface NodeGitError {
+  code: string;
+  message: string;
+  field?: "name" | "email" | "host" | "url" | "repo_name";
+  detail?: string;
+}
+/**
+ * orch→노드: 워커 계정의 git user.name과 user.email 저장.
+ */
+export interface NodeGitIdentitySet {
+  type: "node_git_identity_set";
+  requestId?: string;
+  name: string;
+  email: string;
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
+  data?: NodeGitSetupSnapshot;
+  error?: NodeGitError;
+  [k: string]: unknown;
+}
+/**
+ * orch→노드: ~/.ssh/id_ed25519 키 쌍 생성. 이미 있으면 덮어쓰지 않는다.
+ */
+export interface NodeGitSshKeyCreate {
+  type: "node_git_ssh_key_create";
+  requestId?: string;
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
+  data?: NodeGitSetupSnapshot;
+  error?: NodeGitError;
+  [k: string]: unknown;
+}
+/**
+ * orch→노드: git@host SSH 연결 확인.
+ */
+export interface NodeGitSshCheck {
+  type: "node_git_ssh_check";
+  requestId?: string;
+  host: string;
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
+  data?: NodeGitSshCheckResult;
+  error?: NodeGitError;
+  [k: string]: unknown;
+}
+/**
+ * SSH 연결 확인 결과. 연결 실패도 명령 성공이며 ok=false로 돌려준다.
+ */
+export interface NodeGitSshCheckResult {
+  host: string;
+  ok: boolean;
+  reason: "connected" | "auth_failed" | "unreachable" | "host_key_mismatch" | "failed";
+  /**
+   * 출력의 비어 있지 않은 첫 줄, 최대 300자.
+   */
+  output: string;
+}
+/**
+ * orch→노드: WORKTREE_PROJECTS_ROOT 아래로 저장소 클론 시작.
+ */
+export interface NodeGitCloneStart {
+  type: "node_git_clone_start";
+  requestId?: string;
+  url: string;
+  repo_name?: string;
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
+  data?: NodeGitCloneJob;
+  error?: NodeGitError;
+  [k: string]: unknown;
+}
+/**
+ * orch→노드: 클론 작업 상태 조회.
+ */
+export interface NodeGitCloneStatus {
+  type: "node_git_clone_status";
+  requestId?: string;
+  clone_id: string;
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
+  data?: NodeGitCloneJob;
+  error?: NodeGitError;
+  [k: string]: unknown;
+}
+/**
  * orch→노드: 중앙 Claude 계정 풀 스냅샷 동기화. revision이 노드가 가진 것보다 작으면 버린다.
  */
 export interface ClaudeCentralPoolSync {
@@ -3565,6 +3413,23 @@ export interface ClaudeCentralPoolSyncResult {
    * 노드가 실제로 적용한 revision.
    */
   revision: number;
+}
+/**
+ * orch→노드: 노드가 광고한 모델 프리셋이 참조하는 중앙 비밀 묶음. 노드는 받은 묶음으로 통째로 바꾸고 메모리에만 둔다.
+ */
+export interface ModelPresetSecretsSync {
+  type: "model_preset_secrets_sync";
+  requestId: string;
+  /**
+   * 요청에만 존재. 비밀 이름에서 값으로 가는 묶음.
+   */
+  secrets?: {
+    [k: string]: string;
+  };
+  /**
+   * 응답에만 존재.
+   */
+  success?: boolean;
 }
 export interface McpCentralSync {
   type: "mcp_central_sync";
@@ -3653,6 +3518,24 @@ export interface McpPreviewVariant {
     included: boolean;
     excluded_reason?: string;
   }[];
+}
+export interface ContextPreviewAgent {
+  type: "preview_agent_context";
+  requestId: string;
+  agent_id?: string;
+  atom_contexts?: unknown[];
+  session?: {};
+  ignore_conditions?: boolean;
+  summary_only?: boolean;
+  success?: boolean;
+  data?: ContextPreviewResult;
+  error?: ClaudeAuthError;
+}
+export interface ContextPreviewResult {
+  manifest: {};
+  assembled: string | null;
+  sections: {}[];
+  atom_base_url: string | null;
 }
 /**
  * orch→노드: Claude runtime task 목록 조회.
@@ -3852,12 +3735,8 @@ export const EVENT_DURABILITY = {
   "text_snapshot": "transient",
   "tool_start": "durable",
   "tool_result": "durable",
-  "agent_updated": "durable",
-  "handoff_requested": "durable",
-  "handoff_occurred": "durable",
   "tool_approval_requested": "durable",
   "tool_approval_resolved": "durable",
-  "guardrail_tripwire": "durable",
   "realtime_status": "durable",
   "realtime_transcript": "durable",
   "result": "durable",
@@ -3925,12 +3804,8 @@ export const SSE_EVENT_TYPES = [
   "text_snapshot",
   "tool_start",
   "tool_result",
-  "agent_updated",
-  "handoff_requested",
-  "handoff_occurred",
   "tool_approval_requested",
   "tool_approval_resolved",
-  "guardrail_tripwire",
   "realtime_status",
   "realtime_transcript",
   "result",
@@ -3987,10 +3862,6 @@ export const SESSION_TIMELINE_EVENT_TYPES = [
   "input_request_responded",
   "tool_approval_requested",
   "tool_approval_resolved",
-  "agent_updated",
-  "handoff_requested",
-  "handoff_occurred",
-  "guardrail_tripwire",
   "away_summary",
   "credential_alert",
   "realtime_status",
@@ -4030,6 +3901,7 @@ export const CARD_STATUSES = [
   "blocked",
   "running",
   "awaiting_verification",
+  "supervisor_review",
   "review",
   "on_hold",
   "done",
@@ -4050,8 +3922,6 @@ export type BoardItemType = (typeof BOARD_ITEM_TYPES)[number];
 export const CONTROL_COMMAND_TYPES = [
   "health_check",
   "create_session",
-  "create_card_orchestration_decision",
-  "prepare_card_orchestration_decision",
   "interrupt_session",
   "delete_session",
   "acknowledge_session_review",
@@ -4100,15 +3970,19 @@ export const CONTROL_COMMAND_TYPES = [
   "agent_login_submit_code",
   "agent_login_cancel",
   "claude_central_pool_sync",
+  "model_preset_secrets_sync",
   "mcp_central_sync",
   "test_mcp_server",
   "preview_agent_mcp",
+  "preview_agent_context",
   "provider_usage_get",
   "reflect_brief",
-  "plan_agent_profile_update",
-  "apply_agent_profile_update",
-  "list_agents_config_snapshots",
-  "rollback_agents_config",
+  "node_git_status",
+  "node_git_identity_set",
+  "node_git_ssh_key_create",
+  "node_git_ssh_check",
+  "node_git_clone_start",
+  "node_git_clone_status",
   "workspace_snapshot",
   "workspace_file_read",
   "workspace_file_diff",

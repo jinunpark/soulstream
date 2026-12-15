@@ -26,7 +26,7 @@ function sqlWithEvents(rows: EventRow[]) {
 }
 
 function detailOf(card: Record<string, unknown>, sessions: Array<Record<string, unknown>> = []) {
-  return { card, sessions } as unknown as CardDetail;
+  return { card, sessions, descendantSessions: [] } as unknown as CardDetail;
 }
 
 type ConversationData = {
@@ -59,10 +59,10 @@ const events: EventRow[] = [
 it("projects the linked session conversation with the card agent label", async () => {
   const { sql, statements, parameters, unsafe } = sqlWithEvents(events);
   const result = await readCardSessionMessages(sql, detailOf(
-    { assignee_session_id: "session-1", assignee_agent_id: "roselin" },
-    [{ session_id: "session-1", display_name: "서소영", agent_id: "seosoyoung" }],
+    { assignee_session_id: "session-1", assignee_agent_id: "agent-q" },
+    [{ session_id: "session-1", display_name: "새마음", agent_id: "agent-s" }],
   ));
-  expect(result).toMatchObject({ sessionId: "session-1", session: { sessionId: "session-1", displayName: "서소영" }, busy: false, tool: null });
+  expect(result).toMatchObject({ sessionId: "session-1", session: { sessionId: "session-1", displayName: "새마음" }, busy: false, tool: null });
   expect(unsafe).toHaveBeenCalledWith(expect.stringContaining("CASE"));
   expect(parameters[0]).toContain(unsafe.mock.results[0]?.value);
   expect(statements[0]).toContain("SELECT id,event_type,?,created_at FROM events");
@@ -70,7 +70,7 @@ it("projects the linked session conversation with the card agent label", async (
   expect(statements.some(statement => statement.includes("jsonb_array_elements(uploads)"))).toBe(false);
   expect(result.items).toEqual([
     expect.objectContaining({ id: "1", kind: "user", role: "user", author: "사용자", text: "카드 앱에 탭을 붙여 주세요." }),
-    expect.objectContaining({ id: "3", kind: "assistant", role: "assistant", author: "서소영", text: "확인했습니다." }),
+    expect.objectContaining({ id: "3", kind: "assistant", role: "assistant", author: "새마음", text: "확인했습니다." }),
   ]);
   expect(result.items[0]?.at).toBe("2026-11-07T10:00:00.000Z");
 });
@@ -97,10 +97,10 @@ it("labels external inputs with the grant label and carries the sender", async (
 it("falls back to the card assignee agent id when the session row has no name", async () => {
   const { sql } = sqlWithEvents(events);
   const result = await readCardSessionMessages(sql, detailOf(
-    { assignee_session_id: "session-1", assignee_agent_id: "roselin" },
+    { assignee_session_id: "session-1", assignee_agent_id: "agent-q" },
     [{ session_id: "session-1", display_name: null, agent_id: null }],
   ));
-  expect(result.items.at(-1)).toMatchObject({ author: "roselin" });
+  expect(result.items.at(-1)).toMatchObject({ author: "agent-q" });
 });
 
 it("returns an empty state when the card has no linked session and clamps the limit to the newest items", async () => {
@@ -237,6 +237,27 @@ it("serves the card conversation of the linked session", async () => {
   expect(getCardSessionMessages).toHaveBeenCalledWith("card", { sessionId: "assignee-session", limit: "5" });
 });
 
+it("serves a delegated descendant conversation and rejects an unrelated session", async () => {
+  const detail = {
+    ...detailOf({ id: "card", folder_id: "source", assignee_session_id: "owner" }, [
+      { session_id: "owner" }, { session_id: "member", caller_session_id: "owner" },
+    ]),
+    descendantSessions: [{ session_id: "child", card_id: null, caller_session_id: "member", display_name: "위임받은 세션" }],
+  };
+  const sql = sqlWithEvents(events).sql;
+  const { app } = setup("owner@example.test", ["source"], {
+    cardServiceProvider: async () => ({
+      getCard: async () => detail,
+      getCardSessionMessages: async (_cardId: string, query: Parameters<typeof readCardSessionMessages>[2]) => readCardSessionMessages(sql, detail, query),
+    }) as never,
+  });
+  const response = await app.inject("/api/cards/card/messages?sessionId=child");
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toMatchObject({ sessionId: "child", session: { sessionId: "child", displayName: "위임받은 세션" } });
+  const unrelated = await app.inject("/api/cards/card/messages?sessionId=other");
+  expect(unrelated.statusCode).toBe(422);
+});
+
 it("checks folder access and the card before reading messages", async () => {
   const denied = setup("owner@example.test", ["target"]);
   expect((await denied.app.inject({ method: "GET", url: "/api/cards/card/messages" })).statusCode).toBe(403);
@@ -275,7 +296,7 @@ it("rejects a message to a session that is not linked to the card", async () => 
   const { app, send } = setup("owner@example.test");
   const response = await app.inject({ method: "POST", url: "/api/cards/card/messages", payload: { sessionId: "other-session", text: "안녕하세요" } });
   expect(response.statusCode).toBe(422);
-  expect(response.json()).toMatchObject({ detail: { error: { code: "INVALID_CARD_REQUEST", message: "메시지를 보낼 카드 연결 세션이 없습니다." } } });
+  expect(response.json()).toMatchObject({ detail: { error: { code: "INVALID_CARD_REQUEST", message: "메시지를 보낼 카드 연결 세션이 없습니다.", reason: "message_session_missing" } } });
   expect(send).not.toHaveBeenCalled();
 });
 
@@ -283,7 +304,7 @@ it("rejects an empty message body after trimming", async () => {
   const { app, send } = setup("owner@example.test");
   const response = await app.inject({ method: "POST", url: "/api/cards/card/messages", payload: { text: "   " } });
   expect(response.statusCode).toBe(422);
-  expect(response.json()).toMatchObject({ detail: { error: { message: "메시지 내용을 입력하십시오." } } });
+  expect(response.json()).toMatchObject({ detail: { error: { code: "INVALID_CARD_REQUEST", message: "메시지 내용을 입력하십시오.", reason: "message_empty" } } });
   expect(send).not.toHaveBeenCalled();
 });
 
@@ -332,4 +353,15 @@ it("reports a missing delivery wiring and refuses agent actors", async () => {
 it("declares auth for the message routes", () => {
   expect(cardRouteAuthRequirements["GET /api/cards/:id/messages"]).toBe(true);
   expect(cardRouteAuthRequirements["POST /api/cards/:id/messages"]).toBe(true);
+});
+
+it("includes the card delivery reason when no message sender is configured", async () => {
+  const { app } = setup("owner@example.test", ["source"], { sendCardSessionMessage: undefined });
+  try {
+    const response = await app.inject({ method: "POST", url: "/api/cards/card/messages", payload: { text: "안녕하세요" } });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ detail: { error: {
+      code: "INVALID_CARD_REQUEST", message: "카드 세션 메시지 전송이 구성되지 않았습니다.", reason: "message_delivery_unavailable",
+    } } });
+  } finally { await app.close(); }
 });

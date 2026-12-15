@@ -1,6 +1,7 @@
 import { unusedClusterDependencies } from "./mcp-cluster-unused-fixture.js";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { START_CARD_WORK_EXECUTION_REQUIRED } from "@soulstream/mcp-contract";
 import { registerMcpHostRoutes } from "../src/mcp/mcp_host_routes.js";
 
 
@@ -28,7 +29,7 @@ describe("MCP service host boundary", () => {
     const app = Fastify(); apps.push(app);
     registerMcpHostRoutes(app, { ...unusedClusterDependencies, board: undefined as never, authBearerToken: "token", nodeCredentials: null, cards, folders: { authBearerToken: "token", nodeCredentials: null, serviceProvider: vi.fn() } });
     const response = await app.inject({ method: "POST", url: "/api/mcp/host/get_folder", headers: { authorization: "Bearer token" },
-      payload: { args: {}, context: { principal: "internal", caller_session_id: null, node_id: "node" } } });
+      payload: { args: {}, context: { principal: "internal", caller_session_id: "session", node_id: "node" } } });
     expect(response.statusCode).toBe(200);
     expect(response.json().isError).toBe(true);
   });
@@ -39,7 +40,7 @@ describe("MCP service host boundary", () => {
     const app = Fastify(); apps.push(app);
     registerMcpHostRoutes(app, { ...unusedClusterDependencies, board: undefined as never, authBearerToken: "token", nodeCredentials: null, cards, folders: { authBearerToken: "token", nodeCredentials: null, serviceProvider: vi.fn() } });
     const response = await app.inject({ method: "POST", url: `/api/mcp/host/${tool}`, headers: { authorization: "Bearer token" },
-      payload: { args, context: { principal: "internal", caller_session_id: null, node_id: "node" } } });
+      payload: { args, context: { principal: "internal", caller_session_id: "session", node_id: "node" } } });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ isError: true, content: [{ type: "text", text: message }], structuredContent: { error: message } });
   });
@@ -53,7 +54,7 @@ describe("MCP service host boundary", () => {
         context: { principal: "internal", caller_session_id: "session", node_id: "node" } } });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ isError: true, structuredContent: {
-      error: "Current work execution required; orchestration purpose cannot start work",
+      error: START_CARD_WORK_EXECUTION_REQUIRED,
     } });
     expect(cardServiceProvider).not.toHaveBeenCalled();
   });

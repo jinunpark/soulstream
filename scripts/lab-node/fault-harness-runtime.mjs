@@ -11,6 +11,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -45,17 +46,20 @@ export class LabRuntime {
     this.container = requireEnv(env, "LAB_POSTGRES_CONTAINER");
     this.database = requireEnv(env, "LAB_POSTGRES_DB");
     this.databaseUser = requireEnv(env, "LAB_POSTGRES_USER");
-    this.bearerToken = requireEnv(env, "LAB_AUTH_BEARER_TOKEN");
+    this.nodeListToken = requireEnv(env, "LAB_AUTH_BEARER_TOKEN");
+    this.bearerToken = requireEnv(env, "LAB_SYSTEM_BEARER_TOKEN");
+    this.modelPreset = requireEnv(env, "LAB_MODEL_PRESET");
     this.interventionAcceptanceTimeoutMs = requirePositiveInteger(
       env,
       "LAB_INTERVENTION_ACCEPTANCE_TIMEOUT_MS",
     );
     this.labSecrets = [
       this.bearerToken,
+      this.nodeListToken,
       env.LAB_POSTGRES_PASSWORD,
       env.LAB_JWT_SECRET,
     ].filter(Boolean);
-    if (this.root !== "/home/eias/services/soulstream-lab") {
+    if (this.root !== join(homedir(), "services", "soulstream-lab")) {
       throw new Error(`unsafe LAB_ROOT: ${this.root}`);
     }
     if (this.repo !== join(this.root, "repo")) {
@@ -163,11 +167,11 @@ export class LabRuntime {
   async createSession(prompt, extra = {}) {
     const body = await this.postJson("/api/sessions", {
       profile: "lab-claude",
-      model_preset: "claude-sonnet",
+      model_preset: this.modelPreset,
       prompt,
       caller_info: {
         source: "agent",
-        agent_node: "eias-lab",
+        agent_node: "soulstream-lab",
         agent_id: "lab-fault-harness",
         agent_name: "Lab fault harness",
         display_name: "Lab fault harness",
@@ -211,7 +215,7 @@ export class LabRuntime {
 
   async getJson(path, timeoutMs = 30_000) {
     const response = await fetch(`${this.apiBase}${path}`, {
-      headers: { authorization: `Bearer ${this.bearerToken}` },
+      headers: { authorization: `Bearer ${path === "/api/nodes" ? this.nodeListToken : this.bearerToken}` },
       signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await response.text();
@@ -1201,7 +1205,7 @@ export class LabRuntime {
       try {
         const nodes = await this.getJson("/api/nodes");
         const matches = Array.isArray(nodes.nodes)
-          ? nodes.nodes.filter((node) => node?.nodeId === "eias-lab")
+          ? nodes.nodes.filter((node) => node?.nodeId === "soulstream-lab")
           : [];
         if (matches.length === 1) {
           lastSeen = matches[0];
@@ -1219,7 +1223,7 @@ export class LabRuntime {
       await delay(250);
     }
     throw new Error(
-      "eias-lab did not present a serving connection"
+      "soulstream-lab did not present a serving connection"
       + ` (status: ${lastSeen?.status ?? "absent"},`
       + ` connection: ${lastSeen?.connectionId ?? "none"},`
       + ` replacing: ${this.staleConnectionId ?? "none"})`,

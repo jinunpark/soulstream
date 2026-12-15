@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRecord } from "@soulstream/wire-schema/json-record";
+import { normalizeEmailText, timestampTextOrNull } from "../http/input_helpers.js";
 
-const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const EMAIL_RE = /^[^@\s]+@[^@\s]+$/;
 const ALLOWED_APPEARANCES = new Set(["system", "light", "dark"]);
 const ALLOWED_WALLPAPER_MODES = new Set(["bokeh", "metal", "photo", "plain"]);
 const ALLOWED_CHAT_FONT_SIZES = new Set([14, 15, 16, 17, 18]);
@@ -24,6 +25,7 @@ const GLASS_NUMERIC_LIMITS = {
 } as const;
 
 export type NormalizedUserPreferences = {
+  language?: "ko" | "en" | "ja" | "zh-Hans";
   appearance: "system" | "light" | "dark";
   chatFontSize: 14 | 15 | 16 | 17 | 18;
   wallpaper: {
@@ -134,7 +136,7 @@ export async function requestUserPreferencesEmail(
       error: new UserPreferencesRouteError("Authenticated user email is required", 401),
     };
   }
-  const email = normalizeEmail(rawEmail);
+  const email = normalizeEmailText(rawEmail);
   if (!EMAIL_RE.test(email)) {
     return {
       ok: false,
@@ -154,7 +156,7 @@ export function serializePreferences(row: UserPreferencesRecord): Record<string,
     if (timestamp !== null) {
       backgroundUrl = `${backgroundUrl}?v=${timestamp}`;
     }
-    if (prefs.wallpaper.mode === "photo") {
+    if (prefs.wallpaper.mode === "photo" && !isBundledWallpaperPath(prefs.wallpaper.customImage)) {
       prefs.wallpaper = {
         ...prefs.wallpaper,
         customImage: backgroundUrl,
@@ -163,11 +165,11 @@ export function serializePreferences(row: UserPreferencesRecord): Record<string,
   }
 
   return {
-    email: normalizeEmail(row.email),
+    email: normalizeEmailText(row.email),
     preferences: prefs,
     hasBackground: hasBackground(row),
     backgroundUrl,
-    updatedAt: serializeUpdatedAt(updatedAt),
+    updatedAt: timestampTextOrNull(updatedAt),
   };
 }
 
@@ -192,6 +194,8 @@ export function normalizeUserPreferences(value: unknown): NormalizedUserPreferen
   }
 
   return {
+    ...(source.language === "ko" || source.language === "en" || source.language === "ja" || source.language === "zh-Hans"
+      ? { language: source.language } : {}),
     appearance,
     chatFontSize: normalizeChatFontSize(source.chatFontSize),
     wallpaper,
@@ -208,12 +212,13 @@ export function preferencesFromPayload(
   if (isRecord(payload.prefs)) {
     Object.assign(patch, payload.prefs);
   }
-  for (const key of ["appearance", "chatFontSize", "wallpaper", "glass"] as const) {
+  for (const key of ["appearance", "chatFontSize", "wallpaper", "glass", "language"] as const) {
     if (Object.hasOwn(payload, key)) {
       patch[key] = payload[key];
     }
   }
   return normalizeUserPreferences({
+    language: Object.hasOwn(patch, "language") ? patch.language : existing.language,
     appearance: Object.hasOwn(patch, "appearance") ? patch.appearance : existing.appearance,
     chatFontSize: Object.hasOwn(patch, "chatFontSize") ? patch.chatFontSize : existing.chatFontSize,
     wallpaper: Object.hasOwn(patch, "wallpaper") ? patch.wallpaper : existing.wallpaper,
@@ -286,11 +291,6 @@ export function timestampSeconds(value: unknown): number | null {
   return null;
 }
 
-function serializeUpdatedAt(value: unknown): string | null {
-  if (value instanceof Date) return value.toISOString();
-  return typeof value === "string" ? value : null;
-}
-
 export function userPreferencesWriteError(reply: FastifyReply, error: unknown): FastifyReply {
   if (errorName(error) === "ForeignKeyViolationError") {
     return reply.code(403).send({
@@ -304,12 +304,15 @@ function userPreferencesError(reply: FastifyReply, error: UserPreferencesRouteEr
   return reply.code(error.statusCode).send({ detail: error.message });
 }
 
-function normalizeEmail(value: string): string {
-  return value.trim().toLowerCase();
+const BUNDLED_WALLPAPER_PATH = /^\/wallpapers\/[a-z0-9-]+\.webp$/;
+
+function isBundledWallpaperPath(value: string | undefined): boolean {
+  return value !== undefined && BUNDLED_WALLPAPER_PATH.test(value);
 }
 
 function isSafeBackgroundUrl(value: string): boolean {
   return (
+    isBundledWallpaperPath(value) ||
     value.startsWith("/api/user/background") ||
     value.startsWith("data:image/") ||
     value.startsWith("https://") ||

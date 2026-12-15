@@ -4,17 +4,13 @@ import {
   AdminUsersRouteError,
   createApp,
   loadContractFixtures,
-  parseOrchServerConfig,
   adminUsersRouteAuthRequirements,
   type AdminDashboardUser,
   type AdminUsersRouteProvider,
 } from "../src/index.js";
+import { createTestOrchConfig } from "./orch_test_config.js";
 
-const config = parseOrchServerConfig({
-  environment: "test",
-  databaseUrl: "postgres://soulstream_test@localhost/soulstream_test",
-  authBearerToken: "test-token",
-});
+const config = createTestOrchConfig();
 
 type ProviderCall =
   | ["currentEmail"]
@@ -31,7 +27,6 @@ const adaUser: AdminDashboardUser = {
   email: "ada@example.com",
   displayName: "Ada",
   isAdmin: true,
-  allowedFolderIds: ["folder-a"],
   createdAt: "2026-07-09T00:00:00.000Z",
   createdBy: "init_admin",
 };
@@ -40,7 +35,6 @@ const bobUser: AdminDashboardUser = {
   email: "bob@example.com",
   displayName: null,
   isAdmin: false,
-  allowedFolderIds: [],
   createdAt: "2026-07-09T00:00:01.000Z",
   createdBy: "ada@example.com",
 };
@@ -71,7 +65,6 @@ function createProvider(overrides: Partial<AdminUsersRouteProvider> = {}) {
         email: input.email,
         displayName: input.displayName ?? null,
         isAdmin: input.isAdmin,
-        allowedFolderIds: input.allowedFolderIds,
         createdBy: input.createdBy,
       };
     },
@@ -83,7 +76,6 @@ function createProvider(overrides: Partial<AdminUsersRouteProvider> = {}) {
         displayName:
           update.displayName !== undefined ? update.displayName : bobUser.displayName,
         isAdmin: update.isAdmin ?? bobUser.isAdmin,
-        allowedFolderIds: update.allowedFolderIds ?? bobUser.allowedFolderIds,
       };
     },
     async deleteUser(email) {
@@ -143,6 +135,9 @@ describe("admin users route harness", () => {
     expect(adminUsersRouteAuthRequirements).toEqual({
       "GET /api/admin/settings/session-review-policy": true,
       "PUT /api/admin/settings/session-review-policy": true,
+      "GET /api/admin/roles": true, "POST /api/admin/roles": true,
+      "GET /api/admin/groups": true, "POST /api/admin/groups": true,
+      "GET /api/admin/role-assignments": true, "PUT /api/admin/role-assignments": true,
       "GET /api/admin/users": true,
       "POST /api/admin/users": true,
       "PATCH /api/admin/users/:email": true,
@@ -244,7 +239,6 @@ describe("admin users route harness", () => {
       payload: {
         email: " New.User@Example.COM ",
         displayName: "New User",
-        allowedFolderIds: [" folder-a ", "folder-a", "", "folder-b"],
       },
     });
 
@@ -255,7 +249,6 @@ describe("admin users route harness", () => {
         email: "new.user@example.com",
         displayName: "New User",
         isAdmin: false,
-        allowedFolderIds: ["folder-a", "folder-b"],
       },
     });
     expect(calls).toEqual([
@@ -267,7 +260,6 @@ describe("admin users route harness", () => {
           email: "new.user@example.com",
           displayName: "New User",
           isAdmin: false,
-          allowedFolderIds: ["folder-a", "folder-b"],
           createdBy: "ada@example.com",
         },
       ],
@@ -286,7 +278,6 @@ describe("admin users route harness", () => {
       url: "/api/admin/users/Bob@Example.COM",
       payload: {
         displayName: null,
-        allowedFolderIds: [" folder-b ", "folder-b", "folder-c"],
       },
     });
 
@@ -296,7 +287,6 @@ describe("admin users route harness", () => {
         ...bobUser,
         email: "bob@example.com",
         displayName: null,
-        allowedFolderIds: ["folder-b", "folder-c"],
       },
     });
     expect(calls).toEqual([
@@ -307,7 +297,6 @@ describe("admin users route harness", () => {
         "bob@example.com",
         {
           displayName: null,
-          allowedFolderIds: ["folder-b", "folder-c"],
         },
       ],
       ["broadcast"],
@@ -442,6 +431,46 @@ describe("admin users route harness", () => {
       ["delete", "bob@example.com"],
       ["broadcast"],
     ]);
+
+    await app.close();
+  });
+
+  it("accepts the first-install default account owner@local on patch and delete", async () => {
+    const { provider, calls } = createProvider();
+    const app = createApp({ config, adminUsersRoutes: { provider } });
+
+    const patched = await app.inject({
+      method: "PATCH",
+      url: "/api/admin/users/owner@local",
+      payload: { displayName: "Owner" },
+    });
+    const deleted = await app.inject({
+      method: "DELETE",
+      url: "/api/admin/users/owner@local",
+    });
+
+    expect(patched.statusCode).toBe(200);
+    expect(deleted.statusCode).toBe(200);
+    expect(calls).toContainEqual(["update", "owner@local", { displayName: "Owner" }]);
+    expect(calls).toContainEqual(["delete", "owner@local"]);
+
+    await app.close();
+  });
+
+  it("still rejects other addresses without a dot in the domain", async () => {
+    const { provider, calls } = createProvider();
+    const app = createApp({ config, adminUsersRoutes: { provider } });
+
+    const patched = await app.inject({
+      method: "PATCH",
+      url: "/api/admin/users/a@b",
+      payload: { displayName: "A" },
+    });
+    const deleted = await app.inject({ method: "DELETE", url: "/api/admin/users/a@b" });
+
+    expect(patched.statusCode).toBe(400);
+    expect(deleted.statusCode).toBe(400);
+    expect(calls.some(([name]) => name === "update" || name === "delete")).toBe(false);
 
     await app.close();
   });

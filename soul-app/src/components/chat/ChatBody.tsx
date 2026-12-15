@@ -1,6 +1,7 @@
 // This lifecycle hub stays together to share the history/SSE queues, viewport
 // and composer refs; pure projection and input logic already live in owners.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   View,
   Text,
@@ -22,29 +23,33 @@ import { createApiClient } from '../../api/client';
 import type { SessionEvent } from '../../api/types';
 import type { ChatRenderItem } from './groupChatEvents';
 import { makeStyles } from './ChatBody.styles';
+import { useSearchArrivalScroll } from './useSearchArrivalScroll';
 import { useChatHistoryPagination } from './useChatHistoryPagination';
 import { PERSISTENT_HISTORY_EVENT_TYPES } from '../../api/persistentHistoryEventTypes';
 import { useChatBottomFollow } from './useChatBottomFollow';
 import { usePersistentChatDisplaySettings } from './usePersistentChatDisplaySettings';
 import { useTokens } from '../../theme';
+import { ChatScrollAnchorContext } from './ChatScrollAnchor';
 import { ChatEventList } from './ChatEventList';
 import { useChatRenderItems } from './useChatRenderItems';
 import { useChatSseStream } from './useChatSseStream';
 import { captureAuthScope, useAuthScopeGeneration } from '../../lib/auth-scope';
 import { AppKeyboardAvoidingView } from '../AppKeyboardAvoidingView';
-import { renderItemContainsEventId } from './chatSearchAnchor';
+import { findChatFocusAnchor, isChatFocusPresent, resolveChatFocusEventId } from './chatSearchAnchor';
+import { resolveSearchChatFocus } from '../../../../packages/search-contract/src/search_focus';
+import { useSearchStore } from '../../store/searchStore';
+import { SearchArrivalRecordCard } from './SearchArrivalRecordCard';
 import { SessionStoryPanel } from './SessionStoryPanel';
 import { useAppForegroundLifecycle } from '../../hooks/useAppForegroundLifecycle';
 import type { ChatInputComposerHandle } from './ChatInputComposer';
 import { useEnsureSessionCached } from '../../hooks/useEnsureSessionCached';
 import { ChatUiControllerProvider, type AppendGeneratedText } from '../chat-ui/ChatUiControllerProvider';
 import { ChatUiInputComposer } from '../chat-ui/ChatUiInputComposer';
-import type { ReportReplyDraft, ReportSendContext } from '../../lib/persistent-report';
+import { FailedMessageList } from './PendingMessageBubble';
+import { useCachedChatTail, useOutboxMessages, withQueuedMessages } from '../../lib/optimistic/chat-view';
 
 interface Props {
-  reportView?: React.ReactNode;
   inputComposerRef?: React.RefObject<ChatInputComposerHandle | null>;
-  getReportSendContext?: (text: string, reply: ReportReplyDraft | null) => ReportSendContext;
   /** 표시할 세션 ID. undefined면 빈 상태 패널을 그린다. */
   sessionId: string | undefined;
   /** 실제 화면에 표시되는 동안만 상세 REST/SSE를 연다. mount된 UI state는 보존한다. */
@@ -53,7 +58,6 @@ interface Props {
   ownsSessionConnection?: boolean;
   /** inputRow가 보장할 최소 paddingBottom. iPad 패널 내부 home-indicator 보호에 사용한다. */
   minimumBottomPadding?: number;
-  /** Task Tree row navigation anchor. */
   focusEventId?: number | null;
   /** 검색 결과에서 기존 세션 스토리 패널을 펼치는 일회성 요청. */
   storyOpenRequestId?: number | null;
@@ -64,9 +68,9 @@ interface Props {
   onStoryOpenRequestHandled?: () => void;
   /** 같은 채팅 부품을 원고형으로 표시한다. 기본 채팅은 기존 모양을 유지한다. */
   presentation?: 'default' | 'manuscript';
-  /** 세션 스토리를 표시한다. 일반 대화의 기본값은 유지한다. */
+  hideCardStatusTimelineRows?: boolean;
+  showWorkDetails?: boolean;
   showSessionAuxiliary?: boolean;
-  /** 입력 줄과 대기 첨부를 감싼 묶음의 ChatBody 기준 배치. */
   onComposerLayout?: (anchorLayout: LayoutRectangle, composerBox: LayoutRectangle) => void;
   /** 키보드가 이 채팅 열과 겹치는 높이. */
   onKeyboardOverlapChange?: (overlap: number) => void;
@@ -110,12 +114,15 @@ export function ChatBody({
   onFocusEventHandled,
   onStoryOpenRequestHandled,
   presentation = 'default',
+  hideCardStatusTimelineRows,
+  showWorkDetails,
   showSessionAuxiliary = true,
   onComposerLayout, onKeyboardOverlapChange,
   onOpenReportCard,
-  reportView, inputComposerRef, getReportSendContext,
+  inputComposerRef,
 }: Props) {
   const t = useTokens();
+  const { t: translate } = useTranslation();
   const styles = useMemo(() => makeStyles(t, presentation), [t, presentation]);
 
   const serverUrl = useSettingsStore((s) => s.serverUrl);
@@ -124,16 +131,13 @@ export function ChatBody({
   // lastEventIdBySession은 의도적으로 구독하지 않는다 — urlBuilder가 매 connect 시
   // useChatStore.getState()로 최신값을 직접 읽으므로 변경마다 SSE를 재연결할 필요가 없다.
   // 세션 전환은 connectionKey: sessionId로 따로 트리거한다.
-  const events = useChatStore((s) =>
+  const storedEvents = useChatStore((s) =>
     sessionId ? s.eventsBySession[sessionId] ?? EMPTY_EVENTS : EMPTY_EVENTS,
   );
   const streamingSlots = useChatStore((s) =>
     sessionId ? s.streamingSlotsBySession[sessionId] : undefined,
   );
-  // 슬롯 selector: 슬롯 set/clear 시 한 번만 발화하여 renderItems 갱신.
-  const pendingOptimistic = useChatStore((s) =>
-    sessionId ? s.pendingOptimisticBySession[sessionId] : undefined,
-  );
+  const outbox = useOutboxMessages(sessionId);
   const deliveryFailureRefresh = useChatStore((s) =>
     sessionId ? s.deliveryFailureRefreshBySession[sessionId] ?? 0 : 0,
   );
@@ -160,24 +164,27 @@ export function ChatBody({
     agentSessionId, nodeId, agentName, agentPortraitUrl, displayName: displayName ?? null, userName, userPortraitUrl,
   }, [agentSessionId, nodeId, agentName, agentPortraitUrl, displayName, userName, userPortraitUrl]);
   const [snapshotGeneration, setSnapshotGeneration] = useState(0);
-  const [highlightedItemKey, setHighlightedItemKey] = useState<string | null>(
-    null,
+  const [latestFocusKey, setLatestFocusKey] = useState<string | null>(null);
+  const [findMoreToken, setFindMoreToken] = useState(0);
+  const [visibleItemKeys, setVisibleItemKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
   );
-  const focusRequestRef = useRef({
-    sessionId,
-    eventId: focusEventId,
-    generation: 0,
-  });
-  if (
-    focusRequestRef.current.sessionId !== sessionId
-    || focusRequestRef.current.eventId !== focusEventId
-  ) {
-    focusRequestRef.current = {
-      sessionId,
-      eventId: focusEventId,
-      generation: focusRequestRef.current.generation + 1,
-    };
-  }
+  const arrival = useSearchStore((s) => s.arrival);
+  const searchQuery = useSearchStore((s) => s.query);
+  const clearArrival = useSearchStore((s) => s.clearArrival);
+  const arrivalBelongs = arrival !== null && arrival.sessionId === sessionId;
+  const arrivalValid = arrivalBelongs && arrival.query === searchQuery;
+  const arrivalFocus = arrivalValid && arrival !== null
+    ? resolveSearchChatFocus(arrival.eventId, arrival.eventType)
+    : null;
+  const arrivalSession = useRef<string | undefined>(undefined);
+  if (arrivalSession.current !== sessionId) arrivalSession.current = undefined;
+  const handleViewableItemsChanged = useCallback((keys: string[]) => {
+    setVisibleItemKeys(new Set(keys));
+  }, []);
+  const handleFindMore = useCallback(() => {
+    setFindMoreToken((token) => token + 1);
+  }, []);
   const appForeground = useAppForegroundLifecycle();
   const composerActive = active && appForeground;
   const detailedNetworkActive = composerActive && ownsSessionConnection;
@@ -185,10 +192,13 @@ export function ChatBody({
   ownsSessionConnectionRef.current = ownsSessionConnection;
   const localComposerRef = useRef<ChatInputComposerHandle>(null);
   const composerRef = inputComposerRef ?? localComposerRef;
-  const appendGeneratedText = useCallback<AppendGeneratedText>((targetSessionId, text, reportReply) =>
-    composerRef.current?.appendGeneratedText(targetSessionId, text, reportReply) ?? { ok: false, reason: 'not_ready' }, []);
+  const appendGeneratedText = useCallback<AppendGeneratedText>((targetSessionId, text) =>
+    composerRef.current?.appendGeneratedText(targetSessionId, text) ?? { ok: false, reason: 'not_ready' }, []);
   const handleRetryPending = useCallback((eventId: string) => composerRef.current?.retryPending(eventId), []);
   const handleRestorePending = useCallback((eventId: string) => composerRef.current?.restorePending(eventId), []);
+  const handleRemovePending = useCallback((eventId: string) => {
+    if (sessionId) useChatStore.getState().removeOutboxMessage(sessionId, eventId);
+  }, [sessionId]);
   const handleRetryFailedDelivery = useCallback(
     (message: { text: string; attachmentPaths: readonly string[] }) =>
       composerRef.current?.retryFailedDelivery(message),
@@ -280,6 +290,36 @@ export function ChatBody({
     detailStreamFailureRef.current(error);
   }, []);
 
+  // 검색 표적이 지금 store에 있으면 지금처럼 그 자리로 가고, 없으면 크롤 대신
+  // 서버의 around 창을 받는다. 「최신으로」를 누른 뒤에는 같은 표적으로 다시
+  // 앵커하지 않도록 키를 잠근다.
+  const anchorTarget = sessionId === undefined
+    ? null
+    : arrival !== null && arrivalBelongs
+      ? (arrivalValid && arrivalFocus?.eventId != null
+        ? {
+            eventId: arrivalFocus.eventId,
+            target: arrivalFocus.target,
+            requestKey: `arrival:${arrival.eventId}:${arrival.query}:${arrival.requestId}`,
+          }
+        : null)
+      : focusEventId != null
+        ? { eventId: focusEventId, target: 'event' as const, requestKey: `focus:${focusEventId}` }
+        : null;
+  const anchorKey = anchorTarget === null || sessionId === undefined
+    ? null
+    : [sessionId, anchorTarget.eventId, anchorTarget.requestKey, findMoreToken].join(':');
+  const anchorPresent = anchorTarget === null
+    ? true
+    : isChatFocusPresent(storedEvents, anchorTarget.eventId, anchorTarget.target);
+  const anchorRequest = sessionId !== undefined
+    && anchorTarget !== null
+    && anchorKey !== null
+    && !anchorPresent
+    && latestFocusKey !== anchorKey
+    ? { sessionId, eventId: anchorTarget.eventId, key: anchorKey }
+    : null;
+
   // history pagination 책임을 훅에 위임 (F-A·F-B·F-D·F-H 가드 포함).
   // 본 훅의 useEffect[sessionId, api, authScope]는 본 컴포넌트의 useEffect보다 *먼저* 발화한다
   // (훅 등록이 컴포넌트 effect 등록보다 앞서기 때문). 기존 events는 유지하고 fetch 응답은
@@ -289,10 +329,22 @@ export function ChatBody({
     reachedTop,
     mvcpEnabled,
     hasFetchError,
+    archiveThawing,
+    archiveUnavailable,
     retryFromError,
+    retryArchiveFromStart,
     requestOlder,
     onScroll,
     historyLoadingRef,
+    anchorMode,
+    anchorWindowSize,
+    anchorFailedEventId,
+    historyCursor,
+    newerCursor,
+    newerLoading,
+    newerError,
+    requestNewer,
+    returnToLatest,
   } = useChatHistoryPagination({
     api,
     sessionId,
@@ -305,6 +357,7 @@ export function ChatBody({
     mergeEvents,
     setLastEventId,
     flatListRef,
+    arrivalSession,
     pendingLiveQueueRef,
     isCatchingUpRef,
     triggerAnimation: () =>
@@ -312,6 +365,12 @@ export function ChatBody({
     applyStateOnlyEvent: applyClaudeRuntimeEvent,
     onInitialPageCommitted: commitPendingSnapshotBaseline,
     onAsyncCommitError: failDetailStream,
+    anchorRequest,
+    clearSession,
+  });
+  // 앵커 창은 저장 꼬리(chat_tail)로 남기지 않는다. 합류한 뒤에만 다시 쓴다.
+  const events = useCachedChatTail(sessionId, storedEvents, {
+    disabled: anchorMode || anchorRequest !== null,
   });
 
   const resetToSnapshot = useCallback((
@@ -374,6 +433,7 @@ export function ChatBody({
     api,
     sessionId,
     active: detailedNetworkActive,
+    anchorMode,
     ownsSessionConnection,
     scopeGeneration,
     isCatchingUpRef,
@@ -392,22 +452,73 @@ export function ChatBody({
     onStreamOpen: handleChatStreamOpen,
   });
 
-  const { reversedItems, bottomFollowItemKey } = useChatRenderItems({
+  const { reversedItems: renderedItems, bottomFollowItemKey } = useChatRenderItems({
     events,
-    pendingOptimistic,
-    streamingSlots,
-    sessionStatus: session?.status,
+    // 앵커 창 끝에는 생각 중 표시·스트리밍 슬롯·보내는 중 말풍선을 그리지 않는다.
+    pendingOptimistic: anchorMode ? undefined : outbox.first,
+    streamingSlots: anchorMode ? undefined : streamingSlots,
+    sessionStatus: anchorMode ? undefined : session?.status,
     persistentDisplaySettings,
     presentation,
+    hideCardStatusTimelineRows,
+    showWorkDetails,
     turnUsageMode,
   });
-  const focusEventIndex = focusEventId == null ? -1 : reversedItems.findIndex((item) => renderItemContainsEventId(item, focusEventId));
+  const reversedItems = useMemo(
+    () => withQueuedMessages(
+      renderedItems,
+      anchorMode ? undefined : outbox.first,
+      anchorMode ? [] : outbox.queued,
+    ),
+    [anchorMode, renderedItems, outbox],
+  );
+  const effectiveFocusEventId = arrival !== null && arrivalBelongs
+    ? arrivalValid && arrivalFocus?.eventId != null
+      ? resolveChatFocusEventId(reversedItems, arrivalFocus.eventId, arrivalFocus.target)
+      : null
+    : focusEventId;
+  const focusAnchor = effectiveFocusEventId == null
+    ? null
+    : findChatFocusAnchor(reversedItems, effectiveFocusEventId);
+  const focusEventIndex = focusAnchor == null
+    ? -1
+    : reversedItems.findIndex((item) => item.key === focusAnchor.itemKey);
+  const highlightedItemKey = focusAnchor?.itemKey ?? null;
+  const focusedToolEventId = focusAnchor?.toolStartEventId ?? null;
+  const focusKey = effectiveFocusEventId == null
+    ? null
+    : [
+        sessionId,
+        effectiveFocusEventId,
+        arrivalBelongs ? '' : focusEventId ?? '',
+        arrival?.eventId ?? '',
+        arrival?.query ?? '',
+        arrival?.requestId ?? '',
+        findMoreToken,
+      ].join(':');
+  // around 조회가 실패해 최신으로 물러난 표적만 원문 카드로 대신한다. 「최신으로」를
+  // 눌러 같은 표적의 앵커를 그만둔 뒤에는 카드도 띄우지 않는다.
+  const focusExhausted = focusKey !== null
+    && anchorTarget !== null
+    && anchorFailedEventId != null
+    && anchorFailedEventId === anchorTarget.eventId
+    && latestFocusKey !== anchorKey;
+  const outsideList = highlightedItemKey !== null
+    && focusEventIndex >= 0
+    && !visibleItemKeys.has(highlightedItemKey);
+  const missingRecordEventId = arrivalBelongs ? arrival?.eventId ?? null : focusEventId;
+  const showMissingRecord = sessionId !== undefined
+    && effectiveFocusEventId != null
+    && focusEventIndex < 0
+    && !historyLoading
+    && (focusExhausted || reachedTop);
+  if (focusEventIndex >= 0) arrivalSession.current = sessionId;
 
   const {
     requestBottomFollow,
     showNewMessage,
     suspendBottomFollow,
-    onScrollBeginDrag,
+    holdReadingPosition,
     onScrollOffsetChange,
     onContentSizeChange,
     onLayout: onListLayout,
@@ -417,94 +528,109 @@ export function ChatBody({
     bottomItemKey: bottomFollowItemKey,
     presentation,
     ready: !historyLoading,
+    followEnabled: !anchorMode,
   });
 
   useEffect(() => {
-    if (
-      !sessionId
-      || focusEventId == null
-      || focusEventIndex >= 0
-      || !detailedNetworkActive
-      || historyLoading
-      || reachedTop
-      || hasFetchError
-    ) return;
-    // 검색 결과를 여는 것은 명시적인 과거 탐색이다. 이전 페이지를 한 장씩
-    // 불러오고, 네트워크 오류는 기존 재시도 UI에 맡긴다.
-    requestOlder();
-  }, [
-    detailedNetworkActive,
-    focusEventId,
-    focusEventIndex,
-    hasFetchError,
-    historyLoading,
-    reachedTop,
-    reversedItems,
-    requestOlder,
-    sessionId,
-  ]);
+    if (arrivalBelongs && arrival !== null && arrival.query !== searchQuery) {
+      clearArrival(sessionId);
+    }
+  }, [arrival, arrivalBelongs, clearArrival, searchQuery, sessionId]);
+
+  // 표적이 사라지면(도착 처리·검색어 변경·다른 세션) 「최신으로」 잠금도 푼다.
+  useEffect(() => {
+    if (anchorKey === null) setLatestFocusKey(null);
+  }, [anchorKey]);
 
   useEffect(() => {
-    if (!sessionId || focusEventId == null) return;
-    const index = focusEventIndex;
-    if (index < 0) return;
-    const itemKey = reversedItems[index].key;
-    const requestGeneration = focusRequestRef.current.generation;
-    setHighlightedItemKey(itemKey);
-    suspendBottomFollow();
-    const frame = requestAnimationFrame(() => {
-      const currentRequest = focusRequestRef.current;
-      if (
-        currentRequest.generation !== requestGeneration
-        || currentRequest.sessionId !== sessionId
-        || currentRequest.eventId !== focusEventId
-      ) return;
-      flatListRef.current?.scrollToIndex({
-        index,
-        animated: true,
-        viewPosition: 0.5,
-      });
-      onFocusEventHandled?.(sessionId, focusEventId);
-    });
-    return () => cancelAnimationFrame(frame);
+    if (!active && sessionId) clearArrival(sessionId);
+  }, [active, clearArrival, sessionId]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    return () => { useSearchStore.getState().clearArrival(sessionId); };
+  }, [sessionId]);
+
+  const {
+    arrivalRef, onOffset, outside,
+    jump: handleJumpToMatch, failed: handleScrollToIndexFailed, drag: onScrollBeginDrag,
+  } = useSearchArrivalScroll({
+    list: flatListRef,
+    sessionId,
+    eventId: effectiveFocusEventId,
+    request: active ? focusKey : null,
+    index: focusEventIndex,
+    item: reversedItems[focusEventIndex],
+    query: arrivalValid ? arrival?.query : undefined,
+    suspend: suspendBottomFollow,
+    handled: onFocusEventHandled,
+  });
+
+  const handleReturnToLatest = useCallback(() => {
+    if (anchorKey !== null) setLatestFocusKey(anchorKey);
+    clearArrival(sessionId);
+    if (sessionId && effectiveFocusEventId != null) {
+      onFocusEventHandled?.(sessionId, effectiveFocusEventId);
+    }
+    // 첫 쪽을 받은 뒤 바닥으로 가도록 검색 도착 소유를 놓아 준다.
+    arrivalSession.current = undefined;
+    returnToLatest();
   }, [
-    focusEventId,
-    focusEventIndex,
+    anchorKey,
+    clearArrival,
+    effectiveFocusEventId,
     onFocusEventHandled,
-    reversedItems,
+    returnToLatest,
     sessionId,
-    suspendBottomFollow,
   ]);
 
-  useEffect(() => {
-    if (!highlightedItemKey) return;
-    const clearHighlight = setTimeout(
-      () => setHighlightedItemKey(null),
-      2200,
-    );
-    return () => clearTimeout(clearHighlight);
-  }, [highlightedItemKey]);
+  const handleComposerBottomFollow = useCallback(() => {
+    if (anchorMode) handleReturnToLatest();
+    else requestBottomFollow();
+  }, [anchorMode, handleReturnToLatest, requestBottomFollow]);
 
+  // 앵커 모드는 위아래 끝을 같은 onScroll 거리로 잡는다. inverted 목록의 offset 0은 새 쪽 끝,
+  // 콘텐츠 끝은 옛 쪽 끝이다. 한 번 받은 뒤에는 끝에서 물러났다가 다시 올 때만 다음 페이지를 받아
+  // 연쇄 수신을 막는다.
+  const newerArmedRef = useRef(true);
+  useEffect(() => {
+    newerArmedRef.current = true;
+  }, [anchorMode, newerCursor]);
+  const olderArmedRef = useRef(true);
+  useEffect(() => {
+    olderArmedRef.current = true;
+  }, [anchorMode, historyCursor]);
   const handleListScroll = useCallback((
     event: NativeSyntheticEvent<NativeScrollEvent>,
   ) => {
-    onScrollOffsetChange(event.nativeEvent.contentOffset.y);
+    const offset = event.nativeEvent.contentOffset.y;
+    onOffset(offset);
+    onScrollOffsetChange(offset);
     onScroll(event);
-  }, [onScroll, onScrollOffsetChange]);
-
-  const handleScrollToIndexFailed = useCallback((info: { index: number; averageItemLength: number }) => {
-    flatListRef.current?.scrollToOffset({
-      offset: Math.max(0, info.averageItemLength * info.index), animated: true,
-    });
-  }, []);
+    if (!anchorMode) return;
+    if (offset > 24) {
+      newerArmedRef.current = true;
+    } else if (offset <= 10 && newerArmedRef.current) {
+      newerArmedRef.current = false;
+      requestNewer();
+    }
+    const { contentSize, layoutMeasurement } = event.nativeEvent;
+    const fromOldest = contentSize.height - layoutMeasurement.height - offset;
+    if (fromOldest > layoutMeasurement.height) {
+      olderArmedRef.current = true;
+    } else if (olderArmedRef.current) {
+      olderArmedRef.current = false;
+      requestOlder();
+    }
+  }, [anchorMode, onOffset, onScroll, onScrollOffsetChange, requestNewer, requestOlder]);
 
   if (!sessionId) {
     return (
       <View style={[styles.container, styles.emptyState]}>
         <Text style={styles.emptyIcon}>💬</Text>
-        <Text style={styles.emptyTitle}>채팅 없음</Text>
+        <Text style={styles.emptyTitle}>{translate('app-chat:empty.noChat')}</Text>
         <Text style={styles.emptyDesc}>
-          왼쪽에서{"\n"}세션을 선택해주세요
+          {translate('app-chat:empty.pickSession')}
         </Text>
       </View>
     );
@@ -528,42 +654,67 @@ export function ChatBody({
         onOpenRequestHandled={onStoryOpenRequestHandled}
       /> : null}
 
-      {focusEventId != null && reachedTop && focusEventIndex < 0 ? (
-        <Text accessibilityRole="alert" style={styles.errorText}>
-          검색 결과 이벤트를 대화에서 찾을 수 없습니다.
-        </Text>
+      {showMissingRecord && missingRecordEventId != null && sessionId !== undefined ? (
+        <SearchArrivalRecordCard
+          sessionId={sessionId}
+          eventId={missingRecordEventId}
+          query={arrivalValid && arrival ? arrival.query : ''}
+          api={api}
+          onFindMore={handleFindMore}
+        />
       ) : null}
 
-      {reportView}
-      <ChatEventList
-        flatListRef={flatListRef}
-        items={reversedItems}
-        onRetryPending={handleRetryPending}
-        onRestorePending={handleRestorePending}
-        onRetryFailedDelivery={handleRetryFailedDelivery}
-        onRestoreFailedDelivery={handleRestoreFailedDelivery}
-        session={messageSession}
-        sessionId={sessionId}
-        api={api}
-        styles={styles}
-        accentColor={t.colors.accent}
-        requestOlder={requestOlder}
-        onScroll={handleListScroll}
-        onScrollBeginDrag={onScrollBeginDrag}
-        historyLoading={historyLoading}
-        reachedTop={reachedTop}
-        hasFetchError={hasFetchError}
-        retryFromError={retryFromError}
-        mvcpEnabled={mvcpEnabled}
-        highlightedItemKey={highlightedItemKey}
-        onContentSizeChange={onContentSizeChange}
-        onLayout={onListLayout}
-        onScrollToIndexFailed={handleScrollToIndexFailed}
-        presentation={presentation}
-        showNewMessage={showNewMessage}
-        onPressNewMessage={requestBottomFollow}
-        onOpenReportCard={onOpenReportCard}
-      />
+      <ChatScrollAnchorContext.Provider value={holdReadingPosition}>
+        <View style={styles.listArea}>
+          <ChatEventList
+            flatListRef={flatListRef}
+            items={reversedItems}
+            onRetryPending={handleRetryPending}
+            onRestorePending={handleRestorePending}
+            onRetryFailedDelivery={handleRetryFailedDelivery}
+            onRestoreFailedDelivery={handleRestoreFailedDelivery}
+            session={messageSession}
+            sessionId={sessionId}
+            api={api}
+            styles={styles}
+            accentColor={t.colors.accent}
+            requestOlder={requestOlder}
+            onScroll={handleListScroll}
+            onScrollBeginDrag={onScrollBeginDrag}
+            historyLoading={historyLoading}
+            reachedTop={reachedTop}
+            hasFetchError={hasFetchError}
+            archiveThawing={archiveThawing}
+            archiveUnavailable={archiveUnavailable}
+            retryFromError={retryFromError}
+            retryArchiveFromStart={retryArchiveFromStart}
+            mvcpEnabled={mvcpEnabled}
+            anchorMode={anchorMode}
+            anchorWindowSize={anchorWindowSize}
+            newerLoading={newerLoading}
+            newerError={newerError}
+            onRetryNewer={requestNewer}
+            onPressLatest={handleReturnToLatest}
+            highlightedItemKey={highlightedItemKey}
+            highlightQuery={arrivalValid && arrival ? arrival.query : undefined}
+            focusedToolEventId={focusedToolEventId}
+            onViewableItemsChanged={handleViewableItemsChanged}
+            onContentSizeChange={onContentSizeChange}
+            onLayout={onListLayout}
+            onScrollToIndexFailed={handleScrollToIndexFailed}
+            presentation={presentation}
+            showNewMessage={showNewMessage}
+            onPressNewMessage={requestBottomFollow}
+            arrivalRef={arrivalRef}
+            showJumpToMatch={outside ?? outsideList}
+            onJumpToMatch={handleJumpToMatch}
+            onOpenReportCard={onOpenReportCard}
+          />
+        </View>
+      </ChatScrollAnchorContext.Provider>
+
+      <FailedMessageList messages={outbox.failed} session={messageSession} presentation={presentation}
+        onRetry={handleRetryPending} onRestore={handleRestorePending} onRemove={handleRemovePending} />
 
       <ChatUiInputComposer
         key={sessionId}
@@ -576,10 +727,9 @@ export function ChatBody({
         detailedNetworkActive={composerActive}
         appForeground={appForeground}
         minimumBottomPadding={minimumBottomPadding}
-        requestBottomFollow={requestBottomFollow}
+        requestBottomFollow={handleComposerBottomFollow}
         presentation={presentation}
         onComposerLayout={onComposerLayout}
-        getReportSendContext={getReportSendContext}
       />
       </ChatUiControllerProvider>
     </AppKeyboardAvoidingView>

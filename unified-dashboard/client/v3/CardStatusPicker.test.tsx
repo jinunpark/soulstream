@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CardDetail } from "@seosoyoung/soul-ui/cards/card-types";
 import { CardStatusPicker, type CardStatusHandle } from "./CardStatusPicker";
 import { reviewCard } from "./components-review-fixtures";
+import { createDomView, enableReactAct } from "../tests/dom_test_helpers";
 
-(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;
+enableReactAct();
 let element:HTMLDivElement,root:Root;
 const detail=():CardDetail=>({card:{...reviewCard,status:"review",version:7},reports:[{id:"report",title:"보고",body:"보고",format:"markdown",createdAt:"",sessionId:null}],questions:[],sessions:[]});
-beforeEach(()=>{element=document.createElement("div");document.body.append(element);root=createRoot(element);});
+beforeEach(()=>{({ container: element, root } = createDomView());});
 afterEach(async()=>{await act(()=>root.unmount());element.remove();});
 const button=(label:string)=>[...document.querySelectorAll<HTMLButtonElement>("button")].find(x=>x.getAttribute("aria-label")===label || x.getAttribute("data-slot")==="button" && x.textContent===label)!;
 const click=async(label:string)=>act(async()=>{button(label).click();await new Promise(done=>setTimeout(done,20));});
@@ -17,6 +18,37 @@ async function render(load=vi.fn().mockResolvedValue(detail()),change=vi.fn().mo
  await act(()=>root.render(<CardStatusPicker card={reviewCard} control={{load,change,pending:false,...(changeColor?{changeColor}:{})}} onOpen={onOpen} trigger={trigger}/>));
  return {load,change,onOpen,changeColor};
 }
+it("미충족 선행이 있으면 실행 전 확인하고 취소 또는 시작한다",async()=>{
+ const d=detail();d.card={...d.card,assigneeSessionId:"session",dependsOn:[{id:"dep",number:12,title:"선행",status:"running",archived:false,met:false}]};
+ const c=await render(vi.fn().mockResolvedValue(d));
+ await click("카드 상태 변경");await click("실행 중");
+ expect(document.body.textContent).toContain("선행 카드가 끝나지 않았습니다");expect(c.change).not.toHaveBeenCalled();
+ expect(document.querySelector('[data-card-status-picker]')).toBeNull();
+ await act(async()=>{[...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(x=>x.textContent==="취소")!.click();await new Promise(done=>setTimeout(done,20));});expect(c.change).not.toHaveBeenCalled();
+ await click("카드 상태 변경");await click("실행 중");await click("지금 시작");
+ expect(c.change).toHaveBeenCalledWith(d.card,"running",undefined);
+});
+it("확인 창은 충족되지 않은 보관 선행을 대기가 아니라 보관됨으로 적고 어절을 지킨다",async()=>{
+ const d=detail();d.card={...d.card,assigneeSessionId:"session",dependsOn:[
+  {id:"a",number:1864,title:"실행 선행",status:"running",archived:false,met:false},
+  {id:"b",number:1861,title:"취소 선행",status:"cancelled",archived:false,met:false},
+  {id:"c",number:1860,title:"보관 선행",status:"queued",archived:true,met:false},
+  {id:"d",number:1863,title:"충족 선행",status:"done",archived:false,met:true},
+ ]};
+ const c=await render(vi.fn().mockResolvedValue(d));
+ await click("카드 상태 변경");await click("실행 중");
+ const description=document.querySelector<HTMLElement>('[role="alertdialog"] [data-slot="alert-dialog-description"]')!;
+ expect(description.textContent).toContain("#1864(실행 중), #1861(취소), #1860(보관됨)이 아직 충족되지 않았습니다");
+ expect(description.textContent).not.toContain("#1860(대기)");expect(description.textContent).not.toContain("#1863");
+ expect(description.className).toContain("v3-card-start-confirm-description");
+ expect(c.change).not.toHaveBeenCalled();
+});
+it("선행이 모두 충족되면 확인 없이 시작한다",async()=>{
+ const d=detail();d.card={...d.card,assigneeSessionId:"session",dependsOn:[{id:"dep",number:12,title:"선행",status:"done",archived:false,met:true}]};
+ const c=await render(vi.fn().mockResolvedValue(d));
+ await click("카드 상태 변경");await click("실행 중");expect(c.change).toHaveBeenCalledWith(d.card,"running",undefined);
+ expect(document.body.textContent).not.toContain("선행 카드가 끝나지 않았습니다");
+});
 it("loads only on explicit opens and allows reportless review",async()=>{
  const d=detail();d.reports=[];const c=await render(vi.fn().mockResolvedValue(d));
  expect(c.load).not.toHaveBeenCalled();await click("카드 상태 변경");expect(c.load).toHaveBeenCalledTimes(1);
@@ -35,8 +67,17 @@ it("shows an awaiting verification card without offering it as a manual destinat
  expect(options).toHaveLength(8);
  expect(options.some(option=>option.textContent==="검증 대기")).toBe(false);
  expect(options.some(option=>option.getAttribute("aria-pressed")==="true")).toBe(false);
+ const notice=document.querySelector<HTMLElement>('[data-card-status-picker] p[data-v3-selectable-content]');
+ expect(notice?.textContent).toBe("지금 상태는 검증 대기입니다. 담당이 정한 시각에 다시 확인하며, 아래에서 다른 상태로 바꿀 수 있습니다.");
+ expect(notice?.nextElementSibling?.getAttribute("aria-label")).toBe("카드 상태 목록");
  await click("보류");
  expect(change).toHaveBeenCalledWith(d.card,"on_hold",undefined);
+});
+it("does not show the current-state notice when the status is one of the choices",async()=>{
+ await render();
+ await click("카드 상태 변경");
+ expect(document.querySelector('[data-card-status-picker] p[data-v3-selectable-content]')).toBeNull();
+ expect(document.querySelector('[data-card-status-picker]')?.textContent).not.toContain("지금 상태는");
 });
 it("aligns the status popup to the chip start edge",async()=>{
  await render();
@@ -98,26 +139,23 @@ it("moves focus to the current color on entry and preserves a later keyboard cho
  await act(()=>root.render(<CardStatusPicker card={reviewCard} control={control} onOpen={onOpen}/>));
  expect(document.activeElement).toBe(button("연보라"));
 });
-it("waits for requestColor loading without focusing Back, then focuses the current color once",async()=>{
+it("offers the known color during requestColor loading without focusing Back, and focuses it once",async()=>{
  const d=detail();d.card.color="blue";
  let resolve!:(value:CardDetail)=>void;
  const load=vi.fn().mockReturnValue(new Promise<CardDetail>(done=>{resolve=done;}));
  const change=vi.fn(),changeColor=vi.fn(),onOpen=vi.fn(),handle:{current:CardStatusHandle|null}={current:null};
- await act(()=>root.render(<CardStatusPicker card={reviewCard} control={{pending:false,load,change,changeColor}} onOpen={onOpen} ref={handle}/>));
+ await act(()=>root.render(<CardStatusPicker card={d.card} control={{pending:false,load,change,changeColor}} onOpen={onOpen} ref={handle}/>));
  await act(async()=>{handle.current?.requestColor();await Promise.resolve();});
- expect(button("하늘").disabled).toBe(true);
+ expect(button("하늘").disabled).toBe(false);
  await act(async()=>{await new Promise(done=>setTimeout(done,40));});
- expect(document.activeElement).not.toBe(button("돌아가기"));
+ expect(document.activeElement).toBe(button("하늘"));
  const currentFocus=vi.spyOn(button("하늘"),"focus");
- vi.useFakeTimers();
  try {
   await act(async()=>{resolve(d);await Promise.resolve();});
-  expect(button("하늘").disabled).toBe(false);
+  await act(()=>root.render(<CardStatusPicker card={d.card} control={{pending:false,load,change,changeColor}} onOpen={onOpen} ref={handle}/>));
   expect(document.activeElement).toBe(button("하늘"));
-  expect(currentFocus).toHaveBeenCalledTimes(1);
-  await act(()=>root.render(<CardStatusPicker card={reviewCard} control={{pending:false,load,change,changeColor}} onOpen={onOpen} ref={handle}/>));
-  expect(currentFocus).toHaveBeenCalledTimes(1);
- } finally {vi.useRealTimers();currentFocus.mockRestore();}
+  expect(currentFocus).not.toHaveBeenCalled();
+ } finally {currentFocus.mockRestore();}
 });
 it("keeps a color conflict in the existing error and refresh flow before another save",async()=>{
  const d=detail();d.card.color="blue";
@@ -136,9 +174,9 @@ it("does not expose color editing for a status control without a color writer",a
  expect(document.querySelector('[aria-label="카드 색상 목록"]')).toBeNull();
  expect([...document.querySelectorAll('[data-card-status-picker] button')].some(x=>x.textContent?.includes("카드 색상"))).toBe(false);
 });
-it("keeps loading and failures unselectable, ignores closed late responses, and refreshes on reopening",async()=>{
+it("stays selectable while loading, blocks after a failed read, ignores closed late responses, and refreshes on reopening",async()=>{
  let resolve!:(d:CardDetail)=>void;const load=vi.fn().mockReturnValueOnce(new Promise<CardDetail>(done=>{resolve=done;})).mockRejectedValueOnce(new Error("읽기 실패")).mockResolvedValue(detail());
- const c=await render(load);await click("카드 상태 변경");expect(button("완료").disabled).toBe(true);
+ const c=await render(load);await click("카드 상태 변경");expect(button("완료").disabled).toBe(false);
  await click("카드 상태 변경");await act(()=>resolve(detail()));expect(document.querySelector('[data-card-status-picker]')).toBeNull();
  await click("카드 상태 변경");expect(button("완료").disabled).toBe(true);await click("다시 불러오기");expect(load).toHaveBeenCalledTimes(3);
  expect(button("완료").disabled).toBe(false);expect(c.change).not.toHaveBeenCalled();

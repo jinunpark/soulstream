@@ -7,6 +7,7 @@ import { Asset } from 'expo-asset';
 import { createPlannerMutationPort } from '../api/plannerMutationPort';
 import { createReviewApi, folders, sessions, starredFolders } from './fixtures';
 import { dialogueMessages } from './chat-fixtures';
+import { folderContextBlocks, withFolderContext } from './folder-context-fixtures';
 
 export const dialogueFolders = folders.map(folder => ({ ...folder, projectPageId: folder.id === 'public-project' ? 'public-page' : 'public-child-page' }));
 export const dialogueSessions = sessions.map((session): Session & PlannerSessionSummary => ({ ...session, folderId: 'public-project', nodeId: 'public-node', agentId: 'public-agent', modelPreset: 'public-model', predecessorSessionId: null, sessionType: 'interactive', reviewState: session.reviewState ?? 'not_required' }));
@@ -14,6 +15,13 @@ export const dialogueFolder: PlannerFolder = {
   ...starredFolders[0], page: { ...starredFolders[0].page, id: 'public-page' },
   projectPageId: 'public-page', folderSummary: { ...dialogueFolders[0], title: dialogueFolders[0].name, itemCounts: {}, itemTotal: 7, completedItemCount: 1, assignee: null },
   sessions: dialogueSessions, sessionIds: dialogueSessions.map(session => session.agentSessionId),
+};
+/** Child folder with its own guidance blocks and references, opened by the folder settings sample. */
+export const dialogueChildFolder: PlannerFolder = {
+  ...dialogueFolder,
+  folderId: 'public-child', parentFolderId: 'public-project', projectPageId: 'public-child-page',
+  page: { ...dialogueFolder.page, id: 'public-child-page', title: dialogueFolders[1]!.name },
+  blocks: folderContextBlocks['public-child-page']!,
 };
 export const reviewTask = { taskId: 'public-task', status: 'completed' as const, updatedAt: 1, description: '공개 예시 작업 출력', summary: '메모리 예시 결과' };
 export const reviewTaskOutput: ClaudeRuntimeTaskOutputResponse = {
@@ -66,15 +74,13 @@ export function createDialogueApi(): ApiClient {
     getPlannerFolderSessions: async () => ({ items: reviewSessionPortraits(catalogSessions), nextCursor: null }),
     getPlannerFolderSubfolders: async () => ({ items: [], nextCursor: null }),
     getStarredFolders: async () => ({ items: [dialogueFolder], nextCursor: null }),
-    getDailyHistory: async () => ({ dates: ['2026-10-01'] }),
-    getPlannerToday: async (date: string) => ({ ...(await base.getPlannerToday(date)), folders: date === '2026-10-01' ? [dialogueFolder] : [] }),
     createFolder: async (input: Parameters<ApiClient['createFolder']>[0]) => {
       const folder = { ...dialogueFolders[0], id: 'public-created-folder-' + ++sequence, name: input.name, parentFolderId: input.parentFolderId ?? null };
       catalogFolders.push(folder);
       return { folder };
     },
     createSession: async (input: Parameters<ApiClient['createSession']>[0]) => {
-      const session = { ...dialogueSessions[2], agentSessionId: 'public-created-session-' + ++sequence, displayName: input.prompt, folderId: input.folderId ?? 'public-project' };
+      const session = { ...dialogueSessions[2], agentSessionId: 'public-created-session-' + ++sequence, displayName: input.prompt ?? input.initialInstruction ?? null, folderId: input.folderId ?? 'public-project' };
       catalogSessions.push(session);
       return { agentSessionId: session.agentSessionId };
     },
@@ -82,7 +88,6 @@ export function createDialogueApi(): ApiClient {
       ...(await base.getPage(id)), page: { ...(await base.getPage(id)).page, version: input.expectedVersion + 1 },
       tempIdMapping: Object.fromEntries(input.operations.filter(op => op.op === 'create_block').map(op => [op.temp_id, 'public-anchor-' + ++sequence])),
     }),
-    getDailyPage: async () => ({ page: dialogueFolder.page, created: false }),
     getPageBacklinks: async () => ({ items: [], nextCursor: null }),
     getTimeline: async (sessionId: string, params?: Parameters<ApiClient['getTimeline']>[1]) => ({
       messages: sessionId === 'public-idle' && !params?.before ? dialogueMessages : [], next_cursor: null,
@@ -105,7 +110,7 @@ export function createDialogueApi(): ApiClient {
     listAtomNodeChildren: async () => ({ children: [] }),
     catalogStreamUrl: () => '', nodeStreamUrl: () => '', sessionEventsUrl: () => '',
   };
-  const typed = api as unknown as ApiClient;
+  const typed = withFolderContext(api as unknown as ApiClient) as ApiClient;
   return { ...typed, plannerMutations: createPlannerMutationPort(typed) };
 }
 export const dialogueApi = createDialogueApi();

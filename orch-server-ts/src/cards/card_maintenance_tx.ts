@@ -5,6 +5,7 @@ import type { AttachmentRef } from "@soulstream/wire-schema/attachments";
 import { attachmentRefsOf, collectCardAttachmentRefs, validateCardSourceRefsTx } from "./card_attachment_refs.js";
 import { mergeCardSourceAttachmentRefs, resolveCardLegacySourceRefsTx } from "./card_attachment_legacy_refs.js";
 import { makeCardNow, type CardItem } from "./card_item_rules.js";
+import { patchCardContentTx } from "./control_plane/card_patch.js";
 import type { CardRow, FolderActorParams, FolderOperationRow, RepositorySql } from "./control_plane/card_types.js";
 
 export type BulkStatus = "todo" | "queued" | "on_hold" | "cancelled";
@@ -130,6 +131,20 @@ export function unionAttachments(target: readonly CardAttachment[], sources: rea
   return { attachments, added: addedKeys.size };
 }
 
+export async function appendCardAttachmentsTx(
+  sql: RepositorySql,
+  card: CardRow,
+  attachments: readonly CardAttachment[],
+  refs: readonly AttachmentRef[],
+  actor: FolderActorParams,
+  eventId: number | null,
+): Promise<void> {
+  await patchCardContentTx(sql, card, {
+    attachments: sql.json(unionAttachments(card.attachments ?? [], attachments).attachments),
+    attachment_refs: sql.json(mergeCardSourceAttachmentRefs([...attachmentRefsOf(card.attachment_refs), ...refs], [])),
+  }, actor, eventId);
+}
+
 export function mergeCardItems(target: readonly CardItem[], sources: readonly CardRow[]): { items: CardItem[]; itemIdMap: Map<string, number> } {
   const items = (target ?? []).map(item => ({ ...item }));
   let nextId = Math.max(0, ...items.map(item => item.id)) + 1;
@@ -141,7 +156,7 @@ export function mergeCardItems(target: readonly CardItem[], sources: readonly Ca
   return { items, itemIdMap };
 }
 
-/** "#T 카드에 합쳐 닫았습니다" stays within makeCardNow's 60-code-point limit. */
 export function mergedCloseNow(target: CardRow, at: string, sessionId: string | null) {
-  return makeCardNow({ text: `${cardLabel(target)} 카드에 합쳐 닫았습니다`, turn: "outside" }, at, sessionId);
+  const label = cardLabel(target);
+  return makeCardNow({ text: `${label} 카드에 합쳐 닫았습니다`, turn: "outside" }, at, sessionId, { code: "merged", params: { cardLabel: label } });
 }

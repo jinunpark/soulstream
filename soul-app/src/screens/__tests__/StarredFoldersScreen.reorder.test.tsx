@@ -4,8 +4,6 @@ import { Alert, StyleSheet } from 'react-native';
 import type { PlannerFolder } from '../../api/plannerTypes';
 import { useSettingsStore } from '../../store/settingsStore';
 
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
-
 const mockGestures: any[] = [];
 const mockUsePlannerStarred = jest.fn();
 const mockOpenFolderMenu = jest.fn();
@@ -74,7 +72,7 @@ const folderD = plannerFolder('d');
 function plannerFolder(id: string): PlannerFolder {
   return {
     page: {
-      id, title: `업무 ${id}`, dailyDate: null, version: 1, archived: false,
+      id, title: `업무 ${id}`, version: 1, archived: false,
       metadata: { starred: true }, createdAt: '', updatedAt: '',
     },
     blocks: [], folderId: `task-${id}`, folderSummary: null, status: 'open', assignee: '',

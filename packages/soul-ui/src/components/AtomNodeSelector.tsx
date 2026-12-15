@@ -7,7 +7,9 @@
  * 포지셔닝/포털/바깥 클릭/포커스 복원은 Base UI Popover 래퍼(`./ui/popover`)에 위임한다.
  */
 
+import { useTranslation } from "react-i18next";
 import { useState, useEffect, useRef } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
 
 import { FrameLoading } from "./FrameLoading";
 import { Button } from "./ui/button";
@@ -40,6 +42,8 @@ export interface AtomNodeSelectorProps {
   open?: boolean;
   onOpenChange?(open: boolean): void;
   onStatusChange?(status: "loading" | "ready" | "error"): void;
+  /** inline: 처음 그릴 때 초점을 잡는다. 열려 있으면 목록 첫 행, 닫혀 있으면 노드 단추. */
+  autoFocus?: boolean;
 }
 
 export function AtomNodeSelector({
@@ -49,27 +53,29 @@ export function AtomNodeSelector({
   onChange,
   disabled = false,
   presentation = "popup",
-  open: controlledOpen, onOpenChange, onStatusChange,
+  open: controlledOpen, onOpenChange, onStatusChange, autoFocus = false,
 }: AtomNodeSelectorProps) {
+  const { t } = useTranslation();
   const [localOpen, setLocalOpen] = useState(false);
   const inlineTriggerRef = useRef<HTMLButtonElement>(null);
   const open = controlledOpen ?? localOpen;
   const setOpen = (next: boolean) => { setLocalOpen(next); onOpenChange?.(next); };
   const [nodes, setNodes] = useState<AtomNode[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState(false);
   const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbEntry[]>([
-    { nodeId: null, title: "루트" },
+    { nodeId: null, title: "" },
   ]);
   // 다시 시도 결과에 따라 초점을 옮길 곳. 목록이 그려진 뒤 효과에서 처리한다.
-  const [pendingFocus, setPendingFocus] = useState<"first-node" | "retry" | null>(null);
+  const [pendingFocus, setPendingFocus] = useState<"first-node" | "retry" | "trigger" | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const retryButtonRef = useRef<HTMLButtonElement>(null);
+  const focusOnFirstLoad = useRef(autoFocus && presentation === "inline");
 
   const loadNodes = async (nodeId: string | null): Promise<boolean> => {
     setLoading(true);
     onStatusChange?.("loading");
-    setError(null);
+    setError(false);
     try {
       const url =
         nodeId === null
@@ -82,7 +88,7 @@ export function AtomNodeSelector({
       onStatusChange?.("ready");
       return true;
     } catch {
-      setError("노드를 불러오지 못했습니다");
+      setError(true);
       onStatusChange?.("error");
       setNodes([]);
       return false;
@@ -100,8 +106,8 @@ export function AtomNodeSelector({
   useEffect(() => {
     if (!pendingFocus) return;
     const target = pendingFocus === "first-node"
-      ? listRef.current?.querySelector<HTMLButtonElement>("button")
-      : retryButtonRef.current;
+      ? listRef.current?.querySelector<HTMLButtonElement>("button") ?? inlineTriggerRef.current
+      : pendingFocus === "trigger" ? inlineTriggerRef.current : retryButtonRef.current;
     target?.focus();
     // 감싼 Popover의 포커스 관리자는 초점이 잠깐 body로 떨어진 사이 팝업으로
     // 되돌아갈 수 있다. 한 프레임 뒤 한 번 더 잡아 그 되돌림을 이긴다.
@@ -115,9 +121,13 @@ export function AtomNodeSelector({
 
   // 열릴 때 브레드크럼 초기화 및 루트 노드 로드
   useEffect(() => {
+    const focusAfterLoad = focusOnFirstLoad.current;
+    focusOnFirstLoad.current = false;
     if (open) {
-      setBreadcrumbs([{ nodeId: null, title: "루트" }]);
-      loadNodes(null);
+      setBreadcrumbs([{ nodeId: null, title: "" }]);
+      void loadNodes(null).then((ok) => { if (focusAfterLoad) setPendingFocus(ok ? "first-node" : "retry"); });
+    } else if (focusAfterLoad) {
+      setPendingFocus("trigger");
     }
   }, [open]);
 
@@ -149,7 +159,7 @@ export function AtomNodeSelector({
 
   const displayLabel = value
     ? selectedTitle || value.slice(0, 8) + "…"
-    : "노드 선택...";
+    : t("ui.node.select");
 
   // 판 안의 맨 <button>도 soul-ui Button과 같은 초점 고리를 쓴다. popup 목록은
   // overflow-y-auto라 바깥 고리가 잘리고, inline은 행이 판 테두리에 붙어 있어
@@ -159,19 +169,20 @@ export function AtomNodeSelector({
   const triggerClass = "w-full rounded-floor border border-input bg-background dark:bg-input/32 px-3 py-1.5 text-sm text-left flex items-center justify-between gap-2 disabled:opacity-50 disabled:pointer-events-none";
   const triggerContent = <>
     <span className={`${value ? "" : "text-muted-foreground"} ${presentation === "inline" ? "min-w-0 truncate" : ""}`}>{displayLabel}</span>
-    <span className="text-muted-foreground text-xs flex-shrink-0">▼</span>
+    <ChevronDown className="size-4 flex-shrink-0 text-muted-foreground" aria-hidden="true" />
   </>;
   const panel = <>
         {/* 브레드크럼 + 뒤로가기 버튼 */}
-        <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border text-xs">
+        <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border text-sm">
           {breadcrumbs.length > 1 && (
             <button
               type="button"
               onClick={() => navigateToBreadcrumb(breadcrumbs.length - 2)}
-              className={`flex-shrink-0 text-muted-foreground hover:text-foreground px-1 ${panelButtonFocus}`}
-              title="뒤로 가기"
+              className={`flex-shrink-0 rounded-full p-1 text-muted-foreground hover:text-foreground ${panelButtonFocus}`}
+              title={t("ui.node.back")}
+              aria-label={t("ui.node.back")}
             >
-              ←
+              <ArrowLeft className="size-4" aria-hidden="true" />
             </button>
           )}
           <div className={`flex items-center gap-0.5 min-w-0 ${presentation === "inline" ? "overflow-hidden" : "flex-wrap"}`}>
@@ -185,7 +196,7 @@ export function AtomNodeSelector({
                   onClick={() => navigateToBreadcrumb(i)}
                   className={`${panelButtonFocus} ${presentation === "inline" ? "truncate" : ""} ${i === breadcrumbs.length - 1 ? "font-medium" : "text-muted-foreground hover:text-foreground hover:underline"}`}
                 >
-                  {crumb.title}
+                  {crumb.nodeId === null ? t("ui.node.root") : crumb.title}
                 </button>
               </span>
             ))}
@@ -193,20 +204,20 @@ export function AtomNodeSelector({
         </div>
 
         {/* 노드 목록 */}
-        <div ref={listRef} className={presentation === "popup" ? "max-h-48 overflow-y-auto" : undefined}>
-          {loading && <FrameLoading inline label="불러오는 중" />}
+        <div ref={listRef} className={presentation === "popup" ? "max-h-48 overflow-y-auto" : "max-h-[min(calc((var(--text-sm)*var(--text-sm--line-height)_+_var(--spacing)*3)*8.5),40dvh)] overflow-y-auto overscroll-contain"}>
+          {loading && <FrameLoading inline label={t("ui.common.loading")} />}
           {error && (
-            <div className="px-3 py-2 text-xs text-destructive" data-slot="dialog-error-message">
-              <div>{error}</div>
+            <div className="px-3 py-2 text-sm text-destructive" data-slot="dialog-error-message">
+              <div>{t("ui.node.loadFailed")}</div>
               <Button ref={retryButtonRef} variant="outline" size="sm" className="mt-1.5"
                 onClick={() => { void retryLoad(); }}>
-                다시 시도
+                {t("ui.common.retry")}
               </Button>
             </div>
           )}
           {!loading && !error && nodes.length === 0 && (
-            <div className="px-3 py-2 text-xs text-muted-foreground">
-              하위 노드 없음
+            <div className="px-3 py-2 text-sm text-muted-foreground">
+              {t("ui.node.noChildren")}
             </div>
           )}
           {!loading &&
@@ -227,10 +238,11 @@ export function AtomNodeSelector({
                 <button
                   type="button"
                   onClick={() => navigateInto(node)}
-                  className={`flex-shrink-0 text-xs text-muted-foreground hover:text-foreground px-2 py-1.5 ${panelButtonFocus}`}
-                  title="자식 보기"
+                  className={`flex-shrink-0 text-muted-foreground hover:text-foreground px-2 py-1.5 ${panelButtonFocus}`}
+                  title={t("ui.node.viewChildren")}
+                  aria-label={t("ui.node.viewChildren")}
                 >
-                  ▶
+                  <ChevronRight className="size-4" aria-hidden="true" />
                 </button>
               </div>
             ))}
@@ -242,9 +254,9 @@ export function AtomNodeSelector({
             <button
               type="button"
               onClick={clearSelection}
-              className={`text-xs text-muted-foreground hover:text-foreground ${panelButtonFocus}`}
+              className={`text-sm text-muted-foreground hover:text-foreground ${panelButtonFocus}`}
             >
-              선택 해제
+              {t("ui.node.clearSelection")}
             </button>
           </div>
         )}

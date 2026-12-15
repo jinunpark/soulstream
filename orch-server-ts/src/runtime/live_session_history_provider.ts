@@ -10,6 +10,9 @@ import {
   type SessionHistoryReplayRange,
   type RequestedTimelineDebugKind,
   type RequestedTimelineEventType,
+  type SessionTimelineProviderPage,
+  type SessionTimelineWindow,
+  SessionTimelineAnchorNotFoundError,
   DEFAULT_TIMELINE_DEBUG_KINDS,
 } from "../session/session_history_service.js";
 import { SESSION_TIMELINE_EVENT_TYPES } from "@soulstream/wire-schema";
@@ -22,14 +25,23 @@ import {
   buildToolTrace,
   serializeMessageRows,
   serializeTimelineRows,
-  timelineToolUseIds,
   traceToolUseId,
   toolTimelineId,
 } from "./live_timeline_serialization.js";
 import { readLiveSessionConversationContext } from
   "./live_session_conversation_context.js";
 import { readLiveSessionEventAttachments } from "./live_session_event_attachments.js";
-import { readTimelinePage, type TimelineCursor } from "./live_session_history_pages.js";
+import {
+  addPairedToolStarts,
+  decodeTimelineCursor,
+  pageRowsAndCursor,
+  readTimelinePage,
+  sortTimelineRowsDesc,
+  type TimelineCursor,
+  type TimelinePageFilter,
+} from "./live_session_history_pages.js";
+import { readTimelineWindowPage } from "./live_session_history_window.js";
+import { coercedNumberOrNull } from "../http/input_helpers.js";
 
 export type CreateLiveSessionHistoryProviderOptions = {
   readonly sqlResolver: LiveDbSqlResolver;
@@ -91,11 +103,11 @@ class LiveSessionHistoryProvider implements SessionHistoryProvider {
     limit: number,
   ): Promise<[unknown[], string | null]> {
     const sql = await this.sqlResolver.resolveSql();
-    const cursor = before === null ? null : decodeCursor(before);
+    const cursor = before === null ? null : decodeTimelineCursor(before);
     const rows = await readMessagePage(sql, sessionId, cursor, limit);
     const { pageRows, nextCursor } = pageRowsAndCursor(rows, limit);
     const withAncestors = await addMissingAncestors(sql, sessionId, pageRows);
-    return [serializeMessageRows(sortDesc(withAncestors)), nextCursor];
+    return [serializeMessageRows(sortTimelineRowsDesc(withAncestors)), nextCursor];
   }
 
   readConversationContext(
@@ -115,7 +127,8 @@ class LiveSessionHistoryProvider implements SessionHistoryProvider {
     limit: number,
     requestedEventTypes?: readonly RequestedTimelineEventType[],
     requestedDebugKinds?: readonly RequestedTimelineDebugKind[],
-  ): Promise<[unknown[], string | null]> {
+    window?: SessionTimelineWindow,
+  ): Promise<SessionTimelineProviderPage> {
     const sql = await this.sqlResolver.resolveSql();
     const assistantRows = await sql`
       SELECT EXISTS (
@@ -137,20 +150,27 @@ class LiveSessionHistoryProvider implements SessionHistoryProvider {
       (requestedEventTypes.includes("assistant_message") &&
         !requestedEventTypes.includes("complete"))
     );
-    const cursor = before === null ? null : decodeCursor(before);
-    const debugKinds = requestedDebugKinds ?? DEFAULT_TIMELINE_DEBUG_KINDS;
-    const rows = await readTimelinePage(
-      sql,
-      sessionId,
+    const filter: TimelinePageFilter = {
       eventTypes,
-      debugKinds,
-      cursor,
-      limit,
+      debugKinds: requestedDebugKinds ?? DEFAULT_TIMELINE_DEBUG_KINDS,
       includeAttachmentComplete,
-    );
+    };
+    if (window !== undefined) {
+      const page = await readTimelineWindowPage(sql, sessionId, filter, limit, window);
+      if (page === null) {
+        if ("around" in window) throw new SessionTimelineAnchorNotFoundError(window.around);
+        throw new Error("timeline after cursor must include an event id");
+      }
+      const messages = hasAssistantMessage
+        ? page.messages
+        : synthesizeLegacyCompleteMessages(page.messages);
+      return [messages, page.nextCursor, page.newerCursor];
+    }
+    const cursor = before === null ? null : decodeTimelineCursor(before);
+    const rows = await readTimelinePage(sql, sessionId, filter, cursor, limit);
     const { pageRows, nextCursor } = pageRowsAndCursor(rows, limit);
     const withToolStarts = await addPairedToolStarts(sql, sessionId, pageRows);
-    const messages = serializeTimelineRows(sortDesc(withToolStarts));
+    const messages = serializeTimelineRows(sortTimelineRowsDesc(withToolStarts));
     return [
       hasAssistantMessage ? messages : synthesizeLegacyCompleteMessages(messages),
       nextCursor,
@@ -226,7 +246,7 @@ class LiveSessionHistoryProvider implements SessionHistoryProvider {
       FROM events
       WHERE session_id = ${sessionId}
     `;
-    return numberValue(rows[0]?.last_event_id) ?? 0;
+    return coercedNumberOrNull(rows[0]?.last_event_id) ?? 0;
   }
 
   async readEvent(
@@ -273,7 +293,7 @@ class LiveSessionHistoryProvider implements SessionHistoryProvider {
         ? row.effect_applied
         : undefined;
       yield {
-        eventId: numberValue(row.id) ?? 0,
+        eventId: coercedNumberOrNull(row.id) ?? 0,
         eventType: String(row.event_type ?? ""),
         payloadText: payloadText(row.payload_text),
         ...(sessionEffectApplied === undefined ? {} : { sessionEffectApplied }),
@@ -327,7 +347,7 @@ async function addMissingAncestors(
 ): Promise<Record<string, unknown>[]> {
   const seenIds = new Set(pageRows.flatMap((row) => maybeNumber(row.id)));
   const missingParents = pageRows.flatMap((row) => {
-    const parentId = numberValue(row.parent_event_id);
+    const parentId = coercedNumberOrNull(row.parent_event_id);
     return parentId !== null && !seenIds.has(parentId) ? [parentId] : [];
   });
   if (missingParents.length === 0) return [...pageRows];
@@ -347,56 +367,13 @@ async function addMissingAncestors(
   `;
   const merged = [...pageRows];
   for (const row of ancestorRows) {
-    const id = numberValue(row.id);
+    const id = coercedNumberOrNull(row.id);
     if (id !== null && !seenIds.has(id)) {
       merged.push(row);
       seenIds.add(id);
     }
   }
   return merged;
-}
-
-async function addPairedToolStarts(
-  sql: LivePostgresSql,
-  sessionId: string,
-  pageRows: readonly Record<string, unknown>[],
-): Promise<Record<string, unknown>[]> {
-  const toolUseIds = timelineToolUseIds(pageRows);
-  if (toolUseIds.length === 0) return [...pageRows];
-  const pairedStarts = await sql`
-    SELECT id, parent_event_id, event_type, payload, created_at
-    FROM events
-    WHERE session_id = ${sessionId}
-      AND event_type = 'tool_start'
-      AND payload->>'tool_use_id' = ANY(${toolUseIds}::text[])
-    ORDER BY created_at DESC, id DESC
-  `;
-  const seenIds = new Set(pageRows.flatMap((row) => maybeNumber(row.id)));
-  const merged = [...pageRows];
-  for (const row of pairedStarts) {
-    const id = numberValue(row.id);
-    if (id !== null && !seenIds.has(id)) {
-      merged.push(row);
-      seenIds.add(id);
-    }
-  }
-  return merged;
-}
-
-function pageRowsAndCursor(
-  rows: readonly Record<string, unknown>[],
-  limit: number,
-): { pageRows: Record<string, unknown>[]; nextCursor: string | null } {
-  const hasMore = rows.length > limit;
-  const pageRows = rows.slice(0, limit);
-  if (!hasMore || pageRows.length === 0) {
-    return { pageRows: [...pageRows], nextCursor: null };
-  }
-  const last = pageRows[pageRows.length - 1];
-  return {
-    pageRows: [...pageRows],
-    nextCursor: `${isoCursor(last?.created_at)},${numberValue(last?.id) ?? 0}`,
-  };
 }
 
 function synthesizeLegacyCompleteMessages(
@@ -432,27 +409,6 @@ function legacyCompleteAttachmentPayload(payload: Record<string, unknown>): Reco
   return attachmentPayload;
 }
 
-function sortDesc(
-  rows: readonly Record<string, unknown>[],
-): Record<string, unknown>[] {
-  return [...rows].sort((left, right) => {
-    const leftTime = timestampMs(left.created_at);
-    const rightTime = timestampMs(right.created_at);
-    if (leftTime !== rightTime) return rightTime - leftTime;
-    return (numberValue(right.id) ?? 0) - (numberValue(left.id) ?? 0);
-  });
-}
-
-function decodeCursor(cursor: string): Cursor {
-  const index = cursor.lastIndexOf(",");
-  if (index < 0) return { timestamp: cursor, id: null };
-  const id = Number.parseInt(cursor.slice(index + 1), 10);
-  return {
-    timestamp: cursor.slice(0, index),
-    id: Number.isInteger(id) ? id : null,
-  };
-}
-
 function parsePayload(payload: unknown): unknown {
   if (typeof payload !== "string") return payload ?? {};
   try {
@@ -468,26 +424,7 @@ function payloadText(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function isoCursor(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  return String(value ?? "");
-}
-
-function timestampMs(value: unknown): number {
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    return Number.isNaN(parsed) ? 0 : parsed;
-  }
-  return 0;
-}
-
 function maybeNumber(value: unknown): number[] {
-  const parsed = numberValue(value);
+  const parsed = coercedNumberOrNull(value);
   return parsed === null ? [] : [parsed];
-}
-
-function numberValue(value: unknown): number | null {
-  const parsed = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
 }

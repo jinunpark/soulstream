@@ -5,11 +5,7 @@ import {
   createLiveAdminUsersRepository,
   type LivePostgresSql,
 } from "../src/index.js";
-
-type SqlCall = {
-  readonly text: string;
-  readonly values: unknown[];
-};
+import { createSequentialSqlHarness, normalizeSql, resolverFor } from "./sql_test_helpers.js";
 
 const createdAt = new Date("2026-07-10T00:00:00.000Z");
 
@@ -17,14 +13,14 @@ const userRow = {
   email: "user@example.com",
   display_name: "User",
   is_admin: false,
-  allowed_folder_ids: ["folder-a"],
+  id:"u",
   created_at: createdAt,
   created_by: "admin@example.com",
 };
 
 describe("live admin users repository", () => {
   it("lists and resolves the Python users table projection", async () => {
-    const harness = createSqlHarness([[userRow], [userRow]]);
+    const harness = createSequentialSqlHarness([[userRow], [userRow], [{role_id:"role",resource_id:"folder-a",level:"manage"}],[{id:"folder-a",parent_folder_id:null}]]);
     const repository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(harness.sql),
     });
@@ -33,18 +29,18 @@ describe("live admin users repository", () => {
       email: "user@example.com",
       displayName: "User",
       isAdmin: false,
-      allowedFolderIds: ["folder-a"],
+      id:"u",
       createdAt: "2026-07-10T00:00:00.000Z",
       createdBy: "admin@example.com",
     }]);
     await expect(repository.findUserByEmail(" User@Example.COM ")).resolves.toEqual({
       email: "user@example.com",
       isAdmin: false,
-      allowedFolderIds: ["folder-a"],
+      id:"u",policy:expect.objectContaining({userId:"u",visible:["folder-a"]}),allowedFolderIds:["folder-a"],
     });
 
     expect(normalizeSql(harness.calls[0]?.text)).toContain(
-      "SELECT email, display_name, is_admin, allowed_folder_ids, created_at, created_by FROM users ORDER BY email",
+      "SELECT id, email, display_name, is_admin, created_at, created_by FROM users ORDER BY email",
     );
     expect(normalizeSql(harness.calls[1]?.text)).toContain(
       "FROM users WHERE email = ? LIMIT 1",
@@ -53,7 +49,8 @@ describe("live admin users repository", () => {
   });
 
   it("creates a normalized user with the Python INSERT and RETURNING contract", async () => {
-    const harness = createSqlHarness([[userRow]]);
+    const harness = createSequentialSqlHarness([[], [], [userRow]]);
+    Object.assign(harness.sql, { begin: async (fn: (sql: LivePostgresSql) => Promise<unknown>) => fn(harness.sql) });
     const repository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(harness.sql),
     });
@@ -62,32 +59,32 @@ describe("live admin users repository", () => {
       email: " User@Example.COM ",
       displayName: "  User  ",
       isAdmin: false,
-      allowedFolderIds: [" folder-a ", "folder-a", ""],
       createdBy: " Admin@Example.COM ",
     })).resolves.toMatchObject({ email: "user@example.com" });
 
-    const sql = normalizeSql(harness.calls[0]?.text);
+    const sql = normalizeSql(harness.calls[2]?.text);
     expect(sql).toContain(
-      "INSERT INTO users (email, display_name, is_admin, allowed_folder_ids, created_by)",
+      "INSERT INTO users (email, display_name, is_admin, created_by)",
     );
-    expect(sql).toContain("VALUES ( ?, ?, ?, ?::TEXT[], ? )");
+    expect(sql).toContain("VALUES ( ?, ?, ?, ? )");
     expect(sql).toContain(
-      "RETURNING email, display_name, is_admin, allowed_folder_ids, created_at, created_by",
+      "RETURNING id, email, display_name, is_admin, created_at, created_by",
     );
-    expect(harness.calls[0]?.values).toEqual([
+    expect(harness.calls[2]?.values).toEqual([
       "user@example.com",
       "User",
       false,
-      ["folder-a"],
       "admin@example.com",
     ]);
   });
 
   it("maps Postgres duplicate email to the Python validation error", async () => {
     const error = Object.assign(new Error("duplicate key"), { code: "23505" });
-    const sql = vi.fn(async () => {
-      throw error;
+    const sql = vi.fn(async (strings: TemplateStringsArray) => {
+      if (strings.join('').includes('INSERT INTO users')) throw error;
+      return [];
     }) as unknown as LivePostgresSql;
+    Object.assign(sql, { begin: async (fn: (tx: LivePostgresSql) => Promise<unknown>) => fn(sql) });
     const repository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(sql),
     });
@@ -95,7 +92,6 @@ describe("live admin users repository", () => {
     await expect(repository.createUser({
       email: "user@example.com",
       isAdmin: false,
-      allowedFolderIds: [],
       createdBy: "admin@example.com",
     })).rejects.toEqual(
       expect.objectContaining({
@@ -112,9 +108,8 @@ describe("live admin users repository", () => {
       ...userRow,
       display_name: null,
       is_admin: false,
-      allowed_folder_ids: [],
     };
-    const harness = createSqlHarness([[userRow], [updatedRow]]);
+    const harness = createSequentialSqlHarness([[userRow], [updatedRow]]);
     const repository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(harness.sql),
     });
@@ -122,26 +117,23 @@ describe("live admin users repository", () => {
     await expect(repository.updateUser("user@example.com", {
       displayName: "   ",
       isAdmin: null,
-      allowedFolderIds: null,
     })).resolves.toMatchObject({
       displayName: null,
       isAdmin: false,
-      allowedFolderIds: [],
     });
 
     expect(normalizeSql(harness.calls[1]?.text)).toContain(
-      "UPDATE users SET display_name = ?, is_admin = ?, allowed_folder_ids = ?::TEXT[] WHERE email = ? RETURNING",
+      "UPDATE users SET display_name = ?, is_admin = ? WHERE email = ? RETURNING",
     );
     expect(harness.calls[1]?.values).toEqual([
       null,
       false,
-      [],
       "user@example.com",
     ]);
   });
 
   it("maps missing update and delete targets to Python 404 errors", async () => {
-    const updateHarness = createSqlHarness([[]]);
+    const updateHarness = createSequentialSqlHarness([[]]);
     const updateRepository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(updateHarness.sql),
     });
@@ -153,7 +145,7 @@ describe("live admin users repository", () => {
       statusCode: 404,
     });
 
-    const deleteHarness = createSqlHarness([[]]);
+    const deleteHarness = createSequentialSqlHarness([[]]);
     const deleteRepository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(deleteHarness.sql),
     });
@@ -168,7 +160,7 @@ describe("live admin users repository", () => {
   });
 
   it("checks whether another admin remains with the Python exclusion query", async () => {
-    const harness = createSqlHarness([[{ count: "1" }], [{ count: "0" }]]);
+    const harness = createSequentialSqlHarness([[{ count: "1" }], [{ count: "0" }]]);
     const repository = createLiveAdminUsersRepository({
       sqlResolver: resolverFor(harness.sql),
     });
@@ -181,25 +173,5 @@ describe("live admin users repository", () => {
     expect(harness.calls[0]?.values).toEqual(["admin@example.com"]);
   });
 });
-
-function createSqlHarness(results: readonly (readonly Record<string, unknown>[])[]) {
-  const calls: SqlCall[] = [];
-  const sql = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
-    calls.push({ text: strings.join("?"), values });
-    return results[calls.length - 1] ?? [];
-  }) as unknown as LivePostgresSql;
-  return { sql, calls };
-}
-
-function resolverFor(sql: LivePostgresSql) {
-  return {
-    resolveSql: vi.fn(async () => sql),
-    close: vi.fn(async () => undefined),
-  };
-}
-
-function normalizeSql(value: string | undefined): string {
-  return (value ?? "").replace(/\s+/g, " ").trim();
-}
 
 expect(AdminUsersRouteError).toBeDefined();

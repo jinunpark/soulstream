@@ -1,3 +1,5 @@
+import { folderErrorText } from "./folder-messages";
+import { useTranslation } from "react-i18next";
 import { useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { PageApiClient } from "@seosoyoung/soul-ui/page";
@@ -16,12 +18,9 @@ import {
   type FolderParentTarget,
 } from "./folder-parent-move";
 import type { FolderMoveTarget } from "./folder-move-targets";
-import { togglePlannerFolderToday } from "./folder-card-actions";
 import { setFolderStatus } from "./folder-workspace-api";
 import { clearFolderStarChange, publishFolderStarChange } from "./folder-star-store";
 import { renameFolderPageTitle as renameFolderIdentityTitle } from "./folder-workspace-page-api";
-import { runOptimisticTodayMutation } from "./today-folder-state";
-import { errorText } from "./v3-dashboard-utils";
 import { plannerEntryForFolder } from "./folder-workspace-model";
 
 export function useV3PlannerActions({
@@ -29,84 +28,49 @@ export function useV3PlannerActions({
   folders,
   notify,
   notifyWriteFailure,
-  todayFolderIds,
-  setFolderTodayPresence,
-  addFolderToToday,
   patchFolder,
   removeSessionsFromPlanner,
   moveSessionInPlanner,
   moveFolderParentInPlanner,
   refreshFolder,
+  hideSessions,
 }: {
   api: PageApiClient;
   folders: readonly CatalogFolder[];
   notify(message: string): void;
   notifyWriteFailure(action: string, error: unknown): void;
-  todayFolderIds: ReadonlySet<string>;
-  setFolderTodayPresence(folderId: string, present: boolean): void;
-  addFolderToToday(task: PlannerFolder): void;
   patchFolder(folderId: string, update: (task: PlannerFolder) => PlannerFolder): void;
   removeSessionsFromPlanner(sessionIds: readonly string[]): void;
   moveSessionInPlanner(sessionId: string, targetFolderId: string): void;
   moveFolderParentInPlanner(task: PlannerFolder, targetFolderId: string | null): void;
   refreshFolder(folderId: string): void;
+  hideSessions(sessionIds: readonly string[]): () => void;
 }) {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
 
   const completeFolder = useCallback(async (task: PlannerFolder) => {
     const folderId = task.page.id;
-    await runOptimisticTodayMutation({
-      folderId,
-      wasInToday: todayFolderIds.has(folderId),
-      optimisticInToday: false,
-      setPresence: setFolderTodayPresence,
-      mutate: async () => {
-        try {
-          const folder = folders.find((candidate) => candidate.id === task.folderId);
-          if (!folder) throw new Error("폴더를 찾을 수 없습니다.");
-          const result = await setFolderStatus(folder, "completed");
-          const state = useDashboardStore.getState();
-          if (state.catalog) state.setCatalog({
-            ...state.catalog,
-            folders: state.catalog.folders.map((candidate) => candidate.id === folder.id
-              ? result.folder
-              : candidate),
-          });
-          patchFolder(folderId, (current) => ({ ...current, status: "completed" }));
-          notify(`폴더 완료 · ${task.page.title}`);
-        } catch (error) {
-          notifyWriteFailure("폴더 완료", error);
-          throw error;
-        }
-      },
-      finalPresence: () => false,
-    });
-  }, [folders, notify, notifyWriteFailure, patchFolder, setFolderTodayPresence, todayFolderIds]);
-
-  const toggleFolderToday = useCallback(async (task: PlannerFolder) => {
-    const folderId = task.page.id;
-    const wasInToday = todayFolderIds.has(folderId);
-    await runOptimisticTodayMutation({
-      folderId,
-      wasInToday,
-      optimisticInToday: !wasInToday,
-      setPresence: (changedFolderId, present) => {
-        if (present) addFolderToToday(task);
-        else setFolderTodayPresence(changedFolderId, false);
-      },
-      mutate: async () => {
-        try {
-          const result = await togglePlannerFolderToday(task, api);
-          notify(result === "added" ? "오늘 플래너에 추가했습니다" : "오늘 플래너에서 제거했습니다");
-          return result;
-        } catch (error) {
-          notifyWriteFailure("오늘 플래너 변경", error);
-          throw error;
-        }
-      },
-      finalPresence: (result) => result === "added",
-    });
-  }, [addFolderToToday, api, notify, notifyWriteFailure, setFolderTodayPresence, todayFolderIds]);
+    let rollback = () => {};
+    try {
+      const folder = folders.find((candidate) => candidate.id === task.folderId);
+      if (!folder) throw new Error(t("folders.errors.noFolder"));
+      const optimistic: CatalogFolder = { ...folder, status: "completed" };
+      replaceCatalogFolder(folder.id, () => optimistic);
+      patchFolder(folderId, (current) => ({ ...current, status: "completed" }));
+      rollback = () => {
+        replaceCatalogFolder(folder.id, (current) => current === optimistic ? folder : current);
+        patchFolder(folderId, (current) => ({ ...current, status: task.status }));
+      };
+      const result = await setFolderStatus(folder, "completed");
+      replaceCatalogFolder(folder.id, () => result.folder);
+      notify(t("folders.planner.folderCompleted", { name: task.page.title }));
+    } catch (error) {
+      rollback();
+      notifyWriteFailure(t("folders.planner.completeFolder"), error);
+      throw error;
+    }
+  }, [t, folders, notify, notifyWriteFailure, patchFolder]);
 
   const resolveStarredFolder = useCallback(async (task: StarredPlannerFolder) => {
     try {
@@ -116,90 +80,123 @@ export function useV3PlannerActions({
       }
       return await loadStarredPlannerFolder(api, task, folders);
     } catch (error) {
-      notify(`별표 폴더 불러오기 실패 · ${errorText(error)}`);
+      notify(t("folders.errors.starredRead", { detail: folderErrorText(t, error) }));
       throw error;
     }
-  }, [api, folders, notify]);
+  }, [t, api, folders, notify]);
 
   const completeStarredFolder = useCallback(async (task: StarredPlannerFolder) => {
     await completeFolder(await resolveStarredFolder(task));
   }, [completeFolder, resolveStarredFolder]);
 
-  const toggleStarredFolderToday = useCallback(async (task: StarredPlannerFolder) => {
-    await toggleFolderToday(await resolveStarredFolder(task));
-  }, [resolveStarredFolder, toggleFolderToday]);
-
   const renameSession = useCallback(async (sessionId: string, displayName: string | null) => {
-    try {
-      await renameSessionOptimistic(sessionId, displayName, { queryClient });
-      notify("세션 이름을 변경했습니다");
-    } catch (error) {
-      notifyWriteFailure("세션 이름 변경", error);
-      throw error;
-    }
-  }, [notify, notifyWriteFailure, queryClient]);
+    await renameSessionOptimistic(sessionId, displayName, {
+      queryClient,
+      onFailure: (error) => notifyWriteFailure(t("folders.planner.renameSession"), error),
+    });
+    notify(t("folders.planner.sessionRenamed"));
+  }, [t, notify, notifyWriteFailure, queryClient]);
 
   const renameFolderPageTitle = useCallback(async (task: PlannerFolder, title: string) => {
     const mutationId = publishFolderStarChange({
       page: { ...task.page, title },
       starred: task.page.metadata.starred === true,
     });
+    const nextName = title.trim() || task.page.title;
+    const previousName = folders.find((candidate) => candidate.id === task.folderId)?.name;
+    const renameShown = (from: string, to: string) => {
+      patchFolder(task.page.id, (current) => current.page.title === from
+        ? { ...current, page: { ...current.page, title: to } }
+        : current);
+    };
+    renameShown(task.page.title, nextName);
+    replaceCatalogFolder(task.folderId, (current) => ({ ...current, name: nextName }));
     try {
       const page = await renameFolderIdentityTitle(api, task.page.id, title);
       patchFolder(task.page.id, (current) => ({ ...current, page }));
-      notify("폴더 제목을 변경했습니다");
+      notify(t("folders.planner.folderRenamed"));
       return page.title;
     } catch (error) {
-      notifyWriteFailure("폴더 제목 변경", error);
+      renameShown(nextName, task.page.title);
+      replaceCatalogFolder(task.folderId, (current) => current.name === nextName && previousName !== undefined
+        ? { ...current, name: previousName }
+        : current);
+      notifyWriteFailure(t("folders.planner.renameFolder"), error);
       throw error;
     } finally {
       clearFolderStarChange(task.page.id, mutationId);
     }
-  }, [api, notify, notifyWriteFailure, patchFolder]);
+  }, [t, api, folders, notify, notifyWriteFailure, patchFolder]);
 
   const deleteSessions = useCallback(async (sessionIds: string[]) => {
+    const reveal = hideSessions(sessionIds);
     try {
-      await deleteSessionRecords(sessionIds);
+      await deleteSessionRecords(sessionIds, t);
       removeSessionsFromPlanner(sessionIds);
-      notify("세션을 삭제했습니다");
+      notify(t("folders.planner.sessionDeleted"));
     } catch (error) {
-      notifyWriteFailure("세션 삭제", error);
+      notifyWriteFailure(t("folders.planner.deleteSession"), error);
       throw error;
+    } finally {
+      reveal();
     }
-  }, [notify, notifyWriteFailure, removeSessionsFromPlanner]);
+  }, [t, hideSessions, notify, notifyWriteFailure, removeSessionsFromPlanner]);
 
   const moveSession = useCallback(async (sessionId: string, targetFolder: FolderMoveTarget) => {
+    const previousFolderId = useDashboardStore.getState().catalog?.sessions[sessionId]?.folderId;
+    useDashboardStore.getState().moveSessionsToFolder([sessionId], targetFolder.folderId);
+    const reveal = hideSessions([sessionId]);
     try {
-      const sessionIds = await moveSessionTree(sessionId,targetFolder.folderId);
+      const sessionIds = await moveSessionTree(sessionId,targetFolder.folderId,t);
       useDashboardStore.getState().moveSessionsToFolder(sessionIds,targetFolder.folderId);
       for (const id of sessionIds) moveSessionInPlanner(id, targetFolder.page.id);
-      notify(`세션 이동 · ${targetFolder.page.title}`);
+      notify(t("folders.planner.sessionMoved", { name: targetFolder.page.title }));
     } catch (error) {
-      notifyWriteFailure("세션 이동", error);
+      const state = useDashboardStore.getState();
+      if (previousFolderId !== undefined && state.catalog?.sessions[sessionId]?.folderId === targetFolder.folderId) {
+        state.moveSessionsToFolder([sessionId], previousFolderId);
+      }
+      notifyWriteFailure(t("folders.planner.moveSession"), error);
       throw error;
+    } finally {
+      reveal();
     }
-  }, [moveSessionInPlanner, notify, notifyWriteFailure]);
+  }, [t, hideSessions, moveSessionInPlanner, notify, notifyWriteFailure]);
 
   const moveFolderParent = useCallback(async (
     task: PlannerFolder,
     target: FolderParentTarget,
   ) => {
+    let rollback = () => {};
     try {
       const folder = folders.find((candidate) => candidate.id === task.folderId);
-      if (!folder) throw new Error("이동할 폴더를 찾을 수 없습니다");
+      if (!folder) throw new Error(t("folders.errors.noMoveFolder"));
+      replaceCatalogFolder(folder.id, (current) => ({ ...current, parentFolderId: target.folderId }));
+      rollback = () => replaceCatalogFolder(folder.id, (current) => current.parentFolderId === target.folderId
+        ? { ...current, parentFolderId: folder.parentFolderId }
+        : current);
       await runOptimisticFolderMove({
         folder,
         task,
         target,
         project: moveFolderParentInPlanner,
       });
-      notify(`프로젝트 이동 · ${folders.find((candidate) => candidate.id === target.folderId)?.name ?? target.folderId}`);
+      notify(t("folders.planner.folderMoved", { name: folders.find((candidate) => candidate.id === target.folderId)?.name ?? target.folderId }));
     } catch (error) {
+      rollback();
       refreshFolder(task.page.id);
-      notifyWriteFailure("프로젝트 이동", error);
+      notifyWriteFailure(t("folders.move.title"), error);
       throw error;
     }
-  }, [api, folders, moveFolderParentInPlanner, notify, notifyWriteFailure, refreshFolder]);
+  }, [t, api, folders, moveFolderParentInPlanner, notify, notifyWriteFailure, refreshFolder]);
 
-  return { completeFolder, toggleFolderToday, completeStarredFolder, toggleStarredFolderToday, renameFolderPageTitle, renameSession, deleteSessions, moveSession, moveFolderParent };
+  return { completeFolder, completeStarredFolder, renameFolderPageTitle, renameSession, deleteSessions, moveSession, moveFolderParent };
+}
+
+function replaceCatalogFolder(folderId: string, update: (folder: CatalogFolder) => CatalogFolder): void {
+  const state = useDashboardStore.getState();
+  if (state.catalog) state.setCatalog({
+    ...state.catalog,
+    folders: state.catalog.folders.map((folder) => folder.id === folderId ? update(folder) : folder),
+  });
 }

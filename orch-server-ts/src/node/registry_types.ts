@@ -27,7 +27,7 @@ export type NodeRegistrationPayload = {
 };
 
 export type CreateSessionNodeCommandPayload =
-  RequestResponseNodeCommandPayload<"create_session" | "create_card_orchestration_decision"> & {
+  RequestResponseNodeCommandPayload<"create_session"> & {
     agentSessionId: string;
     prompt: string;
     profile?: string;
@@ -248,6 +248,8 @@ export type InMemoryNodeRegistryOptions = {
   sessionCache?: PerNodeSessionCache;
   nowMs?: () => number;
   requestIdGenerator?: NodeCommandRequestIdGenerator;
+  /** Whether snapshots advertise Antigravity; read on every snapshot so a switch change needs no re-registration. */
+  antigravityEnabled?: () => boolean;
 };
 
 export type MutableNodeConnection = {

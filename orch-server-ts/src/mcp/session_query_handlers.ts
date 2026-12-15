@@ -1,10 +1,12 @@
+import { visibleSessionResults } from "./owner_access.js";
 import { z } from "zod";
-import { sessionTools, errorResult, jsonResult, serializeSessionStoryView, serializeSessionStoryTurnSummary, type SessionStoryView } from "@soulstream/mcp-contract";
+import { ARCHIVE_THAW_WAIT_MS, sessionTools, errorResult, jsonResult, serializeSessionStoryView, serializeSessionStoryTurnSummary, type SessionStoryView } from "@soulstream/mcp-contract";
 import { searchSessionEvents, SessionHistorySearchDeadlineError as RequestDeadlineError } from "@soulstream/search-contract";
 import { DEFAULT_EXCLUDED_USER_MESSAGE_SOURCES } from "../control_plane/repositories/event_read_repository.js";
 import { SessionHistorySearchDeadlineError as DatabaseDeadlineError } from "../control_plane/repositories/session_history_search_repository.js";
 import { LiveSearchDeadlineError } from "../runtime/live_db_sql.js";
 import { SessionConsumptionBoundary } from "./session_consumption_boundary.js";
+import { archiveThawBlocked } from "./archive_thaw_gate.js";
 import { sessionReadAdapter, type McpSessionReadAdapter, type McpSessionRow } from "./session_read_adapter.js";
 import { sessionListQueryHandlers } from "./session_list_query_handlers.js";
 import { persistentSessionHistoryHandlers } from "./persistent_session_history_handlers.js";
@@ -27,6 +29,13 @@ export const sessionQueryHandlers = {
       const session = await runtime.db.getSession(session_id);
       if (!session) {
         return errorResult(`세션을 찾을 수 없습니다: ${session_id}`);
+      }
+      if (context.principal === "internal") {
+        const thaw = await options.sessions?.archiveThaw?.ensureThawed(session_id, {
+          userKey: "mcp-internal", waitMs: ARCHIVE_THAW_WAIT_MS,
+        });
+        const blocked = archiveThawBlocked(thaw);
+        if (blocked) return blocked;
       }
       const ev = await runtime.db.readOneEvent(session_id, event_id);
       if (!ev) {
@@ -62,7 +71,9 @@ export const sessionQueryHandlers = {
       const c = cursor ?? 0;
       const l = limit ?? 100;
       const maxChars = max_text_chars ?? 2000;
+      const access = await options.cards.resolveAccess();
       const { rows, total } = await runtime.db.listUserMessages({
+        ...(access.restricted && {allowedFolderIds:access.allowedFolderIds ?? []}),
         since: sinceDate,
         until: untilDate,
         sources: sources ?? null,
@@ -202,7 +213,7 @@ export const sessionQueryHandlers = {
           && !session_ids?.includes(callerSessionId)
           ? [callerSessionId]
           : undefined;
-        const results = await searchSessionEvents(runtime.db, {
+        const matches = await searchSessionEvents(runtime.db, {
           query,
           sessionIds: session_ids ?? null,
           excludeSessionIds,
@@ -215,6 +226,7 @@ export const sessionQueryHandlers = {
           signal: requestSignal,
         });
         assertRequestActive(requestSignal);
+        const results = await visibleSessionResults(options, matches);
         const sessionIds = [...new Set(results.map((result) => result.session_id))];
         const metadata = await runtime.db.getSessionSearchMetadata(sessionIds);
         assertRequestActive(requestSignal);
@@ -351,6 +363,13 @@ export const sessionQueryHandlers = {
         const session = await runtime.db.getSession(sessionId);
         if (!session) {
           return errorResult(`세션을 찾을 수 없습니다: ${sessionId}`);
+        }
+        if (context.principal === "internal") {
+          const thaw = await options.sessions?.archiveThaw?.ensureThawed(sessionId, {
+            userKey: "mcp-internal", waitMs: ARCHIVE_THAW_WAIT_MS,
+          });
+          const blocked = archiveThawBlocked(thaw);
+          if (blocked) return blocked;
         }
         const summaries = await runtime.db.loadTurnSummaryRange(
           sessionId,

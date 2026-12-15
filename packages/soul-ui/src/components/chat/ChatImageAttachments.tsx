@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import { useEffect, useState } from "react";
 import { AttachmentViewer } from "../AttachmentViewer";
 import { MarkdownImage } from "../MarkdownImage";
@@ -84,6 +85,7 @@ function ChatImageThumbnail({
   onMetadata,
   onOpen,
   openFailedImage,
+  hideFilename,
 }: {
   image: ChatImageItem;
   galleryIndex: number;
@@ -91,7 +93,9 @@ function ChatImageThumbnail({
   onMetadata(key: string, metadata: ChatImageMetadata): void;
   onOpen(index: number, trigger: HTMLElement): void;
   openFailedImage?: boolean;
+  hideFilename?: boolean;
 }) {
+  const { t } = useTranslation();
   const [failedSource, setFailedSource] = useState<string | null>(null);
   useImageMetadata(image, onMetadata);
   const filename = image.filename ?? metadata?.filename ?? getChatImageFilename(image.src);
@@ -105,13 +109,13 @@ function ChatImageThumbnail({
             <button
               type="button"
               className="chat-image-status cursor-zoom-in outline-none"
-              aria-label={filename ? `첨부 열기: ${filename}` : "첨부 열기"}
+              aria-label={filename ? t("ui.attachment.openNamed", { filename }) : t("ui.attachment.open")}
               onClick={event => onOpen(galleryIndex, event.currentTarget)}
             >
-              <span role="status">불러오지 못함</span>
+              <span role="status">{t("ui.attachment.loadFailed")}</span>
             </button>
           ) : (
-            <span className="chat-image-status" role="status">불러오지 못함</span>
+            <span className="chat-image-status" role="status">{t("ui.attachment.loadFailed")}</span>
           )}
         </div>
       ) : (
@@ -119,7 +123,7 @@ function ChatImageThumbnail({
           src={image.src}
           alt={image.alt}
           mimeType={image.mimeType ?? metadata?.mimeType}
-          ariaLabel={filename ? `이미지 확대: ${filename}` : "이미지 확대"}
+          ariaLabel={filename ? t("ui.attachment.zoomNamed", { filename }) : t("ui.attachment.zoom")}
           variant="chatRefined"
           className="chat-image-thumbnail-image"
           frameClassName="chat-image-thumbnail-frame"
@@ -128,7 +132,7 @@ function ChatImageThumbnail({
           onError={src => setFailedSource(src)}
         />
       )}
-      {filename && (
+      {filename && !hideFilename && (
         <figcaption className="chat-image-caption">
           <span className="chat-image-filename" title={filename}>{filename}</span>
         </figcaption>
@@ -147,6 +151,7 @@ export function ChatImageAttachments({
   onOpen,
   openFailedImage,
   tone,
+  hideFilename,
 }: {
   gallery: ChatImageItem[];
   galleryIndexes: number[];
@@ -157,6 +162,7 @@ export function ChatImageAttachments({
   onOpen(index: number, trigger: HTMLElement): void;
   openFailedImage?: boolean;
   tone?: "onUserBubble";
+  hideFilename?: boolean;
 }) {
   if (galleryIndexes.length === 0) return null;
   return (
@@ -180,6 +186,7 @@ export function ChatImageAttachments({
               onMetadata={onMetadata}
               onOpen={onOpen}
               openFailedImage={openFailedImage}
+              hideFilename={hideFilename}
             />
           );
         })}

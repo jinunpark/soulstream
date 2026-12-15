@@ -1,6 +1,8 @@
+import { workerScope } from "./worker_scope.js";
+import { SessionResourceAccessError } from "../session/session_resource_access.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { verifyServiceBearerAuthorization } from "../auth/service_bearer.js";
+import { isLegacySystemRequest, isWorkerRequest, systemBearer, verifyServiceBearerAuthorization } from "../auth/service_bearer.js";
 import type { McpHostOptions } from "./types.js";
 import { executeMcpTool, findMcpTool } from "./tool_executor.js";
 
@@ -8,29 +10,66 @@ export const mcpHostRouteAuthRequirements = { "POST /api/mcp/host/:tool": true }
 
 const requestSchema = z.object({
   args: z.record(z.string(), z.unknown()),
-  context: z.object({ principal: z.literal("internal"), caller_session_id: z.string().nullable(), node_id: z.string().min(1),
-    callerInfo: z.record(z.string(), z.unknown()).optional(),
+  context: z.object({ principal: z.literal("internal"), caller_session_id: z.string().nullish(), node_id: z.string().min(1),
     execution: z.object({ registrationId: z.string().min(1), executionCommandId: z.string().min(1) }).strict().optional() }),
 });
 
 export function resolveMcpExecutionOptions(_app: FastifyInstance, options: McpHostOptions): McpHostOptions {
-  return options;
+  return { ...options, app: _app };
 }
 
 export function registerMcpHostRoutes(app: FastifyInstance, options: McpHostOptions): void {
   const executionOptions = resolveMcpExecutionOptions(app, options);
   app.post<{ Params: { tool: string } }>("/api/mcp/host/:tool", async (request, reply) => {
-    const authorization = verifyServiceBearerAuthorization(request.headers.authorization, {
+    const system = systemBearer(request, options.systemBearerToken);
+    if (system === "denied") return reply.code(403).send({ isError: true, detail: "System token cannot act as a session" });
+    const authorization = system ? { ok: true as const, principal: undefined, developmentBypass: false } : verifyServiceBearerAuthorization(request.headers.authorization, {
       configuredToken: options.authBearerToken,
       environment: options.environment,
       nodeCredentials: options.nodeCredentials,
     });
     if (!authorization.ok) return reply.code(authorization.statusCode).send({ detail: { error: { code: "UNAUTHORIZED", message: `bearer token is ${authorization.reason}` } } });
+    if (!authorization.principal && request.headers["x-soulstream-agent-session-id"] !== undefined)
+      return reply.code(403).send({ isError: true, detail: "Agent session header is not a worker credential" });
     const parsed = requestSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(422).send({ detail: { error: { code: "INVALID_MCP_REQUEST", message: parsed.error.message } } });
     const definition = findMcpTool(request.params.tool);
-    if (!definition) return reply.code(404).send({ detail: { error: { code: "MCP_TOOL_NOT_FOUND", message: `unknown tool: ${request.params.tool}` } } });
+    const worker = request.params.tool === "worker_scope";
+    const developmentScope = worker && options.environment === "development"
+      && authorization.developmentBypass === true
+      && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.raw.socket.remoteAddress ?? "")
+      && Object.keys(parsed.data.args).length === 1
+      && typeof parsed.data.args.startup === "boolean"
+      && request.headers["x-soulstream-agent-session-id"] === undefined;
+    if (worker && (system || (!developmentScope && !isWorkerRequest(request.headers, authorization)) || request.headers["x-soulstream-node-id"] !== parsed.data.context.node_id))
+      return reply.code(403).send({ detail: "Worker credential required" });
+    if (!definition && !worker) return reply.code(404).send({ detail: { error: { code: "MCP_TOOL_NOT_FOUND", message: `unknown tool: ${request.params.tool}` } } });
     const { args, context } = parsed.data;
+    const sessionId = context.caller_session_id?.trim() ?? null;
+    const header = request.headers["x-soulstream-agent-session-id"];
+    const nodeId = authorization.principal?.node_id ?? context.node_id;
+    let callerInfo: Record<string, unknown> = { source: "system" };
+    const systemCaller = system === "system" || isLegacySystemRequest(request, authorization, options.legacyServiceAccess);
+    if (worker || !systemCaller) {
+      if (!sessionId || (header !== undefined && header !== sessionId))
+        return reply.code(403).send({ isError: true, detail: "Caller session required" });
+      const session = await options.cluster.readSession(sessionId);
+      if (!session?.node_id || session.node_id !== context.node_id || nodeId !== session.node_id)
+        return reply.code(403).send({ isError: true, detail: "Caller node mismatch" });
+      if (developmentScope) return reply.send({ admin: true });
+      const owner = await options.resolveSessionOwner?.(sessionId);
+      if (!owner) return reply.code(403).send({ isError: true, detail: "Session owner required" });
+      if (worker) {
+        try { return reply.send(await workerScope(options, owner.ownerEmail, sessionId, args, nodeId)); }
+        catch (error) {
+          if (error instanceof SessionResourceAccessError && error.statusCode === 403)
+            return reply.code(403).send({ detail: "Worker access denied" });
+          throw error;
+        }
+      }
+      callerInfo = { source: "agent", agent_node: nodeId, agent_id: session.agent_id, email: owner.ownerEmail };
+    }
+    if (!definition) return reply.code(404).send();
     const controller = new AbortController();
     const onAborted = () => controller.abort();
     const onClosed = () => { if (!reply.raw.writableFinished) controller.abort(); };
@@ -38,9 +77,9 @@ export function registerMcpHostRoutes(app: FastifyInstance, options: McpHostOpti
     reply.raw.once("close", onClosed);
     try {
       const execute = async () => await executeMcpTool(executionOptions, definition.name, args, {
-        principal: context.principal, callerSessionId: context.caller_session_id, nodeId: context.node_id,
+        principal: context.principal, callerSessionId: sessionId, nodeId,
         execution: context.execution,
-        callerInfo: context.callerInfo,
+        callerInfo, ...(systemCaller && { systemCaller: true as const }),
         signal: controller.signal,
       });
       const service = options.externalLlm?.service;

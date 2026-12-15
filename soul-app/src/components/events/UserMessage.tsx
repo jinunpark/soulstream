@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { View, Text, Image, Pressable, StyleSheet } from 'react-native';
@@ -34,6 +35,7 @@ import { makeStyles as makeChatBodyStyles } from '../chat/ChatBody.styles';
 import { removeGeneratedAttachmentPathNotes } from '../../lib/attachment-message-match';
 import type { AttachmentReadContext } from '../../../../packages/wire-schema/src/attachments';
 import { getMessageAttachmentSignals, useMessageAttachments } from '../../hooks/useMessageAttachments';
+import { SearchMarkedText } from '../chat/searchHighlight';
 
 interface Props {
   messageKind?: React.ReactNode;
@@ -54,6 +56,10 @@ interface Props {
   onRestore?: () => void;
   presentation?: 'default' | 'manuscript';
   readContext?: AttachmentReadContext;
+  /** 검색 도착으로 강조할 일치 단어. 없으면 본문을 그대로 그린다. */
+  highlightQuery?: string;
+  /** 검색 도착 지점의 말풍선에 호박색 고리를 두른다. */
+  highlighted?: boolean;
 }
 
 /**
@@ -117,8 +123,11 @@ export function UserMessage({
   onRestore,
   presentation = 'default',
   readContext,
+  highlightQuery,
+  highlighted = false,
 }: Props) {
   const t = useTokens();
+  const { t: translate } = useTranslation();
   const styles = useMemo(() => makeStyles(t), [t]);
   const chatStyles = useMemo(() => makeChatBodyStyles(t), [t]);
   const serverUrl = useSettingsStore((s) => s.serverUrl);
@@ -188,7 +197,7 @@ export function UserMessage({
   const isSystem = caller?.source === 'system';
   const external = caller?.source === 'external';
   const webhook = caller?.transport === 'webhook';
-  const externalTitle = webhook ? '웹훅' : '접속 링크';
+  const externalTitle = translate(webhook ? 'ui:chat.webhook' : 'ui:chat.accessLink');
   const senderColor = presentation === 'manuscript' ? t.colors.textMuted
     : variant === 'intervention' ? t.colors.interventionText : t.colors.accentText;
 
@@ -199,7 +208,7 @@ export function UserMessage({
     serverUrl,
     portraits.normalize,
   );
-  const fallbackChar = pickFallbackChar(caller, profile, session?.userName, '나');
+  const fallbackChar = pickFallbackChar(caller, profile, session?.userName, translate('app-chat:message.selfInitial'));
 
   return (
     <View onLayout={attachmentSignals.hasSignal ? ({ nativeEvent: { layout } }) => setRowWidth(layout.width) : undefined}
@@ -210,6 +219,9 @@ export function UserMessage({
         testID="user-message-bubble"
         style={[children == null ? bubbleStyle : [bubbleStyle, { backgroundColor: t.colors.accentTint }],
           ...(manuscriptImageItems.length > 0 ? [styles.manuscriptImageBubble] : []),
+          ...(highlighted && presentation !== 'manuscript'
+            ? [{ borderWidth: 2, borderColor: t.colors.warning }]
+            : []),
           ...(attachmentSignals.hasSignal && rowWidth > 0 ? [{
             minWidth: Math.min(attachmentMinimum, presentation === 'manuscript'
               ? rowWidth : rowWidth * parseFloat(sessionRoles.chat.bubbleMaxWidth) / 100),
@@ -217,11 +229,11 @@ export function UserMessage({
           pendingStatus === 'sending' && styles.pendingSendingBubble]}
       >
         {external && <View style={[styles.senderLine, presentation === 'manuscript' && styles.senderLineManuscript]}>
-          {presentation === 'manuscript' && <View accessible accessibilityLabel={`외부 연동 ${externalTitle}`}>
+          {presentation === 'manuscript' && <View accessible accessibilityLabel={translate('app-chat:message.externalSource', { title: externalTitle })}>
             {webhook ? <MaterialCommunityIcons name="webhook" size={t.iconSize.compact} color={senderColor} />
               : <Ionicons name="link-outline" size={t.iconSize.compact} color={senderColor} />}
           </View>}
-          <Text testID="external-sender-prefix" numberOfLines={1} style={[presentation === 'manuscript' ? styles.senderMeta : styles.senderLabel, styles.senderPrefix, { color: senderColor, opacity: presentation === 'manuscript' ? 1 : 0.6 }]}>외부 연동</Text>
+          <Text testID="external-sender-prefix" numberOfLines={1} style={[presentation === 'manuscript' ? styles.senderMeta : styles.senderLabel, styles.senderPrefix, { color: senderColor, opacity: presentation === 'manuscript' ? 1 : 0.6 }]}>{translate('ui:chat.externalConnection')}</Text>
           {!!caller?.display_name && <Text numberOfLines={1} style={[presentation === 'manuscript' ? styles.senderMeta : styles.senderLabel, styles.senderName, { color: senderColor, opacity: presentation === 'manuscript' ? 1 : 0.85 }]}>{caller.display_name}</Text>}
         </View>}
         {messageKind}
@@ -236,6 +248,13 @@ export function UserMessage({
               actionColor={presentation === 'manuscript'
                 ? t.colors.textPrimary
                 : variant === 'intervention' ? t.colors.interventionText : t.colors.accentText}
+            />
+          ) : highlightQuery ? (
+            <SearchMarkedText
+              testID="user-message-text"
+              text={content}
+              query={highlightQuery}
+              style={textStyle}
             />
           ) : (
             <Text
@@ -262,7 +281,7 @@ export function UserMessage({
                 const idx = imageIndex++;
                 return <AttachmentImage key={`${idx}-${uri}`}
                   source={imageAttachmentSources[idx]!} sources={imageAttachmentSources} index={idx}
-                  accessibilityLabel={`첨부 이미지 ${idx + 1}`} />;
+                  accessibilityLabel={translate('app-chat:attachment.imageAttachmentNumber', { index: idx + 1 })} />;
               }
               return <AttachmentChips
                 key={`${attachmentIndex}-${path}`}
@@ -286,7 +305,7 @@ export function UserMessage({
         /> : null}
         {pendingStatus === 'sending' ? (
           <Text testID="pending-message-status" style={[styles.pendingMeta, textStyle]}>
-            보내는 중
+            {translate('ui:chat.sending')}
           </Text>
         ) : null}
         {pendingStatus === 'failed' ? (
@@ -298,21 +317,21 @@ export function UserMessage({
                 ? [styles.pendingReason, textStyle, { color: t.colors.errorText }]
                 : [styles.pendingReason, textStyle]}
             >
-              {failureReason ?? '전달을 확인하지 못했습니다'}
+              {failureReason ?? translate('app-chat:message.deliveryUnconfirmed')}
             </Text>
             <View style={styles.pendingActions}>
               {onRetry ? (
                 <Pressable
                   testID="pending-message-retry"
                   accessibilityRole="button"
-                  accessibilityLabel="다시 보내기"
+                  accessibilityLabel={translate('ui:chat.resend')}
                   style={styles.pendingAction}
                   onPress={onRetry}
                 >
                   <Text style={[styles.pendingActionText, { color: presentation === 'manuscript'
                     ? t.colors.textPrimary
                     : variant === 'intervention' ? t.colors.interventionText : t.colors.accentText }]}>
-                    다시 보내기
+                    {translate('ui:chat.resend')}
                   </Text>
                 </Pressable>
               ) : null}
@@ -320,19 +339,26 @@ export function UserMessage({
                 <Pressable
                   testID="pending-message-restore"
                   accessibilityRole="button"
-                  accessibilityLabel="입력창으로"
+                  accessibilityLabel={translate('ui:chat.restoreInput')}
                   style={styles.pendingAction}
                   onPress={onRestore}
                 >
                   <Text style={[styles.pendingActionText, { color: presentation === 'manuscript'
                     ? t.colors.textPrimary
                     : variant === 'intervention' ? t.colors.interventionText : t.colors.accentText }]}>
-                    입력창으로
+                    {translate('ui:chat.restoreInput')}
                   </Text>
                 </Pressable>
               ) : null}
             </View>
           </View>
+        ) : null}
+        {presentation === 'manuscript' && highlighted ? (
+          <View
+            testID="search-focus-ring"
+            pointerEvents="none"
+            style={styles.manuscriptHighlightRing}
+          />
         ) : null}
       </View>
       {presentation === 'manuscript' ? null : isSystem ? (
@@ -341,7 +367,7 @@ export function UserMessage({
           style={styles.avatar}
         />
       ) : external ? (
-        <View style={[styles.avatar, styles.avatarFallback]} accessible accessibilityLabel={`외부 연동 ${externalTitle}`}>
+        <View style={[styles.avatar, styles.avatarFallback]} accessible accessibilityLabel={translate('app-chat:message.externalSource', { title: externalTitle })}>
           {webhook ? <MaterialCommunityIcons name="webhook" size={t.iconSize.messageSender} color={t.colors.textMuted} />
             : <Ionicons name="link-outline" size={t.iconSize.messageSender} color={t.colors.textMuted} />}
         </View>
@@ -410,6 +436,16 @@ function makeStyles(t: DesignTokens) {
     manuscriptBubble: {
       flexShrink: 1,
       alignSelf: 'flex-end',
+    },
+    manuscriptHighlightRing: {
+      position: 'absolute',
+      top: -t.spacing.sm,
+      bottom: -t.spacing.sm,
+      left: -t.spacing.sm,
+      right: -t.spacing.sm,
+      borderWidth: 2,
+      borderColor: t.colors.warning,
+      borderRadius: t.radius.root,
     },
     manuscriptImageBubble: {
       width: '100%',

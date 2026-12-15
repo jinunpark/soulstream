@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { retainEqualValue } from "@seosoyoung/soul-ui/lib/structural-sharing";
 import type { ModelPresetAvailability } from "@seosoyoung/soul-ui/lib/model-preset-availability";
 
 import { fetchNodeModelPresets } from "@seosoyoung/soul-ui/shared/model-presets";
-import { MODEL_PRESET_FETCH_ERROR } from "./model-presets";
+import { useTranslation } from "react-i18next";
+import { modelPresetFetchError } from "./model-presets";
 
 const MODEL_PRESET_FETCH_TIMEOUT_MS = 10_000;
 
@@ -16,11 +18,14 @@ export function useNodeModelPresetCatalog(
   nodeId: string,
   onError?: (message: string) => void,
 ): NodeModelPresetCatalog {
+  const { t } = useTranslation();
   const [catalog, setCatalog] = useState<NodeModelPresetCatalog>({
     status: "idle",
     nodeId: "",
     presets: [],
   });
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
@@ -36,15 +41,18 @@ export function useNodeModelPresetCatalog(
       () => controller.abort(),
       MODEL_PRESET_FETCH_TIMEOUT_MS,
     );
-    setCatalog({ status: "loading", nodeId, presets: [] });
-    void fetchNodeModelPresets(nodeId, globalThis.fetch, controller.signal)
+    setCatalog(current => current.nodeId === nodeId && current.status === "ready" ? current : { status: "loading", nodeId, presets: [] });
+    void fetchNodeModelPresets(nodeId, t, globalThis.fetch, controller.signal)
       .then((presets) => {
-        if (active) setCatalog({ status: "ready", nodeId, presets });
+        if (active) {
+          const next = retainEqualValue(catalogRef.current, { status: "ready", nodeId, presets } as NodeModelPresetCatalog);
+          if (next !== catalogRef.current) setCatalog(next);
+        }
       })
       .catch(() => {
         if (!active) return;
         setCatalog({ status: "error", nodeId, presets: [] });
-        onErrorRef.current?.(MODEL_PRESET_FETCH_ERROR);
+        onErrorRef.current?.(modelPresetFetchError(t));
       })
       .finally(() => {
         window.clearTimeout(timeoutId);
@@ -55,7 +63,7 @@ export function useNodeModelPresetCatalog(
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [nodeId]);
+  }, [nodeId,t]);
 
   return catalog;
 }

@@ -9,6 +9,7 @@ import {
   attachmentReadRouteAuthRequirements,
   type AttachmentReadRouteOptions,
 } from "./attachment_read_routes.js";
+import { parseSingleRange } from "./attachment_read_http.js";
 import {
   normalizeAttachmentLegacyPath,
 } from "./attachment_read_service.js";
@@ -85,20 +86,6 @@ export type AttachmentLegacyUploadInput = {
   contentBase64: string;
 };
 
-export type AttachmentUploadResult = {
-  path: unknown;
-  filename: unknown;
-  size: unknown;
-  content_type: unknown;
-  [key: string]: unknown;
-};
-
-export type AttachmentDeleteResult = {
-  cleaned?: unknown;
-  files_removed?: unknown;
-  [key: string]: unknown;
-};
-
 export type AttachmentDownloadResult = {
   content_b64: unknown;
   filename: unknown;
@@ -167,12 +154,14 @@ export function registerAttachmentRoutes(
 
   app.post<{ Params: UploadParams }>("/api/attachments/sessions", async (request, reply) => {
     const form = parseMultipartForm(request);
-    if (!form.ok) return validationError(reply, form);
+    if (!form.ok) return reply.code(form.statusCode ?? 400).send({ detail: form.message, code: "invalid_upload" });
 
     const file = form.value.file;
     if (file.content.length > MAX_ATTACHMENT_SIZE_BYTES) {
       return reply.code(400).send({
         detail: `파일이 너무 큽니다 (${Math.floor(file.content.length / 1024 / 1024)}MB > 100MB)`,
+        code: "file_too_large",
+        params: { limit: MAX_ATTACHMENT_SIZE_BYTES / 1024 ** 2 },
       });
     }
     if (Buffer.isBuffer(request.body) && request.body.length - file.content.length > MULTIPART_OVERHEAD_LIMIT_BYTES) {
@@ -199,22 +188,22 @@ export function registerAttachmentRoutes(
     }
 
     const nodeId = requiredQueryString(request, "nodeId");
-    if (!nodeId.ok) return validationError(reply, nodeId);
+    if (!nodeId.ok) return reply.code(nodeId.statusCode ?? 400).send({ detail: nodeId.message, code: "invalid_upload" });
     const node = await resolveNode(options.provider, nodeId.value);
-    if (!node.ok) return attachmentError(reply, node.error);
+    if (!node.ok) return legacyUploadRouteError(reply, node.error);
 
     const sessionId = form.value.fields.get("session_id");
     if (sessionId === undefined || sessionId === "") {
-      return reply.code(400).send({ detail: "session_id is required" });
+      return reply.code(400).send({ detail: "session_id is required", code: "invalid_upload" });
     }
     const accessEmail = accessEmailFromCallerInfo(form.value.fields.get("caller_info") ?? null);
     const access = await ensureSessionAccess(options, request, sessionId, accessEmail);
-    if (!access.ok) return attachmentError(reply, access.error);
+    if (!access.ok) return legacyUploadRouteError(reply, access.error);
 
     try {
       const result = await uploadWithFallback(options, node.value, sessionId, file);
       const projected = projectUploadResult(result);
-      if (!projected.ok) return attachmentError(reply, projected.error);
+      if (!projected.ok) return legacyUploadRouteError(reply, projected.error);
       return reply.code(201).send(projected.value);
     } catch (error) {
       return uploadError(reply, error);
@@ -299,11 +288,24 @@ export function registerAttachmentRoutes(
       const result = await options.transport.downloadAttachment(node.value, path.value);
       const projected = projectDownloadResult(result);
       if (!projected.ok) return attachmentError(reply, projected.error);
+      const { content, filename, contentType } = projected.value;
+      const range = request.method === "GET" && typeof request.headers.range === "string"
+        ? parseSingleRange(request.headers.range, content.length)
+        : undefined;
+      if (range === null) {
+        return reply.code(416).header("Content-Range", `bytes */${content.length}`)
+          .send({ detail: "Requested range is not satisfiable" });
+      }
+      if (range) {
+        reply.code(206)
+          .header("Content-Range", `bytes ${range.start}-${range.end}/${content.length}`)
+          .header("Accept-Ranges", "bytes");
+      }
       return reply
-        .header("Content-Disposition", contentDispositionHeader(projected.value.filename))
+        .header("Content-Disposition", contentDispositionHeader(filename))
         .header("Cache-Control", "private, max-age=3600")
-        .type(projected.value.contentType)
-        .send(projected.value.content);
+        .type(contentType)
+        .send(range ? content.subarray(range.start, range.end + 1) : content);
     } catch (error) {
       return downloadError(reply, error);
     }
@@ -509,10 +511,18 @@ function invalidBase64Error(reason: string): { ok: false; error: AttachmentRoute
 }
 
 function uploadError(reply: FastifyReply, error: unknown): FastifyReply {
-  return mappedTransportError(reply, error, {
-    timeout: "Node attachment upload timed out",
-    failure: "Node attachment upload failed",
-  });
+  if (error instanceof AttachmentRouteError) return legacyUploadRouteError(reply, error);
+  if (error instanceof AttachmentTransportConnectionError) {
+    return reply.code(503).send({ detail: `Node temporarily unavailable: ${error.message}`, code: "cache_unavailable" });
+  }
+  if (error instanceof AttachmentTransportTimeoutError) {
+    return reply.code(504).send({ detail: `Node attachment upload timed out: ${error.message}`, code: "cache_timeout" });
+  }
+  return reply.code(502).send({ detail: `Node attachment upload failed: ${errorMessage(error)}`, code: "cache_failed" });
+}
+
+function legacyUploadRouteError(reply: FastifyReply, error: AttachmentRouteError): FastifyReply {
+  return reply.code(error.statusCode).send({ detail: error.message, code: error.code });
 }
 
 function deleteError(reply: FastifyReply, error: unknown): FastifyReply {

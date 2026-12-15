@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 import { ANTHROPIC_USAGE_URL } from "@soulstream/wire-schema/claude-oauth";
 import type { ClaudeAuthCommandHandler } from "./claude_auth.js";
-import { collectAntigravityUsage, type AntigravityUsageConfig } from "./antigravity_usage.js";
+import { AntigravityUsageChildren, collectAntigravityUsage, type AntigravityUsageConfig } from "./antigravity_usage.js";
 import {
   collectOpencodeGoUsage,
   OPENCODE_GO_USAGE_URL,
@@ -23,6 +23,9 @@ import type { ClaudeAccountService } from "../claude_accounts/service.js";
 import type { ModelCatalog } from "../model_catalog.js";
 import type { ModelPreset } from "@soulstream/model-catalog";
 import { isRecord } from "@soulstream/wire-schema/json-record";
+import {
+  claudeWeeklyScopedIdentity, modelIdentityMatches, normalizeModelIdentity,
+} from "@soulstream/wire-schema/claude-account-usage";
 import { rememberProviderUsageObservation } from "./provider_usage_observation.js";
 import {
   PROVIDER_USAGE_REQUEST_TIMEOUT_MS,
@@ -63,13 +66,15 @@ export interface ProviderUsageCommandHandler {
 }
 
 export interface ProviderUsageServiceConfig {
-  enabledBackends?: readonly ("claude" | "codex" | "antigravity" | "opencode")[];
+  enabledBackends?: readonly ("claude" | "codex" | "antigravity")[];
   antigravity?: AntigravityUsageConfig;
   opencodeGo?: OpencodeGoUsageConfig;
   claudeAuth?: ClaudeAuthCommandHandler;
   claudeAccounts?: Pick<ClaudeAccountService, "getAccountListWithBestProjection">;
   modelCatalog?: Pick<ModelCatalog, "list">;
   homeDir?: string;
+  /** Codex's own folder (auth.json, sessions). Defaults to `<homeDir>/.codex`. */
+  codexHome?: string;
   fetchImpl?: typeof fetch;
   logger?: ProviderUsageLogger;
   requestTimeoutMs?: number;
@@ -77,9 +82,13 @@ export interface ProviderUsageServiceConfig {
   codexPrimaryRequestTimeoutMs?: number;
   codexRecoveryRequestTimeoutMs?: number;
   codexRuntimeLimitsImpl?: (
-    homeDir: string,
+    codexHome: string,
     metrics: CodexRuntimeScanMetrics,
   ) => ProviderLimits;
+}
+
+export function codexHomeDir(env: NodeJS.ProcessEnv): string {
+  return env.CODEX_HOME?.trim() || join(homedir(), ".codex");
 }
 
 // wham is the only currently viable headless endpoint. The challenged routes
@@ -134,7 +143,8 @@ function isRefreshableCodexAuthError(error: unknown): boolean {
 
 export class ProviderUsageService implements ProviderUsageCommandHandler {
   private antigravitySucceeded = false;
-  private readonly homeDir: string;
+  private readonly antigravityChildren = new AntigravityUsageChildren();
+  private readonly codexHome: string;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
   private readonly slowRequestThresholdMs: number;
@@ -142,12 +152,12 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
   private readonly codexRecoveryRequestTimeoutMs: number;
   private readonly codexMinimumAttemptBudgetMs: number;
   private readonly codexRuntimeLimitsImpl: (
-    homeDir: string,
+    codexHome: string,
     metrics: CodexRuntimeScanMetrics,
   ) => ProviderLimits;
 
   constructor(private readonly config: ProviderUsageServiceConfig = {}) {
-    this.homeDir = config.homeDir ?? homedir();
+    this.codexHome = config.codexHome ?? join(config.homeDir ?? homedir(), ".codex");
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch;
     this.requestTimeoutMs = config.requestTimeoutMs ?? PROVIDER_USAGE_REQUEST_TIMEOUT_MS;
     this.slowRequestThresholdMs =
@@ -161,6 +171,11 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
       Math.max(1, Math.floor(this.requestTimeoutMs / 10)),
     );
     this.codexRuntimeLimitsImpl = config.codexRuntimeLimitsImpl ?? codexRuntimeLimits;
+  }
+
+  /** 서버 종료 때 진행 중인 agy 사용량 조회 자식을 거둔다. */
+  async shutdown(): Promise<void> {
+    await this.antigravityChildren.shutdown();
   }
 
   async fetchUsage(
@@ -230,10 +245,10 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
       if (provider === "antigravity") {
         if (limits.status === "auto") this.antigravitySucceeded = true;
         else if (limits.status === "error" && !this.antigravitySucceeded) {
-          limits = emptyLimits("not_configured");
+          limits = { ...emptyLimits("not_configured"), unavailable: limits.unavailable };
         }
       }
-      if ((provider === "claude" || provider === "codex" || provider === "antigravity") && limits.status !== "error") {
+      if ((provider === "claude" || provider === "codex" || provider === "antigravity") && (limits.status !== "error" || limits.unavailable)) {
         rememberProviderUsageObservation(provider, limits);
       }
       providerUsageSummary(
@@ -289,7 +304,7 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
       case "codex":
         return this.fetchCodexLimits(signal, deadlineAtMs, attempts);
       case "antigravity":
-        return collectAntigravityUsage(this.config.antigravity, signal);
+        return collectAntigravityUsage(this.config.antigravity && { ...this.config.antigravity, children: this.antigravityChildren }, signal);
       case "opencode_go":
         return collectOpencodeGoUsage(
           { ...this.config.opencodeGo, fetchImpl: this.config.fetchImpl ?? this.config.opencodeGo?.fetchImpl },
@@ -367,7 +382,7 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
     deadlineAtMs: number,
     attempts: ProviderUsageAttempt[],
   ): Promise<ProviderLimits> {
-    const auth = readJson(join(this.homeDir, ".codex", "auth.json"));
+    const auth = readJson(join(this.codexHome, "auth.json"));
     if (!isRecord(auth)) {
       this.logCodexFallback("oauth_not_configured", false);
       return this.readCodexRuntimeLimits(attempts);
@@ -420,6 +435,9 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
     if (timedOut) {
       throw signal.reason
         ?? new DOMException("Codex provider usage budget exhausted", "TimeoutError");
+    }
+    if (isRefreshableCodexAuthError(lastError)) {
+      return { ...emptyLimits("error", stringifyError(lastError)), unavailable: true };
     }
     const fallback = this.readCodexRuntimeLimits(attempts);
     if (fallback.status !== "not_configured") {
@@ -565,7 +583,7 @@ export class ProviderUsageService implements ProviderUsageCommandHandler {
     const startedAtMs = Date.now();
     let result = "error";
     try {
-      const limits = this.codexRuntimeLimitsImpl(this.homeDir, metrics);
+      const limits = this.codexRuntimeLimitsImpl(this.codexHome, metrics);
       result = limits.status;
       return limits;
     } finally {
@@ -637,7 +655,7 @@ export function claudeLimitsFromUsageResponse(
         quotas.push(
           quotaEntry(
             claudeQuotaId(key),
-            claudeQuotaLabel(key, entry, modelPresets),
+            claudeQuotaLabel(key, entry),
             {
             usedPercent: clampPercent((used / limit) * 100),
             used,
@@ -659,7 +677,7 @@ export function claudeLimitsFromUsageResponse(
 
     const quota = quotaEntry(
       claudeQuotaId(key),
-      claudeQuotaLabel(key, entry, modelPresets),
+      claudeQuotaLabel(key, entry),
       {
       usedPercent: used,
       resetAt: entry.resets_at,
@@ -682,25 +700,18 @@ export function claudeLimitsFromUsageResponse(
   if (Array.isArray(payload.limits)) {
     for (const entry of payload.limits) {
       if (!isRecord(entry) || entry.kind !== "weekly_scoped") continue;
-      const scope = isRecord(entry.scope) ? entry.scope : null;
-      const modelScope = scope && isRecord(scope.model) ? scope.model : null;
-      const modelId = modelScope ? optionalString(modelScope.id) : null;
-      const modelLabel = modelScope
-        ? optionalString(modelScope.display_name) ?? modelId
-        : null;
-      if (!modelLabel) continue;
+      const identity = claudeWeeklyScopedIdentity(entry);
+      if (!identity) continue;
       const usedPercent = floatPercent(firstPresent(entry.percent, entry.utilization));
       if (usedPercent === null) continue;
-      const quotaId = `claude:weekly_scoped:${encodeURIComponent(
-        (modelId ?? modelLabel).toLowerCase(),
-      )}`;
+      const quotaId = `claude:weekly_scoped:${identity.key}`;
       if (quotas.some((quota) => quota.id === quotaId)) continue;
       quotas.push(
-        quotaEntry(quotaId, modelLabel, {
+        quotaEntry(quotaId, identity.label, {
           usedPercent,
           resetAt: firstPresent(entry.resets_at, entry.reset_at),
           window: "7d",
-          model: modelLabel,
+          model: identity.label,
           source,
         }),
       );
@@ -799,10 +810,10 @@ export function codexLimitsFromUsageResponse(
 }
 
 function codexRuntimeLimits(
-  homeDir: string,
+  codexHome: string,
   metrics: CodexRuntimeScanMetrics,
 ): ProviderLimits {
-  const sessionsDir = join(homeDir, ".codex", "sessions");
+  const sessionsDir = join(codexHome, "sessions");
   const files = findFiles(
     sessionsDir,
     (path) => path.endsWith(".jsonl") && path.includes("rollout-"),
@@ -830,7 +841,7 @@ function codexRuntimeLimits(
       } catch {
         continue;
       }
-      const payload = isRecord(item) && isRecord(item.payload) ? item.payload : null;
+      const payload = isRecord(item) ? firstRecord(item.payload) : null;
       if (!payload || payload.type !== "token_count" || !isRecord(payload.rate_limits)) {
         continue;
       }
@@ -846,8 +857,8 @@ function codexRuntimeLimits(
 
       const quotas: ProviderQuota[] = [];
       for (const [fallbackId, window] of [
-        ["primary", isRecord(payload.rate_limits.primary) ? payload.rate_limits.primary : null],
-        ["secondary", isRecord(payload.rate_limits.secondary) ? payload.rate_limits.secondary : null],
+        ["primary", firstRecord(payload.rate_limits.primary)],
+        ["secondary", firstRecord(payload.rate_limits.secondary)],
       ] as const) {
         const minutes = intValue(window?.window_minutes);
         const identity = codexWindowIdentity(minutes, fallbackId);
@@ -946,7 +957,6 @@ function applyCodexWindowSummary(
 function claudeQuotaLabel(
   key: string,
   entry: Record<string, unknown>,
-  modelPresets: ModelPreset[],
 ): string {
   const labels: Record<string, string> = {
     five_hour: "5시간",
@@ -962,9 +972,8 @@ function claudeQuotaLabel(
 
   const modelKey = key.slice("seven_day_".length);
   const dynamicLabel = optionalString(entry.display_name);
-  const catalogLabel = findClaudePresetLabel(modelKey, modelPresets);
   const lastPart = modelKey.split("_").at(-1) ?? "";
-  const modelLabel = dynamicLabel ?? catalogLabel ?? (lastPart.charAt(0).toUpperCase() + lastPart.slice(1));
+  const modelLabel = dynamicLabel ?? (lastPart.charAt(0).toUpperCase() + lastPart.slice(1));
   return modelLabel ? `7일 (${modelLabel})` : key;
 }
 
@@ -1004,18 +1013,6 @@ function claudeQuotaSortKey(quota: ProviderQuota): string {
   return `99:${quota.id}`;
 }
 
-function findClaudePresetLabel(
-  modelKey: string,
-  modelPresets: ModelPreset[],
-): string | null {
-  const preset = findClaudePreset(modelKey, modelPresets);
-  if (!preset) return null;
-  const providerPrefix = "Claude - ";
-  return preset.label.startsWith(providerPrefix)
-    ? preset.label.slice(providerPrefix.length)
-    : preset.label;
-}
-
 function findClaudePresetUsageModel(
   modelKey: string,
   modelPresets: ModelPreset[],
@@ -1028,24 +1025,12 @@ function findClaudePreset(
   modelKey: string,
   modelPresets: ModelPreset[],
 ): ModelPreset | undefined {
-  const normalizedKey = normalizeClaudeUsageModel(modelKey);
+  const normalizedKey = normalizeModelIdentity(modelKey);
   return modelPresets.find((preset) => {
     if (preset.backend !== "claude" || preset.env?.ANTHROPIC_API_KEY) return false;
     const candidate = preset.usage_model_id ?? preset.model;
-    return modelIdentityMatches(normalizeClaudeUsageModel(candidate), normalizedKey);
+    return modelIdentityMatches(normalizeModelIdentity(candidate), normalizedKey);
   });
-}
-
-function normalizeClaudeUsageModel(value: string): string {
-  return value
-    .toLocaleLowerCase()
-    .replace(/\[[^\]]+\]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
-function modelIdentityMatches(left: string, right: string): boolean {
-  return left === right || left.startsWith(`${right}-`) || right.startsWith(`${left}-`);
 }
 
 function quotaEntry(

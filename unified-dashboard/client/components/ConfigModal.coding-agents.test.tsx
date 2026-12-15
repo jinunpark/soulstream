@@ -1,10 +1,10 @@
 /** @vitest-environment jsdom */
 
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+enableReactAct();
 
 const auth = vi.hoisted(() => ({ isAdmin: true }));
 
@@ -28,6 +28,7 @@ vi.mock("../hooks/useConfigSettings", () => ({
   useConfigSettings: () => ({ categories: [], formData: {}, loading: false, saving: false, error: null, result: null, changedKeys: [], hasChanges: false, updateField: vi.fn(), save: vi.fn() }),
 }));
 vi.mock("./CodingAgentsTab", () => ({ CodingAgentsTab: () => <div data-testid="coding-agents-stub" /> }));
+vi.mock("./GitReposTab", () => ({ GitReposTab: () => <div data-testid="git-repos-stub" /> }));
 vi.mock("./PersistentSessionsTab", () => ({
   PersistentSessionsTab: (props: { initialPersistentSessionId?: string | null; onSessionSaved?: unknown }) => (
     <div data-testid="persistent-stub" data-session={props.initialPersistentSessionId ?? ""} data-has-saved={String(typeof props.onSessionSaved === "function")} />
@@ -35,15 +36,14 @@ vi.mock("./PersistentSessionsTab", () => ({
 }));
 
 import { ConfigModal } from "./ConfigModal";
+import { createDomView, enableReactAct } from "../tests/dom_test_helpers";
 
 let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
   auth.isAdmin = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
+  ({ container: host, root } = createDomView());
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
 });
 afterEach(async () => {
@@ -59,20 +59,33 @@ const render = async (props: Partial<React.ComponentProps<typeof ConfigModal>> =
 };
 
 describe("ConfigModal coding agents tab", () => {
-  it("shows the tab to administrators in the work-and-execution group and opens its body", async () => {
+  it("shows the tab to administrators in the nodes-and-connections group and opens its body", async () => {
     await render();
-    expect(navLabels()).toContain("코딩 에이전트");
-    const group = [...document.body.querySelectorAll('[data-testid="config-category-nav"] section')].find((section) => section.querySelector("h3")?.textContent === "작업과 실행")!;
-    expect([...group.querySelectorAll("button")].map((button) => button.textContent)).toContain("코딩 에이전트");
-    await act(async () => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="config-category-nav"] button')].find((button) => button.textContent === "코딩 에이전트")!.click());
+    expect(navLabels()).toContain("AI 연결과 사용량");
+    const group = [...document.body.querySelectorAll('[data-testid="config-category-nav"] section')].find((section) => section.querySelector("h3")?.textContent === "노드와 연결")!;
+    expect([...group.querySelectorAll("button")].map((button) => button.textContent)).toContain("AI 연결과 사용량");
+    await act(async () => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="config-category-nav"] button')].find((button) => button.textContent === "AI 연결과 사용량")!.click());
     expect(document.body.querySelector('[data-testid="coding-agents-stub"]')).not.toBeNull();
-    expect(document.body.textContent).toContain("노드마다 Claude, Codex, Antigravity 로그인을 연결합니다.");
+    expect(document.body.textContent).toContain("노드마다 코딩 에이전트 로그인을 연결합니다.");
+  });
+
+  it("puts the Git and repositories tab right after coding agents for administrators only", async () => {
+    await render();
+    const labels = navLabels();
+    expect(labels[labels.indexOf("AI 연결과 사용량") + 1]).toBe("Git과 저장소");
+    await act(async () => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="config-category-nav"] button')].find((button) => button.textContent === "Git과 저장소")!.click());
+    expect(document.body.querySelector('[data-testid="git-repos-stub"]')).not.toBeNull();
+    expect(document.body.textContent).toContain("노드마다 Git 사용자, SSH 키, 저장소를 설정합니다.");
+    auth.isAdmin = false;
+    await render({ initialTab: "git_repos" });
+    expect(navLabels()).not.toContain("Git과 저장소");
+    expect(document.body.querySelector('[data-testid="git-repos-stub"]')).toBeNull();
   });
 
   it("hides the tab from non-administrators and renders nothing for it even if asked to open it", async () => {
     auth.isAdmin = false;
     await render();
-    expect(navLabels()).not.toContain("코딩 에이전트");
+    expect(navLabels()).not.toContain("AI 연결과 사용량");
     await render({ initialTab: "coding_agents" });
     expect(document.body.querySelector('[data-testid="coding-agents-stub"]')).toBeNull();
   });

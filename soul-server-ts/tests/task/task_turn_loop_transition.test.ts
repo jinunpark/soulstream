@@ -7,11 +7,9 @@ import type {
 } from "../../src/engine/protocol.js";
 import { createInProcessTaskRunnerRuntime } from
   "../../src/runner/task_runner_runtime.js";
-import type { Task } from "../../src/task/task_models.js";
-import {
-  isOpenAiAgentsApprovalPending,
-  resolveTurnLoopTransition,
-} from "../../src/task/task_turn_loop_transition.js";
+import type { ClaudeRuntimeTaskState, Task } from "../../src/task/task_models.js";
+import { resolveTurnLoopTransition } from "../../src/task/task_turn_loop_transition.js";
+import { makeTaskFixture } from "../helpers/task_fixture.js";
 
 const codexAgent: AgentProfile = {
   id: "codex-default",
@@ -20,25 +18,8 @@ const codexAgent: AgentProfile = {
   workspace_dir: "/tmp/codex-default",
 };
 
-const agentsAgent: AgentProfile = {
-  id: "agent-openai",
-  name: "Agents",
-  backend: "openai-agents",
-  workspace_dir: "/tmp/agents",
-};
-
 function makeTask(overrides: Partial<Task> = {}): Task {
-  return {
-    agentSessionId: "sess-1",
-    prompt: "hi",
-    status: "running",
-    profileId: codexAgent.id,
-    createdAt: new Date(),
-    lastEventId: 0,
-    lastReadEventId: 0,
-    interventionQueue: [],
-    ...overrides,
-  };
+  return makeTaskFixture({ profileId: codexAgent.id, ...overrides });
 }
 
 describe("Task turn loop transition", () => {
@@ -48,26 +29,11 @@ describe("Task turn loop transition", () => {
       interventionQueue: [{ text: "do not consume", user: "u" }],
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision).toEqual({ kind: "stop" });
     expect(task.interventionQueue).toHaveLength(1);
     expect(task.status).toBe("interrupted");
-  });
-
-  it("OpenAI Agents pending approval pauses before consuming queued interventions", () => {
-    const task = makeTask({
-      agentsRunState: "state-v1",
-      agentsPendingApprovalId: "approval-1",
-      interventionQueue: [{ text: "wait", user: "u" }],
-    });
-
-    const decision = resolveTurnLoopTransition(task, agentsAgent);
-
-    expect(decision).toEqual({ kind: "awaiting_approval" });
-    expect(task.interventionQueue).toHaveLength(1);
-    expect(task.status).toBe("running");
-    expect(isOpenAiAgentsApprovalPending(task)).toBe(true);
   });
 
   it("foreground pending Claude runtime work pauses completion before consuming queued interventions", () => {
@@ -86,7 +52,7 @@ describe("Task turn loop transition", () => {
       interventionQueue: [{ text: "later", user: "u" }],
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision).toEqual({ kind: "awaiting_runtime" });
     expect(task.interventionQueue).toHaveLength(1);
@@ -122,7 +88,7 @@ describe("Task turn loop transition", () => {
       },
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision).toEqual({ kind: "stop" });
     expect(task.status).toBe("completed");
@@ -145,7 +111,7 @@ describe("Task turn loop transition", () => {
       interventionQueue: [{ text: "continue while background runs", user: "u" }],
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision.kind).toBe("continue");
     if (decision.kind !== "continue") throw new Error("expected continue decision");
@@ -154,74 +120,30 @@ describe("Task turn loop transition", () => {
     expect(task.status).toBe("running");
   });
 
-  it("background-only Claude runtime work does not block normal completion", () => {
-    const task = makeTask({
+  it.each<[string, Omit<ClaudeRuntimeTaskState, "updatedAt">?]>([
+    [
+      "background-only Claude runtime work does not block normal completion",
+      { taskId: "task-bg-1", status: "running", isBackgrounded: true },
+    ],
+    [
+      "idle Claude runtime with lingering unmarked task allows normal completion",
+      { taskId: "task-bg-unmarked", status: "running" },
+    ],
+    [
+      "idle Claude runtime with terminal tasks allows normal completion",
+      { taskId: "task-bg-1", status: "completed" },
+    ],
+    ["running task with empty queue marks the task completed and stops"],
+  ])("%s", (_name, claudeTask) => {
+    const task = makeTask(claudeTask && {
       claudeRuntime: {
         sessionState: "idle",
         updatedAt: Date.now(),
-        tasks: {
-          "task-bg-1": {
-            taskId: "task-bg-1",
-            status: "running",
-            updatedAt: Date.now(),
-            isBackgrounded: true,
-          },
-        },
+        tasks: { [claudeTask.taskId]: { ...claudeTask, updatedAt: Date.now() } },
       },
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
-
-    expect(decision).toEqual({ kind: "stop" });
-    expect(task.status).toBe("completed");
-  });
-
-  it("idle Claude runtime with lingering unmarked task allows normal completion", () => {
-    const task = makeTask({
-      claudeRuntime: {
-        sessionState: "idle",
-        updatedAt: Date.now(),
-        tasks: {
-          "task-bg-unmarked": {
-            taskId: "task-bg-unmarked",
-            status: "running",
-            updatedAt: Date.now(),
-          },
-        },
-      },
-    });
-
-    const decision = resolveTurnLoopTransition(task, codexAgent);
-
-    expect(decision).toEqual({ kind: "stop" });
-    expect(task.status).toBe("completed");
-  });
-
-  it("idle Claude runtime with terminal tasks allows normal completion", () => {
-    const task = makeTask({
-      claudeRuntime: {
-        sessionState: "idle",
-        updatedAt: Date.now(),
-        tasks: {
-          "task-bg-1": {
-            taskId: "task-bg-1",
-            status: "completed",
-            updatedAt: Date.now(),
-          },
-        },
-      },
-    });
-
-    const decision = resolveTurnLoopTransition(task, codexAgent);
-
-    expect(decision).toEqual({ kind: "stop" });
-    expect(task.status).toBe("completed");
-  });
-
-  it("running task with empty queue marks the task completed and stops", () => {
-    const task = makeTask();
-
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision).toEqual({ kind: "stop" });
     expect(task.status).toBe("completed");
@@ -240,7 +162,7 @@ describe("Task turn loop transition", () => {
       ],
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision.kind).toBe("continue");
     if (decision.kind !== "continue") throw new Error("expected continue decision");
@@ -272,7 +194,7 @@ describe("Task turn loop transition", () => {
       ],
     });
 
-    const decision = resolveTurnLoopTransition(task, codexAgent);
+    const decision = resolveTurnLoopTransition(task);
 
     expect(decision.kind).toBe("continue");
     if (decision.kind !== "continue") throw new Error("expected continue decision");

@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -17,14 +16,13 @@ import {
   TaskInterventionRoute,
 } from "../../src/task/task_intervention_route.js";
 import type { InterventionMessage, Task } from "../../src/task/task_models.js";
+import { decidePostgresTests } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import {
   createFullSchemaPostgresHarness,
-  hasFullSchemaPostgresBackend,
   type FullSchemaPostgresHarness,
 } from "./full_schema_postgres_harness.js";
 
-const describePostgres =
-  hasFullSchemaPostgresBackend || hasDockerBinary() ? describe : describe.skip;
+const describePostgres = decidePostgresTests().backendAvailable ? describe : describe.skip;
 
 describePostgres("Claude background delivery receipt PostgreSQL integration", () => {
   let harness: FullSchemaPostgresHarness;
@@ -39,8 +37,8 @@ describePostgres("Claude background delivery receipt PostgreSQL integration", ()
     await harness.sql`DELETE FROM claude_background_tasks`;
     await harness.sql`DELETE FROM sessions`;
     await harness.sql`
-      INSERT INTO sessions (session_id, node_id, session_type, status, agent_id)
-      VALUES ('caller-session', 'node-test', 'claude', 'completed', 'worker')
+      INSERT INTO sessions (created_by_user_id, session_id, node_id, session_type, status, agent_id)
+      VALUES (creation_owner(NULL, NULL), 'caller-session', 'node-test', 'claude', 'completed', 'worker')
     `;
   });
 
@@ -304,8 +302,4 @@ function makeRoute(
       },
     },
   });
-}
-
-function hasDockerBinary(): boolean {
-  return spawnSync("docker", ["--version"], { stdio: "ignore" }).status === 0;
 }

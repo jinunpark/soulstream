@@ -36,7 +36,7 @@ const DECLARED_ENV = {
  * No credentials, no agent runtime paths, no Codex arg0 shims.
  */
 const CLEAN_BUILD_AMBIENT: NodeJS.ProcessEnv = {
-  HOME: "/home/eias",
+  HOME: "/home/user",
   PATH: "/usr/local/bin:/usr/bin:/bin",
   NODE_ENV: "production",
 };
@@ -46,11 +46,11 @@ const CLEAN_BUILD_AMBIENT: NodeJS.ProcessEnv = {
  * Haniel injects credentials and paths that the deployment document never declares.
  */
 const LIVE_SERVICE_AMBIENT: NodeJS.ProcessEnv = {
-  HOME: "/home/eias",
-  PATH: "/home/eias/.codex/tmp/arg0/codex-arg0yoEWax:/home/eias/.npm-global/bin:/usr/bin:/bin",
+  HOME: "/home/user",
+  PATH: "/home/user/.codex/tmp/arg0/codex-arg0yoEWax:/home/user/.npm-global/bin:/usr/bin:/bin",
   PATHEXT: ".COM;.EXE",
-  APPDATA: "C:/Users/eias/AppData/Roaming",
-  USERPROFILE: "C:/Users/eias",
+  APPDATA: "C:/Users/user/AppData/Roaming",
+  USERPROFILE: "C:/Users/user",
   SOUL_RUNNER_OWNER: "123:linux-proc-456",
   JWT_SECRET: "runtime-injected",
   GOOGLE_CLIENT_ID: "runtime-injected-client",
@@ -72,6 +72,9 @@ function startupSideIdentity(
 }
 
 describe("deployment env identity", () => {
+  it("ignores the retired dashboard GOOGLE_CLIENT_ID", () => {
+    expect(startupSideIdentity({ ...DECLARED_ENV }, { GOOGLE_CLIENT_ID: "retired" })).toBe(startupSideIdentity({ ...DECLARED_ENV }, {}));
+  });
   it("ignores the retired disabled external ingress line at build and startup", () => {
     const declared = { ...DECLARED_ENV, MCP_EXTERNAL_INGRESS_ENABLED: "false" };
     expect(parseEnv(declared)).toEqual(parseEnv(DECLARED_ENV));
@@ -99,7 +102,7 @@ describe("deployment env identity", () => {
   it("ignores ambient machine state that changes on every boot", () => {
     const rebooted = startupSideIdentity({ ...DECLARED_ENV }, {
       ...LIVE_SERVICE_AMBIENT,
-      PATH: "/home/eias/.codex/tmp/arg0/codex-arg0PVWtdS:/usr/bin",
+      PATH: "/home/user/.codex/tmp/arg0/codex-arg0PVWtdS:/usr/bin",
       HOME: "/home/someone-else",
       APPDATA: "D:/Other/AppData",
       USERPROFILE: "D:/Other",
@@ -286,12 +289,15 @@ describe("release manifest startup verification", () => {
     );
 
     const drifted = { ...DECLARED_ENV, PORT: "4305" };
-    await expect(loadAndVerifyReleaseManifest({
+    const startup = loadAndVerifyReleaseManifest({
       manifestPath: join(root, "release-manifest.json"),
       hostBundleDirectory: root,
       runnerArtifactDirectory: runnerRoot,
       env: parseEnv({ ...LIVE_SERVICE_AMBIENT, ...drifted }),
       declaredEnv: drifted,
-    })).rejects.toThrow(/release manifest mismatch: deployment_env_identity/);
+    });
+    await expect(startup).rejects.toThrow(/release manifest mismatch: deployment_env_identity/);
+    // A first-time user who wrote the env file after building has to be told how to recover.
+    await expect(startup).rejects.toThrow(/pnpm --dir soul-server-ts build/);
   });
 });

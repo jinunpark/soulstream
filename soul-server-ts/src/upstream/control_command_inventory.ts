@@ -12,8 +12,9 @@ export type ControlCommandFamily =
   | "workspace"
   | "auth/provider-usage"
   | "reflection"
-  | "agent-config"
-  | "mcp-config";
+  | "node-git"
+  | "mcp-config"
+  | "context-preview";
 
 export type ControlCommandPolicy =
   | "health"
@@ -30,8 +31,6 @@ export type ControlCommandInventoryEntry = {
 export const CONTROL_COMMAND_INVENTORY = [
   entry("health_check", "health", "health"),
   entry("create_session", "session", "durable_mutation"),
-  entry("create_card_orchestration_decision", "session", "durable_mutation"),
-  entry("prepare_card_orchestration_decision", "session", "bounded_result"),
   entry("interrupt_session", "session", "durable_mutation"),
   entry("delete_session", "session", "durable_mutation"),
   entry("acknowledge_session_review", "session", "durable_mutation"),
@@ -83,15 +82,19 @@ export const CONTROL_COMMAND_INVENTORY = [
   entry("agent_login_submit_code", "auth/provider-usage", "bounded_result"),
   entry("agent_login_cancel", "auth/provider-usage", "bounded_result"),
   entry("claude_central_pool_sync", "auth/provider-usage", "bounded_result"),
+  entry("model_preset_secrets_sync", "auth/provider-usage", "bounded_result"),
   entry("mcp_central_sync", "mcp-config", "bounded_result"),
   entry("test_mcp_server", "mcp-config", "bounded_result"),
   entry("preview_agent_mcp", "mcp-config", "bounded_result"),
+  entry("preview_agent_context", "context-preview", "bounded_result"),
   entry("provider_usage_get", "auth/provider-usage", "bounded_result"),
   entry("reflect_brief", "reflection", "bounded_result"),
-  entry("plan_agent_profile_update", "agent-config", "bounded_result"),
-  entry("apply_agent_profile_update", "agent-config", "durable_mutation"),
-  entry("list_agents_config_snapshots", "agent-config", "bounded_result"),
-  entry("rollback_agents_config", "agent-config", "durable_mutation"),
+  entry("node_git_status", "node-git", "bounded_result"),
+  entry("node_git_identity_set", "node-git", "bounded_result"),
+  entry("node_git_ssh_key_create", "node-git", "bounded_result"),
+  entry("node_git_ssh_check", "node-git", "bounded_result"),
+  entry("node_git_clone_start", "node-git", "bounded_result"),
+  entry("node_git_clone_status", "node-git", "bounded_result"),
 ] as const satisfies readonly ControlCommandInventoryEntry[];
 
 const INVENTORY_BY_TYPE = new Map<string, ControlCommandInventoryEntry>(
@@ -115,17 +118,23 @@ export function boundedResultTimeoutMs(commandType: string, fallbackMs: number):
     case "mcp_central_sync": return 10_000;
     case "test_mcp_server": return 14_500;
     case "preview_agent_mcp": return 5_000;
+    case "preview_agent_context": return 9_000;
     case "workspace_snapshot": return 5_000;
+    case "node_git_status": return 10_000;
+    case "node_git_identity_set": return 5_000;
+    case "node_git_ssh_key_create": return 10_000;
+    case "node_git_ssh_check": return 20_000;
+    case "node_git_clone_start":
+    case "node_git_clone_status": return 5_000;
     case "workspace_file_read":
     case "workspace_file_diff": return 30_000;
     case "provider_usage_get":
       // The provider has 45s; respond before orch's 46s command timeout.
       return 45_500;
-    case "prepare_card_orchestration_decision":
     case "claude_auth_get_usage":
     case "claude_auth_get_profile":
-      // Claude authentication retains its 14s usage budget; profile and
-      // orchestration decision retain the existing control timeout.
+      // Claude authentication retains its 14s usage budget; profile retains
+      // the existing control timeout.
       return 14_500;
     case "list_runner_inventory":
       // The first inventory after a soul-server restart waits for the runner

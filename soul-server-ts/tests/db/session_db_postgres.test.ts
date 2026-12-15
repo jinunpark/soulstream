@@ -47,6 +47,7 @@ describePostgres("SessionDB PostgreSQL integration", () => {
   beforeAll(async () => {
     harness = await createHarness();
     await applyCurrentSchema(harness.sql);
+    await harness.sql`INSERT INTO users (email, is_admin) VALUES ('harness-owner@example.test', TRUE)`;
     db = new SessionDB();
     configureTestSessionDataHost(db, harness.sql);
     db.configureSessionPageBindingHost(
@@ -72,12 +73,12 @@ describePostgres("SessionDB PostgreSQL integration", () => {
     const tiedUpdatedAt = new Date("2026-06-14T01:00:00Z");
     const oldUpdatedAt = new Date("2026-06-13T01:00:00Z");
     await harness!.sql`
-      INSERT INTO sessions (session_id, updated_at, session_type, status)
+      INSERT INTO sessions (created_by_user_id, session_id, updated_at, session_type, status)
       VALUES
-        ('sess-a', ${tiedUpdatedAt}, 'claude', 'completed'),
-        ('sess-c', ${tiedUpdatedAt}, 'claude', 'completed'),
-        ('sess-b', ${tiedUpdatedAt}, 'claude', 'completed'),
-        ('sess-old', ${oldUpdatedAt}, 'claude', 'completed')
+        (creation_owner(NULL, NULL), 'sess-a', ${tiedUpdatedAt}, 'claude', 'completed'),
+        (creation_owner(NULL, NULL), 'sess-c', ${tiedUpdatedAt}, 'claude', 'completed'),
+        (creation_owner(NULL, NULL), 'sess-b', ${tiedUpdatedAt}, 'claude', 'completed'),
+        (creation_owner(NULL, NULL), 'sess-old', ${oldUpdatedAt}, 'claude', 'completed')
     `;
 
     await applyCurrentSchema(harness!.sql);
@@ -96,8 +97,8 @@ describePostgres("SessionDB PostgreSQL integration", () => {
 
   it("persists one idempotent page-binding intent and advances its replay steps", async () => {
     await harness!.sql`
-      INSERT INTO sessions (session_id, node_id, updated_at, session_type, status)
-      VALUES ('sess-binding', 'node-1', NOW(), 'claude', 'running')
+      INSERT INTO sessions (created_by_user_id, session_id, node_id, updated_at, session_type, status)
+      VALUES (creation_owner(NULL, NULL), 'sess-binding', 'node-1', NOW(), 'claude', 'running')
     `;
     const repository = db.sessionPageBindings();
     const input = {
@@ -107,20 +108,18 @@ describePostgres("SessionDB PostgreSQL integration", () => {
       targetBlockId: null,
       targetExpectedVersion: null,
       initialPageState: "pending" as const,
-      dailyDate: "2026-07-13",
       sessionType: "claude",
       legacyFolderId: null,
     };
     const first = await repository.enqueue(input);
-    const duplicate = await repository.enqueue({ ...input, dailyDate: "2026-07-14" });
-    expect(first.daily_date).toBe("2026-07-13");
+    const duplicate = await repository.enqueue(input);
     expect(first.page_state).toBe("pending");
-    expect(duplicate.daily_date).toBe("2026-07-13");
+    expect(duplicate.session_id).toBe(first.session_id);
     expect(await repository.listDue("node-1")).toHaveLength(1);
 
     await harness!.sql`
-      INSERT INTO sessions (session_id, node_id, updated_at, session_type, status)
-      VALUES ('sess-excluded', 'node-1', NOW(), 'claude', 'running')
+      INSERT INTO sessions (created_by_user_id, session_id, node_id, updated_at, session_type, status)
+      VALUES (creation_owner(NULL, NULL), 'sess-excluded', 'node-1', NOW(), 'claude', 'running')
     `;
     const excluded = await repository.enqueue({
       ...input,
@@ -149,8 +148,8 @@ describePostgres("SessionDB PostgreSQL integration", () => {
 
   it("enforces exactly one primary session_ref across pages", async () => {
     await harness!.sql`
-      INSERT INTO sessions (session_id, updated_at, session_type, status)
-      VALUES ('sess-primary', NOW(), 'claude', 'running')
+      INSERT INTO sessions (created_by_user_id, session_id, updated_at, session_type, status)
+      VALUES (creation_owner(NULL, NULL), 'sess-primary', NOW(), 'claude', 'running')
     `;
     await harness!.sql`
       INSERT INTO pages (id, title) VALUES ('page-a', 'Page A'), ('page-b', 'Page B');
@@ -251,8 +250,8 @@ describePostgres("SessionDB PostgreSQL integration", () => {
 
   it("binds a worktree atomically and rejects a competing terminal resume", async () => {
     await harness!.sql`
-      INSERT INTO sessions (session_id, node_id, session_type, status)
-      VALUES ('owner-session', 'node-worktree', 'claude', 'completed')
+      INSERT INTO sessions (created_by_user_id, session_id, node_id, session_type, status)
+      VALUES (creation_owner(NULL, NULL), 'owner-session', 'node-worktree', 'claude', 'completed')
     `;
     const registered = await worktrees.register({
       actorSessionId: "owner-session",
@@ -410,7 +409,6 @@ describePostgres("SessionDB PostgreSQL integration", () => {
       targetBlockId: "block-target",
       targetExpectedVersion: 7,
       initialPageState: "pending",
-      dailyDate: "2026-07-13",
       sessionType: "claude",
       legacyFolderId: null,
     });

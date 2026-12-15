@@ -1,9 +1,4 @@
-import { toolResult } from "./typecheck-helpers.js";
-import { unusedClusterDependencies } from "../../../orch-server-ts/tests/mcp-cluster-unused-fixture.js";
-import { readFile } from "node:fs/promises";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { workerSessionFixture } from "../../../orch-server-ts/tests/mcp-cluster-unused-fixture.js";
 import Fastify from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { CardControlPlaneService } from "../../../orch-server-ts/src/cards/card_control_plane_service.js";
@@ -16,11 +11,12 @@ import { sessionTools } from "@soulstream/mcp-contract";
 import { SessionDB } from "../../src/db/session_db.js";
 import { FolderHostClient } from "../../src/folder/folder_host_client.js";
 import { registerOrchestratorTools } from "../../src/mcp/orchestrator_tools.js";
-import { withMcpRequestContext, type McpRequestContext } from "../../src/mcp/request_context.js";
+import type { McpRequestContext } from "../../src/mcp/request_context.js";
+import { callThroughMcpClient, createResultSerializer } from "../helpers/mcp_roundtrip_cases.js";
 import type { McpRuntime } from "../../src/mcp/runtime.js";
 import { createInventoryMcpServer } from "../../src/mcp/tool_access.js";
 import { registerCardTools } from "../../src/mcp/tools/card_tools.js";
-import { createLiveDashboardAccessProvider, serviceTokenAccessWithoutEmail } from "../../../orch-server-ts/src/runtime/live_dashboard_access_provider.js";
+import { createLiveDashboardAccessProvider } from "../../../orch-server-ts/src/runtime/live_dashboard_access_provider.js";
 
 const context: McpRequestContext = { callerSessionId: "header-session" };
 const status = { card_id: "card-1", expected_version: 1, idempotency_key: "status-key" };
@@ -42,11 +38,11 @@ const cases: readonly [string, string, Record<string, unknown>, McpRequestContex
     expected_version: 1, idempotency_key: "handoff-key", reason: "successor takes over" }],
   ["brief success", "update_card_brief", { card_id: "card-1", brief: "경과" }],
   ["report success", "add_card_report", { card_id: "card-1", title: "보고", format: "html", body: "<p>증거</p>" }],
-  ["comment default spoken", "add_card_comment", { card_id: "card-1", text: "사용자 발언" }],
+  ["comment default reply", "add_card_comment", { card_id: "card-1", text: "에이전트 답변" }],
   ["comment reply", "add_card_comment", { card_id: "card-1", text: "에이전트 답변", mode: "reply" }],
   ["status success", "set_card_status", { ...status, status: "running" }],
   ["work success", "start_card_work", status],
-  ["review success", "request_card_review", { card_id: "card-1" }],
+  ["review success", "request_card_review", { card_id: "card-1", report: "결과 보고" }],
   ["question options", "ask_card_question", { card_id: "card-1", text: "판단?", options: ["진행", "중단"] }],
   ["question no options", "ask_card_question", { card_id: "card-1", text: "판단?" }, context, true],
   ["move success", "move_card", { card_id: "card-1", folder_id: "cards-b", after_card_id: null }],
@@ -69,8 +65,6 @@ describe("card orchestrator MCP roundtrip", () => {
   beforeAll(async () => {
     h = await createPagePostgresHarness();
     await prepareCardWorkSchema(h);
-    await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
-    await h.sql.unsafe(await readFile(new URL("../../../packages/db-schema/sql/migrations/113_card_orchestration.sql", import.meta.url), "utf8"));
     const cards = new CardControlPlaneService(createFolderContentSqlAdapter(h.liveSql), { appendEventTx: appendCardEventTx }, {
       emitFolderUpdated: async () => {}, emitCardUpdated: async () => {},
     });
@@ -84,8 +78,8 @@ describe("card orchestrator MCP roundtrip", () => {
     // The folder host route is where the worker's number lookup lands; sessions back get_session_summary.
     registerFolderControlPlaneHostRoute(app, { nodeCredentials: null, authBearerToken: options.authBearerToken,
       serviceProvider: async () => ({}) as never, cardServiceProvider: async () => cards });
-    registerMcpHostRoutes(app, { ...unusedClusterDependencies, board: undefined as never, nodeCredentials: null, authBearerToken: options.authBearerToken,
-      cards: { ...options, resolveAccess: serviceTokenAccessWithoutEmail }, folders: {
+    registerMcpHostRoutes(app, { ...workerSessionFixture("test-node"), board: undefined as never, nodeCredentials: null, authBearerToken: options.authBearerToken,
+      cards: { ...options, resolveAccess: () => ({ restricted: false, allowedFolderIds: [] }) }, folders: {
       nodeCredentials: null, authBearerToken: options.authBearerToken, serviceProvider: async () => { throw new Error("unused folder host"); },
     }, sessions: { repositoryProvider: async () => ({
       sessionReads: { getSession: async (id: string) => (await h.sql`SELECT * FROM sessions WHERE session_id=${id}`)[0] ?? null },
@@ -108,9 +102,9 @@ describe("card orchestrator MCP roundtrip", () => {
     await h.sql`ALTER SEQUENCE cards_number_seq RESTART WITH 1`;
     await h.sql`INSERT INTO folders(id,name) VALUES ('cards-a','A'),('cards-b','B'),('claude','System')`;
     await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,model_preset,status,execution_registration_id,execution_command_id)
-      VALUES ('header-session','test-node','roselin','sol','running','registration','command'),
+      VALUES ('header-session','test-node','agent-q','sol','running','registration','command'),
       ('argument-session','test-node',NULL,NULL,'running',NULL,NULL),
-      ('successor-session','test-node','roselin','sol','running','successor-registration','successor-command')`;
+      ('successor-session','test-node','agent-q','sol','running','successor-registration','successor-command')`;
     await h.sql`INSERT INTO cards(id,folder_id,position_key,title,request,assignee_kind,assignee_session_id,status,completed_at)
       VALUES ('card-1','cards-a','a0','기존 카드','원문','session','header-session','todo',NULL),
       ('card-done','cards-a','a1','완료 카드','완료 원문','session','argument-session','done','2026-10-01T00:00:00Z')`;
@@ -120,28 +114,23 @@ describe("card orchestrator MCP roundtrip", () => {
     await h.sql`UPDATE sessions SET card_id='card-1' WHERE session_id='header-session'`;
   }
   async function call(name: string, input: object, requestContext: McpRequestContext) {
-    const server = new McpServer({ name: "parity", version: "1" });
     // Through the worker's real proxy, so every full-ID case below also proves they are unchanged by it.
-    const guarded = createInventoryMcpServer(server, runtime);
-    registerCardTools(guarded, runtime);
-    registerOrchestratorTools(guarded, runtime, [sessionTools.get_session_summary]);
-    const client = new Client({ name: "parity-client", version: "1" });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    try {
-      await server.connect(serverTransport); await client.connect(clientTransport);
-      return toolResult(await withMcpRequestContext(requestContext, () => client.callTool({ name, arguments: input as Record<string, unknown> })));
-    } finally { await client.close(); await server.close(); }
+    return callThroughMcpClient(server => {
+      const guarded = createInventoryMcpServer(server, runtime);
+      registerCardTools(guarded, runtime);
+      registerOrchestratorTools(guarded, runtime, [sessionTools.get_session_summary]);
+    }, requestContext, name, input as Record<string, unknown>);
   }
   it.each(cases)("preserves %s", async (_label, name, input, requestContext = context, fails = false) => {
     await seed(); const next = await call(name, input, requestContext);
     expect(next.isError === true).toBe(fails);
-    expect(serializeResult(name, next)).toMatchSnapshot();
+    expect(serialize(name, next)).toMatchSnapshot();
     if (_label === "get success") {
       const changeToken = next.structuredContent?.changeToken;
       expect(typeof changeToken).toBe("string");
       expect(changeToken).not.toBe("");
     }
-    if (_label === "create success") expect((await h.sql`SELECT * FROM cards WHERE title='새 카드'`)[0]).toMatchObject({ assignee_kind: "agent", assignee_agent_id: "roselin", node_id: "test-node", model_preset: "sol" });
+    if (_label === "create success") expect((await h.sql`SELECT * FROM cards WHERE title='새 카드'`)[0]).toMatchObject({ assignee_kind: "agent", assignee_agent_id: "agent-q", node_id: "test-node", model_preset: "sol" });
     if (_label === "create duplicate assignee") expect(JSON.stringify(next)).toContain("card-1");
     if (name === "ask_card_question" && !fails) expect(next.structuredContent).toHaveProperty("guidance", "질문이 등록되었다. 이 턴을 끝내고 답을 기다린다.");
   });
@@ -160,13 +149,13 @@ describe("card orchestrator MCP roundtrip", () => {
     expect(added.isError).not.toBe(true);
     expect(added.structuredContent).toMatchObject({card:{id:"card-1",number:1,version:4,status:"todo"},
       item:{id:2,title:"안내 문구 확인",state:"todo"}});
-    const comment=await call("add_card_comment",{card_id:"card-1",text:"안내 문구를 고쳐 주세요",mode:"spoken",item_id:2},context);
+    const comment=await call("add_card_comment",{card_id:"card-1",text:"안내 문구를 확인했습니다",item_id:2},context);
     expect(comment.isError).not.toBe(true);
-    expect(comment.structuredContent).toMatchObject({id:expect.any(String),itemId:2,kind:"spoken",authorKind:"user"});
+    expect(comment.structuredContent).toMatchObject({id:expect.any(String),itemId:2,kind:"comment",authorKind:"agent"});
     expect(comment.structuredContent).not.toHaveProperty("body");
     const now=await call("update_card_now",{card_id:"card-1",now:"수정 화면 확인을 기다립니다",turn:"user",ask:"수정 화면을 확인해 주세요"},context);
     expect(now.isError).not.toBe(true);
-    expect(now.structuredContent).toMatchObject({card:{id:"card-1",number:1,version:6,status:"todo"}});
+    expect(now.structuredContent).toMatchObject({card:{id:"card-1",number:1,version:5,status:"todo"}});
     const note=await call("add_card_note",{card_id:"card-1",text:"화면 주소와 구현 기록"},context);
     expect(note.isError).not.toBe(true);
     expect(note.structuredContent).toMatchObject({id:expect.any(String),createdAt:expect.any(String)});
@@ -174,15 +163,15 @@ describe("card orchestrator MCP roundtrip", () => {
     const notes=await call("list_card_notes",{card_id:"card-1",limit:20},context);
     expect(notes.isError).not.toBe(true);
     expect(notes.structuredContent).toMatchObject({notes:[{id:note.structuredContent?.id,kind:"note",body:"화면 주소와 구현 기록"}],nextCursor:null});
-    const review=await call("request_card_review",{card_id:"card-1",ask:"가입과 수정 화면을 확인해 주세요"},context);
+    const review=await call("request_card_review",{card_id:"card-1",ask:"가입과 수정 화면을 확인해 주세요",report:"화면을 확인했습니다"},context);
     expect(review.isError).not.toBe(true);
     const detail=await call("get_card",{card_id:"card-1",include:["comments","reports","notes","now_history"]},context);
     expect(detail.isError).not.toBe(true);
     expect(detail.structuredContent).toMatchObject({
-      card:{items:[{id:1,display:"reported"},{id:2,display:"fix",fixOpen:1}],now:{text:"수정 화면 확인을 기다립니다",turn:"user"}},
+      card:{items:[{id:1,display:"reported"},{id:2,display:"todo",fixOpen:0}],now:{text:"",turn:"user"}},
       sections:{
         comments:{items:expect.arrayContaining([
-          expect.objectContaining({id:"seed-comment"}),expect.objectContaining({itemId:2,body:"안내 문구를 고쳐 주세요"}),
+          expect.objectContaining({id:"seed-comment"}),expect.objectContaining({itemId:2,body:"안내 문구를 확인했습니다"}),
         ]),nextCursor:null,truncated:false},
         reports:{items:[expect.objectContaining({title:"기존 보고"})],nextCursor:null,truncated:false},
         notes:{items:[expect.objectContaining({kind:"note",body:"화면 주소와 구현 기록"})],nextCursor:null,truncated:false},
@@ -310,24 +299,7 @@ const randomIdPaths: Record<string, readonly string[]> = {
   ask_card_question: ["operation.id", "operation.idempotencyKey"],
   move_card: ["operation.id", "operation.idempotencyKey"],
 };
-function mask(tool: string, value: unknown, path: string[] = []): unknown {
-  if (randomIdPaths[tool]?.includes(path.join("."))) return "<random-id>";
-  if (Array.isArray(value)) return value.map((child, index) => mask(tool, child, [...path, String(index)]));
-  if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, child]) => [key,
-    /_at$|At$/.test(key) && child !== null ? "<time>" : mask(tool, child, [...path, key]) ]));
-}
-function serializeResult(tool: string, result: unknown): string {
-  const value = result as { content: { type: string; text?: string }[]; structuredContent?: unknown; isError?: boolean };
-  return JSON.stringify({ ...value, content: value.content.map(item => {
-    // A message-less 404 is the raw compact HTTP body. Compare error text verbatim, including whitespace.
-    if (item.type !== "text" || value.isError) return item;
-    let parsed: unknown;
-    try { parsed = JSON.parse(item.text!); } catch { return item; }
-    expect(item.text).toBe(JSON.stringify(parsed, null, 2));
-    return { ...item, text: JSON.stringify(mask(tool, parsed), null, 2) };
-  }), ...(value.structuredContent === undefined ? {} : { structuredContent: mask(tool, value.structuredContent) }) }, null, 2);
-}
+const { mask, serialize } = createResultSerializer(randomIdPaths);
 describe("card result masking", () => {
   it("masks only listed random fields and timestamps", () => {
     expect(mask("set_card_status", { operation: { id: "random", createdAt: "now" }, card: { id: "card-1" } }))
@@ -335,3 +307,4 @@ describe("card result masking", () => {
     expect(mask("get_card", { id: "seed", completed_at: null })).toEqual({ id: "seed", completed_at: null });
   });
 });
+

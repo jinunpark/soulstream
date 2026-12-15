@@ -1,8 +1,9 @@
-import { REPORT_TIMELINE_STATUS_LABEL, type ReportTimelineRowLine } from "../../../packages/wire-schema/src/persistent_report";
-import { useInternalLinkClick, type ReportTimelineAlignmentInset } from "@seosoyoung/soul-ui";
+import { useTranslation } from "react-i18next";
+import { cardNowText } from "@seosoyoung/soul-ui/cards/card-now-text";
+import { reportTimelineStatusLabel, type ReportTimelineRowLine } from "../../../packages/wire-schema/src/persistent_report";
+import { StatusChip, useInternalLinkClick, type ReportTimelineAlignmentInset } from "@seosoyoung/soul-ui";
 import { useCardStore } from "@seosoyoung/soul-ui/cards/card-store";
 import type { CardRow } from "@seosoyoung/soul-ui/cards/card-types";
-import { StatusChip } from "./StatusChip";
 
 function isQuestionRow(line: ReportTimelineRowLine): boolean {
   return line.question_id !== undefined || line.status === "question"
@@ -15,11 +16,11 @@ function isCardStatusRow(line: ReportTimelineRowLine): boolean {
 }
 
 /** 기록된 줄 대신 지금 카드 행의 상태·제목·상황을 보여 준다. */
-function liveRow(line: ReportTimelineRowLine, card: CardRow): ReportTimelineRowLine {
+function liveRow(line: ReportTimelineRowLine, card: CardRow, t: ReturnType<typeof useTranslation>["t"]): ReportTimelineRowLine {
   const status = card.status === "blocked" && card.blockedKind === "question" ? "question" : card.status;
   const detail = card.status === "done" || card.status === "cancelled" || card.status === "on_hold"
     ? ""
-    : ((card.now?.turn === "user" && card.now.ask ? card.now.ask : card.now?.text) || card.blockedDetail || line.detail);
+    : ((card.now?.turn === "user" && card.now.ask ? card.now.ask : card.now && cardNowText(card.now, t)) || card.blockedDetail || line.detail);
   return { ...line, status, title: card.title || line.title, detail };
 }
 
@@ -30,16 +31,17 @@ export function ReportTimelineRow({
   line: ReportTimelineRowLine;
   alignmentInset: ReportTimelineAlignmentInset;
 }) {
+  const { t } = useTranslation();
   const internalLinkClick = useInternalLinkClick();
   const liveCard = useCardStore((state) => (line.card_id ? state.byId[line.card_id] : undefined));
-  const shown = liveCard !== undefined && isCardStatusRow(line) ? liveRow(line, liveCard) : line;
+  const shown = liveCard !== undefined && isCardStatusRow(line) ? liveRow(line, liveCard, t) : line;
   const content = <span
     className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap"
     data-slot="report-timeline-content"
   >
     <StatusChip
       className="shrink-0"
-      label={REPORT_TIMELINE_STATUS_LABEL[shown.status]}
+      label={reportTimelineStatusLabel(shown.status, t)}
       {...(shown.status === "report" ? {} : { tone: shown.status })}
     />
     {shown.card_number !== null ? <span className="shrink-0 text-xs text-muted-foreground">#{shown.card_number}</span> : null}

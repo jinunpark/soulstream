@@ -1,4 +1,6 @@
+import type { ReactElement } from 'react';
 import type { SessionEvent, Session } from '../../api/types';
+import { useTranslation } from 'react-i18next';
 import { UserMessage, extractAttachments } from './UserMessage';
 import { AssistantMessage } from './AssistantMessage';
 import { ChatUiMessage } from '../chat-ui/ChatUiMessage';
@@ -12,7 +14,9 @@ import { extractUserText } from './eventActions';
 import { removeGeneratedAttachmentPathNotes } from '../../lib/attachment-message-match';
 import { getMessageAttachmentSignals, useMessageAttachments } from '../../hooks/useMessageAttachments';
 import { MessageAttachments } from '../MessageAttachments';
-import { AttachmentReadContextProvider } from '../../navigation/ContentLinkContexts';
+import { AttachmentReadContextProvider, LinkSessionProvider } from '../../navigation/ContentLinkContexts';
+import { noticeInput } from '../../../../packages/wire-schema/src/conversation_visibility';
+import { NoticeInputLine, useNoticeInputLines } from './NoticeInputLine';
 
 export type ChatMessageSession = Pick<Session,
   'agentSessionId' | 'nodeId' | 'agentName' | 'agentPortraitUrl' | 'displayName' | 'userName' | 'userPortraitUrl'>;
@@ -31,11 +35,15 @@ interface Props {
   onRestoreFailedDelivery?: (text: string) => void;
   presentation?: 'default' | 'manuscript';
   narration?: boolean;
+  /** 검색 도착으로 사용자 말풍선의 일치 단어를 강조할 검색어. */
+  highlightQuery?: string;
+  /** 검색 도착 지점의 말풍선에 호박색 고리를 두른다. */
+  highlighted?: boolean;
 }
 
 export function EventRenderer(props: Props) {
   return <AttachmentReadContextProvider context={{ type: 'session', id: props.sessionId }}>
-    <EventMessage {...props} />
+    <LinkSessionProvider sessionId={props.sessionId}><EventMessage {...props} /></LinkSessionProvider>
   </AttachmentReadContextProvider>;
 }
 
@@ -51,7 +59,11 @@ function EventMessage({
   onRestoreFailedDelivery,
   presentation = 'default',
   narration = false,
+  highlightQuery,
+  highlighted = false,
 }: Props) {
+  const { t: translate } = useTranslation();
+  const noticeInputLines = useNoticeInputLines();
   const pending = event as PendingOptimisticEvent;
   const pendingActions = pending.pendingStatus === 'failed'
     ? {
@@ -76,7 +88,7 @@ function EventMessage({
         const retryable = !signals.hasSignal || attachmentPaths.length > 0;
         return {
           pendingStatus: 'failed' as const,
-          failureReason: '전달을 확인하지 못했습니다',
+          failureReason: translate('app-chat:message.deliveryUnconfirmed'),
           onRetry: retryable && onRetryFailedDelivery && (text.length > 0 || attachmentPaths.length > 0)
             ? () => onRetryFailedDelivery({ text, attachmentPaths })
             : undefined,
@@ -93,9 +105,15 @@ function EventMessage({
       : {};
   const pendingStatus = pending.pendingStatus ?? failedDelivery?.pendingStatus;
   const failureReason = pending.failureReason ?? failedDelivery?.failureReason;
+  const asInputRow = (message: ReactElement) => {
+    const notice = noticeInputLines
+      ? noticeInput(event.data.caller_info, extractUserText(event), event.data.context)
+      : null;
+    return notice ? <NoticeInputLine notice={notice} presentation={presentation}>{message}</NoticeInputLine> : message;
+  };
   switch (event.type) {
     case 'user_message':
-      return (
+      return asInputRow(
         <UserMessage
           event={event}
           presentation={presentation}
@@ -107,13 +125,15 @@ function EventMessage({
           {...failureActions}
           selectionModel={selectionModel}
           onSelectionDone={onSelectionDone}
+          highlightQuery={highlightQuery}
+          highlighted={highlighted}
         />
       );
     // intervention은 mid-session 사용자 발화. 일반 user_message와 시각적으로 구분하기 위해
     // 주황 버블 variant로 표시 (빌드 15 사용자 요청).
     // 서버가 보내는 SSE 타입은 'intervention_sent' (빌드 18: 빌드 17까지 'intervention'으로 잘못 매칭).
     case 'intervention_sent':
-      return (
+      return asInputRow(
         <UserMessage
           event={event}
           presentation={presentation}
@@ -125,6 +145,8 @@ function EventMessage({
           {...failureActions}
           selectionModel={selectionModel}
           onSelectionDone={onSelectionDone}
+          highlightQuery={highlightQuery}
+          highlighted={highlighted}
         />
       );
     case 'assistant_message':
@@ -132,7 +154,7 @@ function EventMessage({
         return <OutputAttachmentMessage event={event} sessionId={sessionId} presentation={presentation} session={session} />;
       }
       return <ChatUiMessage event={event} sessionId={sessionId} presentation={presentation} narration={narration} session={session}
-        selectionModel={selectionModel} onSelectionDone={onSelectionDone} />;
+        selectionModel={selectionModel} onSelectionDone={onSelectionDone} highlighted={highlighted} />;
     case 'text_delta':
       return (
         <AssistantMessage
@@ -224,7 +246,6 @@ function EventMessage({
     // 오류·시스템 공지 같은 의미 있는 시스템 이벤트는 유지.
     case 'system':
     case 'realtime_status':
-    case 'guardrail_tripwire':
     case 'error':
       return <SystemEvent event={event} {...(presentation === 'manuscript' ? { presentation } : {})} />;
     // history_sync는 SSE 연결 직후 baseline 메타 이벤트일 뿐 사용자 메시지가 아니다.

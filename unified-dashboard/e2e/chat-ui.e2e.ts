@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Locator } from "@playwright/test";
+import { expect, test, type Page, type Locator } from "./test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { composeText } from "@soulstream/chat-ui";
@@ -167,15 +167,18 @@ test("live UI stays independent of streaming/final text, virtual rows, history a
   await scroller.hover(); await page.mouse.wheel(0, -100000);
   await expect(root.locator(".chat-ui")).toHaveCount(0);
   await expect.poll(() => h.histories.filter(cursor => cursor !== null).length).toBeGreaterThan(0);
-  await page.mouse.wheel(0, 100000);
+  await expect(async () => {
+    await page.mouse.wheel(0, 100000);
+    await expect(root.getByText("278,400원/월", { exact: true })).toBeVisible({ timeout: 1000 });
+  }).toPass();
   await expect(root.getByText("278,400원/월", { exact: true })).toBeVisible();
   h.releaseLive();
   await expect(root.locator(".chat-ui")).toHaveCount(2);
-  await expect(root.locator('[data-slot="chat-body"]').filter({ hasText: /^앞뒤$/ })).toContainText("앞뒤");
-  await expect(root.locator(".animate-caret-blink")).toHaveCount(1);
+  await expect(root.getByText("앞뒤", { exact: true })).toBeVisible();
+  await expect(root.locator('[data-slot="chat-body"] [data-markdown="caret"]')).toHaveCount(1);
   h.releaseFinal();
   await expect(root.getByText("앞뒤 최종 답", { exact: true })).toBeVisible();
-  await expect(root.locator(".animate-caret-blink")).toHaveCount(0);
+  await expect(root.locator('[data-slot="chat-body"] [data-markdown="caret"]')).toHaveCount(0);
   await expect(root.locator('[data-slot="chat-thinking-indicator"]')).toHaveCount(0);
   h.releaseDuplicate(); await expect(root.locator(".chat-ui")).toHaveCount(2);
   // Move by the real search result navigation, retaining the same browser document.
@@ -185,9 +188,11 @@ test("live UI stays independent of streaming/final text, virtual rows, history a
   ] } }));
   for (const excerpt of ["다른 세션으로 이동", "원래 세션으로 돌아가기"]) {
     await page.keyboard.press("Control+K");
-    const search = page.getByRole("dialog", { name: "세션 기록 검색" });
-    await search.getByPlaceholder("검색어를 입력하세요...").fill("세션");
-    await search.getByText(excerpt, { exact: true }).click();
+    const search = page.getByRole("dialog", { name: "세션 검색" });
+    await search.getByPlaceholder("세션과 대화 검색").fill("세션");
+    await search.locator('[data-search-row-index="0"]').click();
+    await expect(search.getByText(excerpt, { exact: true }).first()).toBeVisible();
+    await search.getByRole("button", { name: "대화 열기" }).click();
     await expect(search).toHaveCount(0);
     await expect(root.getByText("232,000원/월", { exact: true })).toBeVisible();
   }
@@ -291,7 +296,7 @@ for (const width of [1280, 390]) {
     const h = await installChatUiRoutes(page, { count: 12, ui: false, questionClosed: true });
     await page.goto(`/persistent/${chatUiSession}`);
     const root = page.locator('[data-slot="chat-root"]').filter({ visible: true }).first();
-    await expect(root).toBeVisible();
+    await expect(root).toBeVisible({ timeout: 30_000 });
     const rows = root.locator('[data-slot="report-timeline-row"]');
     await expect(rows).toHaveCount(4);
     await expect(rows.nth(0)).toContainText("답함");

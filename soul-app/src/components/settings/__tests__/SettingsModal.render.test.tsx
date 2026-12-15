@@ -5,7 +5,6 @@ import { useTokens } from '../../../theme';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 let mockDimensions = { width: 390, height: 844, scale: 1, fontScale: 1 };
 jest.mock('react-native/Libraries/Utilities/useWindowDimensions', () => ({ __esModule: true, default: () => mockDimensions }));
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 jest.mock('../../../api/client', () => ({ createApiClient: jest.fn() }));
 import { SettingsSurface } from '../SettingsSurface';
 import { SettingsModal } from '../SettingsModal';
@@ -24,7 +23,7 @@ test('iPad page sheet bounds sibling sidebar/detail beneath its header', () => {
   const screen = render(<SettingsModal visible onClose={jest.fn()}/>);
   expect(screen.UNSAFE_getByType(Modal).props.presentationStyle).toBe('pageSheet');
   expect(screen.getByTestId('settings-sidebar-scroll')).toBeTruthy();
-  expect(screen.getByText('관리와 문제 해결')).toBeTruthy();
+  expect(screen.getByText('기록과 관리')).toBeTruthy();
   expect(screen.getByTestId('settings-detail-display')).toBeTruthy();
   expect(screen.getAllByTestId('settings-modal-header')).toHaveLength(1);
   expect(screen.getByTestId('settings-safe-area').props.edges).toEqual({
@@ -34,12 +33,15 @@ test('iPad page sheet bounds sibling sidebar/detail beneath its header', () => {
     left: 'off',
   });
   expect(screen.getByTestId('settings-modal-safe-area').props.edges).toEqual({
-    top: 'additive',
+    top: 'off',
     right: 'additive',
     bottom: 'off',
     left: 'additive',
   });
-  expect(screen.getByTestId('settings-section-display').findAllByType(Text).some(text => text.props.children === '화면과 배경')).toBe(false);
+  for (const column of ['settings-header-sidebar-cell', 'settings-header-detail-cell']) {
+    expect(screen.getByTestId(column).props.edges).toEqual({ top: 'additive', right: 'off', bottom: 'off', left: 'off' });
+  }
+  expect(screen.getByTestId('settings-section-display').findAllByType(Text).some(text => text.props.children === '화면과 읽기')).toBe(false);
   for (const surface of screen.UNSAFE_getAllByType(SettingsSurface)) expect(surface.props.flattened).toBe(true);
   expect(screen.UNSAFE_getByType(Modal).props.supportedOrientations).toEqual(['portrait', 'portrait-upside-down', 'landscape-left', 'landscape-right']);
 });
@@ -148,4 +150,28 @@ test('변경 버리기 보조 단추는 link 글자를 쓴다', async () => {
   expect(await screen.findByLabelText('변경 버리기')).toBeTruthy();
   expect(StyleSheet.flatten(screen.getByText('변경 버리기').props.style).color)
     .toBe(tokens.colors.link);
+});
+
+test('a PAS entry opens the persistent editor and leaves where settings opens next untouched', async () => {
+  const saved = { category: 'display', jobs: { kind: 'list' }, persistent: { kind: 'list' } };
+  let memory!: ReturnType<typeof useLayoutContinuity>;
+  function Seed() {
+    const continuity = useLayoutContinuity();
+    memory = continuity;
+    React.useEffect(() => { continuity.setViewState(SETTINGS_WORKSPACE_CONTINUITY_KEY, saved); }, [continuity]);
+    return null;
+  }
+  const shell = (entry: 'pas' | 'sidebar' | null) => <LayoutContinuityProvider><Seed />
+    {entry === 'pas' ? <SettingsModal visible onClose={jest.fn()} category="persistent" initialPersistentDestination={{ kind: 'editor', sessionId: 'pas-1' }} />
+      : entry === 'sidebar' ? <SettingsModal visible onClose={jest.fn()} /> : null}
+  </LayoutContinuityProvider>;
+  const view = render(shell(null));
+  await act(async () => { view.rerender(shell('pas')); });
+  expect(view.getByTestId('settings-persistent-editor-scroll')).toBeTruthy();
+  expect(view.getByTestId('settings-modal-header')).toHaveTextContent(/영구 에이전트 세션/);
+  await act(async () => { view.rerender(shell(null)); });
+  expect(memory.getViewState(SETTINGS_WORKSPACE_CONTINUITY_KEY)).toEqual(saved);
+  await act(async () => { view.rerender(shell('sidebar')); });
+  expect(view.queryByTestId('settings-persistent-editor-scroll')).toBeNull();
+  view.unmount();
 });

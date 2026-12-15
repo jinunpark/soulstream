@@ -1,5 +1,5 @@
+import type { Translate } from "@soulstream/i18n";
 import type {
-  SSEEventAgentUpdated,
   SSEEventAssistantError,
   SSEEventAssistantMessage,
   SSEEventAwaySummary,
@@ -27,9 +27,6 @@ import type {
   SSEEventError,
   SSEEventFolderUpdated,
   SSEEventGenerationStarted,
-  SSEEventGuardrailTripwire,
-  SSEEventHandoffOccurred,
-  SSEEventHandoffRequested,
   SSEEventHistorySync,
   SSEEventInputMaterialManifest,
   SSEEventInputRequest,
@@ -80,12 +77,8 @@ export type TextDeltaEvent = SSEEventTextDelta;
 export type TextEndEvent = SSEEventTextEnd;
 export type ToolStartEvent = SSEEventToolStart;
 export type ToolResultEvent = SSEEventToolResult;
-export type AgentUpdatedEvent = SSEEventAgentUpdated;
-export type HandoffRequestedEvent = SSEEventHandoffRequested;
-export type HandoffOccurredEvent = SSEEventHandoffOccurred;
 export type ToolApprovalRequestedEvent = SSEEventToolApprovalRequested;
 export type ToolApprovalResolvedEvent = SSEEventToolApprovalResolved;
-export type GuardrailTripwireEvent = SSEEventGuardrailTripwire;
 export type ResultEvent = SSEEventResult;
 export type AwaySummaryEvent = SSEEventAwaySummary;
 export type TurnSummaryEvent = SSEEventTurnSummary;
@@ -121,13 +114,9 @@ export type TextSnapshotEvent = SSEEventTextSnapshot;
 
 export type SystemMessageEvent = SSEEventSystemMessage;
 
-export const RETRYING_ERROR_HISTORY =
-  "응답 연결이 끊겨 같은 작업에 자동 재연결이 발생했습니다.";
-
-export function formatRetryingErrorHistory(message: string): string {
-  return message
-    ? `${RETRYING_ERROR_HISTORY} ${message}`
-    : RETRYING_ERROR_HISTORY;
+export function formatRetryingErrorHistory(message: string, t: Translate): string {
+  const notice = t("shared.chat.reconnected");
+  return message ? `${notice} ${message}` : notice;
 }
 
 export interface InputRequestQuestion {
@@ -166,12 +155,8 @@ export type SoulSSEEvent =
   | TextEndEvent
   | ToolStartEvent
   | ToolResultEvent
-  | AgentUpdatedEvent
-  | HandoffRequestedEvent
-  | HandoffOccurredEvent
   | ToolApprovalRequestedEvent
   | ToolApprovalResolvedEvent
-  | GuardrailTripwireEvent
   | ResultEvent
   | SubagentStartEvent
   | SubagentStopEvent

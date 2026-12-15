@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { buildDeterministicDeliveryIdentity } from "@soulstream/wire-schema/delivery";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
@@ -15,13 +14,17 @@ import type { RecordObservedChildCompletionParams, SessionDeliveryRow } from "@s
 import { SessionDeliveryRepository } from "../src/control_plane/repositories/session_delivery_repository.js";
 import {
   appendCardEventTx,
-  prepareCardWorkSchema,
   recordWorkReceipt,
 } from "./card-work-postgres-fixture.js";
 import { createPagePostgresHarness, type PagePostgresHarness } from "./page/page_postgres_harness.js";
 import { SessionMutationRepository } from "../src/control_plane/repositories/session_mutation_repository.js";
 import { cardHandlers } from "../src/mcp/card_handlers.js";
 import { PersistentReportService } from "../src/session/persistent_report_service.js";
+import type { CardAttachmentSourceStoreDeps } from "../src/attachments/card_attachment_source_import.js";
+import { AttachmentTransportConnectionError } from "../src/attachments/attachment_transport_errors.js";
+import { createLiveAttachmentCommitRepository } from "../src/runtime/live_attachment_commit_repository.js";
+import { createLiveDbSqlResolver } from "../src/runtime/live_db_sql.js";
+import { serializeCardDetail } from "../src/cards/card_operations.js";
 
 const actor = { actorKind: "agent" as const, actorSessionId: "caller-session" };
 const createInput = (idempotencyKey: string, overrides: Partial<Extract<DispatchWorkInput, { kind: "create" }>> = {}): Extract<DispatchWorkInput, { kind: "create" }> => ({
@@ -55,9 +58,12 @@ const childCompletionObservation = (
   };
 };
 
-function createStack(options: { allowFolder?: (folderId: string) => boolean; launch?: (input: unknown) => Promise<unknown> } = {}) {
+function createStack(options: { allowFolder?: (folderId: string) => boolean; launch?: (input: unknown) => Promise<unknown>;
+  broadcast?: (cardId: string, folderId: string) => Promise<void>; attachments?: CardAttachmentSourceStoreDeps } = {}) {
   const sql = createFolderContentSqlAdapter(h.liveSql);
-  const cards = new CardControlPlaneService(sql, { appendEventTx: appendCardEventTx });
+  const cards = new CardControlPlaneService(sql, { appendEventTx: appendCardEventTx }, options.broadcast
+    ? { emitCardUpdated: options.broadcast, emitFolderUpdated: async () => {} } : undefined,
+    undefined, undefined, undefined, [], undefined, undefined, options.attachments);
   const launch = vi.fn(options.launch ?? (async () => undefined));
   const execution = new CardExecutionService({
     sql,
@@ -96,25 +102,40 @@ function createStack(options: { allowFolder?: (folderId: string) => boolean; lau
   };
 }
 
+const offlineAttachmentNode = (): CardAttachmentSourceStoreDeps => ({
+  readSource: async () => { throw new AttachmentTransportConnectionError("node offline"); },
+  commits: { putSmall: async () => { throw new Error("a materialized upload is not uploaded again"); } },
+  repository: createLiveAttachmentCommitRepository(createLiveDbSqlResolver({ sql: h.liveSql })),
+});
+
+async function callerChatUpload(assetId: string) {
+  await h.sql`INSERT INTO file_assets (
+    id, storage_key, storage_purpose, storage_endpoint, storage_bucket, owner_kind, owner_key,
+    registration_scope, source_session_id, original_name, mime_type, byte_size, upload_status
+  ) VALUES (
+    ${assetId}, ${`private/${assetId}`}, 'attachment', 'https://r2.example.test', 'private-attachments',
+    'user_email', 'owner@example.com', ${h.sql.json({ type: "session", id: "caller-session" })}::jsonb,
+    'caller-session', 'shot.png', 'image/png', 4, 'committed'
+  )`;
+  return { nodeId: "node-a", path: `incoming/caller-session/assets/${assetId}/shot.png`, name: "shot.png", mimeType: "image/png" };
+}
+
+async function dispatchThroughHandler(stack: ReturnType<typeof createStack>, args: Record<string, unknown>) {
+  let kicked: Promise<void> | undefined;
+  const kick = stack.service.kick.bind(stack.service);
+  stack.service.kick = receipt => { kicked = kick(receipt); return kicked; };
+  const response = await cardHandlers.dispatch_work({ cards: { workDispatchServiceProvider: async () => stack.service } } as any,
+    args, { principal: "internal", callerSessionId: "caller-session", nodeId: "node-a" });
+  await kicked;
+  return response;
+}
+
 let h: PagePostgresHarness;
 beforeAll(async () => {
-  h = await createPagePostgresHarness();
-  await prepareCardWorkSchema(h);
-  await h.sql.unsafe(await readFile(new URL("../../packages/db-schema/sql/migrations/116_card_execution_requests.sql", import.meta.url), "utf8"));
-  await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
-  await h.sql.unsafe(await readFile(new URL("../../packages/db-schema/sql/migrations/113_card_orchestration.sql", import.meta.url), "utf8"));
+  h = await createPagePostgresHarness({ currentSchema: true });
   await h.sql`INSERT INTO folders(id,name) VALUES ('work','작업'),('restricted','제한'),('claude','Claude'),('llm','LLM')`;
   await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,folder_id,model_preset)
     VALUES ('caller-session','node-a','agent-a','running','work','model-a')`;
-  await h.sql.unsafe(`
-    CREATE TABLE session_mutation_receipts(idempotency_key TEXT PRIMARY KEY,operation TEXT NOT NULL,session_id TEXT NOT NULL,request_hash TEXT NOT NULL,result_json JSONB NOT NULL);
-    CREATE FUNCTION session_register_with_model_preset(
-      a TEXT,b TEXT,c TEXT,d TEXT,e TEXT,f TEXT,g TEXT,h TEXT,i TIMESTAMPTZ,j TIMESTAMPTZ,k TEXT,l BOOLEAN,m BOOLEAN,n TEXT,o TEXT,p TEXT,q TEXT,r TEXT
-    ) RETURNS void LANGUAGE SQL AS $$
-      INSERT INTO sessions(session_id,node_id,agent_id,session_type,status,created_at,updated_at,caller_session_id,predecessor_session_id,model_preset,reasoning_effort)
-      VALUES(a,b,c,e,h,i,j,k,o,p,r);
-    $$;
-  `);
 }, 60000);
 afterAll(async () => h?.cleanup());
 
@@ -172,7 +193,7 @@ describe("card work dispatch transaction contracts", () => {
     expect((await h.sql`SELECT assignee_session_id,node_id,model_preset,request FROM cards WHERE id=${cardId}`)[0])
       .toEqual({assignee_session_id:request.session_id,node_id:"node-b",model_preset:"model-b",request:"보존할 요청"});
     expect((await h.sql`SELECT status,limit_resume_session_id,limit_resume_at,now FROM cards WHERE id=${cardId}`)[0])
-      .toMatchObject({status:"blocked",limit_resume_session_id:null,limit_resume_at:null,now:{text:"담당이 바뀌어 자동 재개 예약을 해제했습니다"}});
+      .toMatchObject({status:"blocked",limit_resume_session_id:null,limit_resume_at:null,now:{text:"담당이 바뀌어 자동 재개 예약을 해제했습니다", system: { code:"assignmentChanged" }}});
     expect((await h.sql`SELECT caller_session_id FROM sessions WHERE session_id=${childId}`)[0]!.caller_session_id).toBe(request.session_id);
     expect((await h.sql`SELECT caller_session_id FROM sessions WHERE session_id=${otherId}`)[0]!.caller_session_id).toBe(oldId);
     const op=(await h.sql`SELECT actor_session_id,payload_json FROM folder_operations WHERE target_id=${cardId} AND operation_type='update_card'`)[0]!;
@@ -398,6 +419,53 @@ describe("card work dispatch transaction contracts", () => {
     expect(await h.sql`SELECT delivery_id FROM session_deliveries WHERE producer_id=${receipt.operationId} AND producer_kind='card_work_error'`).toHaveLength(0);
   }, 60000);
 
+  it("keeps a dispatched attachment on the new card with its asset ref", async () => {
+    const stack = createStack({ attachments: offlineAttachmentNode() });
+    const upload = await callerChatUpload("dispatch-create-upload");
+    const response = await dispatchThroughHandler(stack,
+      { title: "첨부 접수", request: "그림을 봐 주세요", attachments: [upload], idempotency_key: "attach-create" });
+    expect(response.isError).not.toBe(true);
+    const cardId = (response.structuredContent as { card: { id: string } }).card.id;
+    expect((await h.sql`SELECT attachments,attachment_refs FROM cards WHERE id=${cardId}`)[0])
+      .toEqual({ attachments: [upload], attachment_refs: [{ attachment_id: "dispatch-create-upload" }] });
+    expect(serializeCardDetail((await stack.cards.getCard(cardId))!).card.attachmentRefs)
+      .toEqual([{ attachment_id: "dispatch-create-upload" }]);
+  }, 60000);
+
+  it("adds followup attachments to the card and delivers their asset ids to the assignee", async () => {
+    const stack = createStack({ attachments: offlineAttachmentNode() });
+    const made = await stack.cards.createCard({
+      actorKind: "user", actorSessionId: null, actorUserId: "user", folderId: "work", title: "첨부 후속", request: "요청",
+      assignee: { kind: "agent", agentId: "owner-agent" }, nodeId: "node-a", modelPreset: "model-a",
+    });
+    const cardId = made.operation.target_id;
+    const existing = { nodeId: "node-a", path: "media/existing.png", name: "existing.png", mimeType: "image/png" };
+    await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,card_id,folder_id,model_preset)
+      VALUES ('attach-owner','node-a','owner-agent','completed',${cardId},'work','owner-model')`;
+    await h.sql`UPDATE cards SET assignee_kind='session',assignee_agent_id=NULL,assignee_session_id='attach-owner',
+      attachments=${h.sql.json([existing])},attachment_refs=${h.sql.json([{ attachment_id: "existing-asset" }])} WHERE id=${cardId}`;
+    const upload = await callerChatUpload("dispatch-followup-upload");
+    const response = await dispatchThroughHandler(stack,
+      { card_id: cardId, request: "이 그림도 반영해 주세요", attachments: [upload], idempotency_key: "attach-followup" });
+    expect(response.isError).not.toBe(true);
+    expect((await h.sql`SELECT attachments,attachment_refs FROM cards WHERE id=${cardId}`)[0]).toEqual({
+      attachments: [existing, upload],
+      attachment_refs: [{ attachment_id: "existing-asset" }, { attachment_id: "dispatch-followup-upload" }],
+    });
+    const deliveryId = (response.structuredContent as { delivery_id: string }).delivery_id;
+    expect((await h.sql`SELECT payload FROM session_deliveries WHERE delivery_id=${deliveryId}`)[0]!.payload.attachment_ids)
+      .toEqual(["dispatch-followup-upload"]);
+  }, 60000);
+
+  it("rejects dispatch with an unreadable attachment without creating a card", async () => {
+    const stack = createStack({ attachments: offlineAttachmentNode() });
+    const response = await dispatchThroughHandler(stack, { title: "읽지 못할 첨부", request: "요청", idempotency_key: "attach-offline",
+      attachments: [{ nodeId: "node-a", path: "media/offline.png", name: "offline.png", mimeType: "image/png" }] });
+    expect(response.isError).toBe(true);
+    expect(response.content[0]).toMatchObject({ text: expect.stringContaining("노드가 연결되어 있지 않습니다") });
+    expect(await h.sql`SELECT id FROM cards WHERE title='읽지 못할 첨부'`).toHaveLength(0);
+  }, 60000);
+
   it("stores a spoken followup and its saved delivery atomically, then replays and marks only an accepted delivery", async () => {
     const stack = createStack();
     const made = await stack.cards.createCard({
@@ -457,7 +525,7 @@ describe("card work dispatch transaction contracts", () => {
     expect(marked[0]!.delivered_at).not.toBeNull();
   }, 60000);
 
-  it("reopens a question-blocked followup card and syncs its PAS state after the outer commit", async () => {
+  it("delivers an agent followup while keeping both owner questions open", async () => {
     const stack = createStack();
     const made = await stack.cards.createCard({
       actorKind:"user",actorSessionId:null,actorUserId:"user",folderId:"work",title:"후속 지시 재개",request:"요청",
@@ -468,20 +536,43 @@ describe("card work dispatch transaction contracts", () => {
       VALUES ('followup-owner','node-a','owner-agent','completed',${cardId},'work','owner-model')`;
     await h.sql`UPDATE cards SET assignee_kind='session',assignee_agent_id=NULL,assignee_session_id='followup-owner' WHERE id=${cardId}`;
     await stack.cards.askQuestion({actorKind:'agent',actorSessionId:'followup-owner',cardId,text:'결정이 필요합니다',options:['진행']});
-    const questionId = String((await stack.cards.getCard(cardId))!.questions[0]!.id);
-    const sync = vi.fn(async () => {
-      expect((await h.concurrentSql`SELECT status FROM cards WHERE id=${cardId}`)[0]!.status).toBe("running");
-      expect((await h.concurrentSql`SELECT withdrawn_at,withdrawal_reason FROM card_questions WHERE id=${questionId}`)[0])
-        .toMatchObject({withdrawn_at:expect.any(Date),withdrawal_reason:"사용자가 커멘트로 답해 서버가 닫았습니다"});
-    });
-    (stack.cards as any).syncReportsAfterCommit = sync;
+    await stack.cards.askQuestion({actorKind:'agent',actorSessionId:'followup-owner',cardId,text:'별도 결정이 필요합니다',options:['진행']});
+    const openQuestions = () => h.sql`SELECT id,answer,withdrawn_at,withdrawal_reason FROM card_questions WHERE card_id=${cardId} ORDER BY id`;
+    const before = await openQuestions();
+    expect(before).toHaveLength(2);
+    for (const row of before) expect(row).toMatchObject({answer:null,withdrawn_at:null,withdrawal_reason:null});
 
     const receipt = await stack.service.accept({kind:"followup",cardId,request:"이어 진행",idempotencyKey:"followup-resume"},actor);
 
     expect(receipt.work).toMatchObject({kind:"delivery",sessionId:"followup-owner"});
+    expect((await stack.cards.getCard(cardId))!.card).toMatchObject({status:"blocked",blocked_kind:"question"});
+    expect(await openQuestions()).toEqual(before);
+    await stack.service.kick(receipt);
+    expect(stack.optionsForService.sendDelivery).toHaveBeenCalledWith(expect.objectContaining({
+      target_session_id:"followup-owner",source_session_id:"caller-session",
+    }));
+
+    await stack.cards.addComment({actorKind:"user",actorSessionId:null,actorUserId:"user",cardId,body:"둘 다 진행해 주세요"});
     expect((await stack.cards.getCard(cardId))!.card).toMatchObject({status:"running",blocked_kind:null});
-    expect(sync).toHaveBeenCalledOnce();
-    expect(sync).toHaveBeenCalledWith(cardId,expect.objectContaining({previousStatus:"blocked",questionChanged:true}));
+    for (const row of await openQuestions()) expect(row).toMatchObject({
+      withdrawn_at:expect.any(Date),withdrawal_reason:"사용자가 커멘트로 답해 서버가 닫았습니다",
+    });
+  },60000);
+
+  it("broadcasts a dependent when followup resumes its blocked predecessor", async () => {
+    const broadcast = vi.fn(async (_cardId: string, _folderId: string) => {});
+    const stack = createStack({ broadcast });
+    const first = (await stack.cards.createCard({ actorKind:"user", actorSessionId:null, folderId:"work", title:"선행", request:"",
+      assignee:{kind:"agent",agentId:"owner-agent"} })).operation.target_id;
+    await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,status,card_id,folder_id,model_preset)
+      VALUES ('dependency-followup-owner','node-a','owner-agent','completed',${first},'work','owner-model')`;
+    await stack.cards.patchCard({ actorKind:"user", actorSessionId:null, cardId:first,
+      assignee:{kind:"session",sessionId:"dependency-followup-owner"} });
+    await h.sql`UPDATE cards SET status='blocked',blocked_kind=NULL WHERE id=${first}`;
+    const follower = (await stack.cards.createCard({ actorKind:"user",actorSessionId:null,folderId:"work",title:"뒤",request:"",dependsOn:[first] })).operation.target_id;
+    broadcast.mockClear();
+    await stack.service.accept({kind:"followup",cardId:first,request:"계속",idempotencyKey:"dependency-followup"},actor);
+    expect(broadcast).toHaveBeenCalledWith(follower,"work");
   },60000);
 
   it("reopens a verification-wait followup card and clears its wait fields", async () => {

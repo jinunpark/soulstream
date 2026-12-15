@@ -1,7 +1,6 @@
 .v3-shell,
 .v3-surface,
 .approved-dialog,
-.project-purpose-dialog,
 /* 포털로 붙는 대화상자·팝오버(검색 모달, 아침 정리 모달, 폴더 이동, PAS 설정,
    CardStatusPicker) 안에서도 로더/안내 부품이 같은 토큰을 쓰도록 부품 자체를
    토큰 소유자 범위에 넣는다. 대화상자마다 클래스를 덧붙이지 않는다. */
@@ -23,7 +22,7 @@
   --v3-type-body: 450 14px/22px;
   --v3-type-meta: 500 12px/18px;
   --v3-type-badge: 600 11px/16px;
-  --v3-font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --v3-font-family: var(--locale-font-prefix,) "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --v3-text-primary: var(--foreground);
   --v3-text-secondary: color-mix(in srgb, var(--foreground) 72%, transparent);
   --v3-text-tertiary: color-mix(in srgb, var(--foreground) 58%, transparent);
@@ -55,4 +54,28 @@
   --v3-stroke-hover: color-mix(in srgb, var(--v3-accent) 48%, var(--v3-stroke-default));
   --v3-stroke-selected: color-mix(in srgb, var(--v3-accent) 72%, transparent);
   font-family: var(--v3-font-family);
+}
+
+html[data-wallpaper-mode="photo"]:not(.dark) :is(.v3-shell, .v3-surface) {
+  --v3-glass-panel: color-mix(in srgb, var(--background) 86%, transparent);
+  --v3-glass-detail: color-mix(in srgb, var(--background) 88%, transparent);
+  --v3-glass-card: color-mix(in srgb, var(--background) 92%, transparent);
+}
+
+html[data-wallpaper-mode="photo"].dark :is(.v3-shell, .v3-surface) {
+  --v3-glass-panel: color-mix(in srgb, var(--background) 66%, transparent);
+  --v3-glass-detail: color-mix(in srgb, var(--background) 72%, transparent);
+  --v3-glass-card: color-mix(in srgb, var(--background) 78%, transparent);
+}
+
+html[data-wallpaper-mode="photo"][data-webgl-glass="on"]:not(.dark) :is(.v3-shell, .v3-surface) {
+  --v3-glass-panel: color-mix(in srgb, var(--background) 93%, transparent);
+  --v3-glass-detail: color-mix(in srgb, var(--background) 94%, transparent);
+  --v3-glass-card: color-mix(in srgb, var(--background) 96%, transparent);
+}
+
+html[data-wallpaper-mode="photo"][data-webgl-glass="on"].dark :is(.v3-shell, .v3-surface) {
+  --v3-glass-panel: color-mix(in srgb, var(--background) 76%, transparent);
+  --v3-glass-detail: color-mix(in srgb, var(--background) 80%, transparent);
+  --v3-glass-card: color-mix(in srgb, var(--background) 84%, transparent);
 }

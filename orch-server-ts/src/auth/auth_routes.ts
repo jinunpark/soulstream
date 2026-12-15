@@ -1,14 +1,17 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { isRecord } from "@soulstream/wire-schema/json-record";
 import { parseObjectBody } from "../http/route_validation.js";
 import type { DashboardLoginMode } from "./login_mode.js";
-import { deleteCookie, extractCookieToken, parseCookies, serializeCookie } from "./auth_cookie.js";
+import { AUTH_COOKIE_NAME, deleteCookie, extractCookieToken, serializeCookie } from "./auth_cookie.js";
 import { resolveTailscaleIdentity } from "./tailscale_identity.js";
 import { extractBearerToken } from "./service_bearer.js";
+import { LOCAL_OWNER_EMAIL, LOCAL_OWNER_NAME } from "./first_login_access.js";
+import { directorySettings, type createDirectory } from "./directory.js";
+import { registerOidcRoutes, type OidcRouteOptions } from "./oidc_routes.js";
+import { requireAdmin, type AdminAccessProvider } from "../admin/admin_access.js";
 
-export const AUTH_COOKIE_NAME = "soul_dashboard_auth";
+export { AUTH_COOKIE_NAME } from "./auth_cookie.js";
 export const OAUTH_STATE_COOKIE_NAME = "soul_oauth_state";
 export const RETURN_TO_COOKIE_NAME = "soul_return_to";
 export const DEV_DEFAULT_AVATAR_URL_TEMPLATE =
@@ -16,16 +19,18 @@ export const DEV_DEFAULT_AVATAR_URL_TEMPLATE =
 
 export type AuthRouteConfig = {
   loginMode: DashboardLoginMode;
+  loginMethods?: readonly DashboardLoginMode[];
   tailscaleAllowedLogin?: string;
   devModeEnabled: boolean;
   /** SHA-256 hex digest of DASHBOARD_ADMIN_PASSWORD; empty outside password mode. */
   dashboardAdminPasswordSha256: string;
-  googleClientId: string;
-  googleClientSecret: string;
-  callbackUrl: string;
   jwtSecretConfigured: boolean;
   cookieName?: string;
 };
+
+function hasLogin(config: AuthRouteConfig, mode: DashboardLoginMode): boolean {
+  return (config.loginMethods ?? [config.loginMode]).includes(mode);
+}
 
 export type AuthRouteConfigProvider = {
   getConfig: () => AuthRouteConfig | Promise<AuthRouteConfig>;
@@ -48,6 +53,7 @@ export type AuthUserPayload = {
 
 export type AuthJwtPayload = {
   sub?: string;
+  uid?: string;
   email: string;
   name?: string;
   picture?: string;
@@ -59,17 +65,6 @@ export type AuthJwtHelper = {
   issueToken: (user: AuthUserPayload) => string | Promise<string>;
   verifyToken: (token: string) => AuthJwtPayload | null | Promise<AuthJwtPayload | null>;
 };
-
-export type AuthNativeProfile = {
-  email?: string | null;
-  name?: string | null;
-  picture?: string | null;
-  [key: string]: unknown;
-};
-
-export type AuthNativeVerifier = (
-  idToken: string,
-) => AuthNativeProfile | Promise<AuthNativeProfile>;
 
 export type AuthHttpPostRequest = {
   url: string;
@@ -99,153 +94,142 @@ export type AuthUserPayloadExtra = (
   payload: AuthJwtPayload,
 ) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
+export type AuthLocalOwnerEnsurer = () => Promise<void>;
+
+export type AuthNoLoginUserResolver = (
+  request: FastifyRequest,
+) => Promise<AuthJwtPayload | null>;
+
 export type AuthRouteOptions = {
+  passwordSettings?: { enabled(): Promise<boolean>; configured(): Promise<boolean>; set(enabled: boolean, actorEmail: string): Promise<boolean>; admin: AdminAccessProvider; serviceAuthorized(request: FastifyRequest): Promise<boolean> };
+  directory?: ReturnType<typeof createDirectory>;
+  oidc?: OidcRouteOptions;
   configProvider: AuthRouteConfigProvider;
   resolveTokenAccess: AuthTokenResolver;
-  nativeVerifier: AuthNativeVerifier;
   jwt: AuthJwtHelper;
   httpClient: AuthHttpClient;
   generateState?: () => string;
   authorizeUser?: AuthUserAuthorizer;
   userPayloadExtra?: AuthUserPayloadExtra;
+  ensureLocalOwner?: AuthLocalOwnerEnsurer;
+  resolvePasswordOwnerEmail?: () => Promise<string | null>;
+  resolveNoLoginUser?: AuthNoLoginUserResolver;
+  resolveAuthenticatedUser?: AuthNoLoginUserResolver;
 };
 
 export const authRouteAuthRequirements = {
   "GET /api/auth/token": true,
-  "POST /api/auth/google/native": false,
   "GET /api/auth/config": false,
-  "GET /api/auth/google": false,
-  "GET /api/auth/google/callback": false,
+  "GET /api/auth/oidc/:providerId/start": false,
+  "GET /api/auth/oidc/:providerId/callback": false,
+  "GET /api/auth/link/oidc/:providerId/start": true,
+  "PATCH /api/auth/me/email": true,
+  "PATCH /api/admin/users/:id/email": true,
+  "POST /api/auth/oidc/native/exchange": false,
+  "GET /api/admin/oidc-providers": true,
+  "GET /api/admin/oidc-providers/new": true,
+  "POST /api/admin/oidc-providers": true,
+  "PATCH /api/admin/oidc-providers/:providerId": true,
+  "DELETE /api/admin/oidc-providers/:providerId": true,
   "GET /api/auth/status": false,
   "POST /api/auth/logout": false,
   "POST /api/auth/dev-login": false,
+  "POST /api/auth/ldap-login": false,
+  "GET /api/admin/auth/directory": true,
+  "PUT /api/admin/auth/directory": true,
   "POST /api/auth/password-login": false,
+  "GET /api/admin/auth/password-login": true,
+  "PUT /api/admin/auth/password-login": true,
+  "GET /api/internal/auth/password-status": true,
 } as const;
 
-type GoogleQuery = {
-  return_to?: string;
-};
-
-type CallbackQuery = {
-  code?: string;
-  state?: string;
-  error?: string;
-};
-
 export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptions): void {
+  if (options.passwordSettings) {
+    const settings = options.passwordSettings;
+    const directory = options.directory;
+    if (directory) {
+      app.get("/api/admin/auth/directory", async (request,reply) => {
+        if (!await requireAdmin(request,reply,settings.admin)) return reply;
+        return directory.read();
+      });
+      app.put("/api/admin/auth/directory", async (request,reply) => {
+        const actor = await requireAdmin(request,reply,settings.admin);
+        if (!actor) return reply;
+        const parsed = directorySettings.safeParse(request.body);
+        if (!parsed.success) return routeError(reply,400,"Invalid directory settings");
+        const current = await directory.config();
+        if (current.enabled && !await settings.enabled() && Object.entries(current).some(([k,v]) => parsed.data.config[k as keyof typeof current] !== v))
+          return routeError(reply,409,"Enable password login before changing LDAP settings");
+        await directory.save(parsed.data);
+        return directory.read();
+      });
+    }
+    app.get("/api/internal/auth/password-status", async (request, reply) => {
+      if (!await settings.serviceAuthorized(request)) return reply.code(401).send({ detail: "Authentication required" });
+      return { password_login_enabled: await settings.enabled() };
+    });
+    app.get("/api/admin/auth/password-login", async (request, reply) => {
+      if (!await requireAdmin(request, reply, settings.admin)) return reply;
+      return { password_login_enabled: await settings.enabled(), password_configured: await settings.configured() };
+    });
+    app.put("/api/admin/auth/password-login", async (request, reply) => {
+      const actor = await requireAdmin(request, reply, settings.admin);
+      if (!actor) return reply;
+      const body = parseObjectBody(request.body);
+      if (!body.ok || typeof body.value.password_login_enabled !== "boolean") return reply.code(400).send({ detail: "Expected password_login_enabled" });
+      if (body.value.password_login_enabled && !await settings.configured()) return reply.code(409).send({ detail: "Set DASHBOARD_ADMIN_PASSWORD to use password login.", code: "password_not_configured" });
+      if (!await settings.set(body.value.password_login_enabled, actor)) return reply.code(409).send({ detail: "먼저 외부 로그인으로 로그인해 주세요" });
+      return { password_login_enabled: await settings.enabled() };
+    });
+  }
+  if (options.oidc) registerOidcRoutes(app, options.oidc);
   app.get("/api/auth/token", async (request, reply) => {
     const access = await options.resolveTokenAccess(request);
     if (!access.ok) {
       return routeError(reply, access.statusCode ?? 401, access.detail);
     }
     const authConfig = await options.configProvider.getConfig();
-    const token = (authConfig.loginMode === "tailscale" ? undefined : extractCookieToken(request, cookieName(authConfig)))
+    const token = (hasLogin(authConfig, "password") || options.oidc ? extractCookieToken(request, cookieName(authConfig)) : undefined)
       ?? extractBearerToken(request.headers.authorization);
     if (!token) return routeError(reply, 401, "No auth token in session");
     return { token };
   });
 
-  app.post("/api/auth/google/native", async (request, reply) => {
-    const authConfig = await options.configProvider.getConfig();
-    if (authConfig.loginMode !== "google") {
-      return routeError(reply, 404, "Google login not available");
-    }
-    const body = parseObjectBody(request.body);
-    if (!body.ok) return routeError(reply, 422, body.message);
-    const idToken = body.value.id_token;
-    if (typeof idToken !== "string") return routeError(reply, 422, "id_token is required");
-
-    let profile: AuthNativeProfile;
-    try {
-      profile = await options.nativeVerifier(idToken);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return routeError(reply, 400, `Invalid ID token: ${message}`);
-    }
-
-    const email = normalizeOptionalString(profile.email);
-    if (!email) return routeError(reply, 400, "ID token missing email");
-    const user = {
-      email,
-      name: normalizeOptionalString(profile.name) ?? "",
-      picture: normalizeOptionalString(profile.picture) ?? "",
-    };
-    const authError = await authorizeUser(options, user);
-    if (authError) return routeError(reply, 403, authError);
-
-    const token = await options.jwt.issueToken(user);
-    return { token };
-  });
-
-  app.get<{ Querystring: CallbackQuery }>(
-    "/api/auth/google/callback",
-    async (request, reply) => handleGoogleCallback(request, reply, options),
-  );
-
   app.get("/api/auth/config", async () => {
     const authConfig = await options.configProvider.getConfig();
+    const ldapLoginEnabled = (await options.directory?.config())?.enabled ?? false;
+    const providers = (await options.oidc?.providers.list() ?? []).filter(provider => provider.enabled).map(({ id, name }) => ({ id, name }));
     return {
-      authEnabled: authConfig.loginMode !== "none",
+      ...(ldapLoginEnabled ? {ldapLoginEnabled:true} : {}),
+      authEnabled: ldapLoginEnabled || providers.length > 0 || !hasLogin(authConfig, "none"),
       devModeEnabled: authConfig.devModeEnabled,
-      passwordLoginEnabled: authConfig.loginMode === "password",
-      ...(authConfig.loginMode === "tailscale" ? { tailscaleAuthEnabled: true } : {}),
+      passwordLoginEnabled: hasLogin(authConfig, "password") && (await options.passwordSettings?.enabled() ?? true),
+      oidcProviders: providers,
+      ...(hasLogin(authConfig, "tailscale") ? { tailscaleAuthEnabled: true } : {}),
     };
   });
-
-  app.get<{ Querystring: GoogleQuery }>(
-    "/api/auth/google",
-    async (request, reply) => {
-      const authConfig = await options.configProvider.getConfig();
-      if (authConfig.loginMode !== "google") {
-        return routeError(
-          reply,
-          404,
-          authConfig.loginMode === "none" ? "Auth not enabled" : "Google login not available",
-        );
-      }
-
-      const state = options.generateState?.() ?? defaultState();
-      const params = new URLSearchParams({
-        client_id: authConfig.googleClientId,
-        redirect_uri: callbackUrl(request, authConfig.callbackUrl),
-        response_type: "code",
-        scope: "openid email profile",
-        access_type: "offline",
-        state,
-      });
-      const cookies = [
-        serializeCookie(OAUTH_STATE_COOKIE_NAME, state, {
-          httpOnly: true,
-          sameSite: "Lax",
-          maxAge: 600,
-          secure: isHttpsRequest(request),
-        }),
-      ];
-      const returnTo = request.query.return_to;
-      if (isSafeReturnTo(returnTo)) {
-        cookies.push(
-          serializeCookie(RETURN_TO_COOKIE_NAME, returnTo, {
-            httpOnly: true,
-            sameSite: "Lax",
-            maxAge: 600,
-            secure: isHttpsRequest(request),
-          }),
-        );
-      }
-      return redirectWithCookies(
-        reply,
-        `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
-        cookies,
-      );
-    },
-  );
 
   app.get("/api/auth/status", async (request) => {
     const authConfig = await options.configProvider.getConfig();
-    if (authConfig.loginMode === "none") return { authenticated: true, user: null };
+    const oidcEnabled = (await options.directory?.config())?.enabled || (await options.oidc?.providers.list() ?? []).some(provider => provider.enabled);
+    if (hasLogin(authConfig, "none") && !oidcEnabled) {
+      if (!authConfig.devModeEnabled) return { authenticated: false, user: null };
+      const defaultUser = await options.resolveNoLoginUser?.(request);
+      if (!defaultUser) return { authenticated: options.resolveNoLoginUser === undefined, user: null };
+      const payloadExtra = await options.userPayloadExtra?.(defaultUser);
+      return {
+        authenticated: true,
+        user: {
+          email: defaultUser.email,
+          name: defaultUser.name,
+          picture: defaultUser.picture ?? "",
+          ...(payloadExtra ?? {}),
+        },
+      };
+    }
 
-    if (authConfig.loginMode === "tailscale") {
-      const email = resolveTailscaleIdentity(request.headers, authConfig.tailscaleAllowedLogin ?? "");
+    if (hasLogin(authConfig, "tailscale") && (!(hasLogin(authConfig, "password") || oidcEnabled) || (!extractCookieToken(request, cookieName(authConfig)) && !extractBearerToken(request.headers.authorization)))) {
+      const email = options.resolveAuthenticatedUser ? (await options.resolveAuthenticatedUser(request))?.email : resolveTailscaleIdentity(request.headers, authConfig.tailscaleAllowedLogin ?? "");
       if (!email) return { authenticated: false, user: null };
       const payload = { email, name: email };
       const payloadExtra = await options.userPayloadExtra?.(payload);
@@ -255,15 +239,16 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     // Native clients use the same signed dashboard JWT as the cookie flow, but
     // carry it as a bearer token. Service bearer tokens fail jwt.verifyToken and
     // never gain a dashboard/admin identity. The bearer carrier belongs to the
-    // Google login mode; password login authenticates with its cookie.
+    // OIDC login uses the same signed dashboard JWT as the cookie flow.
     const cookieToken = extractCookieToken(request, cookieName(authConfig));
     const bearerToken = extractBearerToken(request.headers.authorization);
     let payload = cookieToken
       ? await options.jwt.verifyToken(cookieToken)
       : null;
-    if (!payload && authConfig.loginMode === "google" && bearerToken && bearerToken !== cookieToken) {
+    if (!payload && oidcEnabled && bearerToken && bearerToken !== cookieToken) {
       payload = await options.jwt.verifyToken(bearerToken);
     }
+    if (options.resolveAuthenticatedUser) payload = await options.resolveAuthenticatedUser(request);
     if (!payload) return { authenticated: false, user: null };
 
     const payloadExtra = await options.userPayloadExtra?.(payload);
@@ -318,9 +303,28 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       .send({ success: true });
   });
 
+  app.post("/api/auth/ldap-login", async (request,reply) => {
+    const directory = options.directory;
+    if (!directory || !(await directory.config()).enabled) return routeError(reply,404,"LDAP unavailable");
+    const config = await options.configProvider.getConfig();
+    if (!config.jwtSecretConfigured) return routeError(reply, 500, "JWT_SECRET not configured");
+    const body = parseObjectBody(request.body);
+    if (!body.ok || typeof body.value.username !== "string" || typeof body.value.password !== "string")
+      return routeError(reply,400,"Credentials required");
+    const email = await directory.login(body.value.username,body.value.password);
+    if (!email) return routeError(reply,401,"Directory login failed");
+    const user = { email, name:"", picture:"" };
+    const error = await authorizeUser(options,user);
+    if (error) return routeError(reply,403,error);
+    const token = await options.jwt.issueToken(user);
+    return reply.header("set-cookie",serializeCookie(cookieName(config),token,{
+      httpOnly:true,sameSite:"Lax",maxAge:7*24*3600,
+    })).send({success:true});
+  });
+
   app.post("/api/auth/password-login", async (request, reply) => {
     const authConfig = await options.configProvider.getConfig();
-    if (authConfig.loginMode !== "password") {
+    if (!hasLogin(authConfig, "password") || !(await options.passwordSettings?.enabled() ?? true)) {
       return routeError(reply, 404, "Password login not available");
     }
     if (!authConfig.jwtSecretConfigured) {
@@ -333,10 +337,15 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       return routeError(reply, 400, "Password is required");
     }
     if (!passwordMatches(password, authConfig.dashboardAdminPasswordSha256)) {
-      return routeError(reply, 401, "Invalid password");
+      return reply.code(401).send({ detail: "비밀번호가 맞지 않습니다", code: "invalid_password" });
     }
 
-    const user = { email: "owner@local", name: "Owner", picture: "" };
+    await options.ensureLocalOwner?.();
+    const email = options.resolvePasswordOwnerEmail ? await options.resolvePasswordOwnerEmail() : LOCAL_OWNER_EMAIL;
+    if (!email) return routeError(reply, 403, "no_user");
+    const user = { email, name: LOCAL_OWNER_NAME, picture: "" };
+    const authError = await authorizeUser(options, user);
+    if (authError) return routeError(reply, 403, authError);
     const token = await options.jwt.issueToken(user);
     return reply
       .header(
@@ -349,78 +358,6 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       )
       .send({ success: true });
   });
-}
-
-async function handleGoogleCallback(
-  request: FastifyRequest<{ Querystring: CallbackQuery }>,
-  reply: FastifyReply,
-  options: AuthRouteOptions,
-): Promise<FastifyReply> {
-  const errorCode = normalizeOptionalString(request.query.error);
-  if (errorCode) return reply.redirect(`/?error=${encodeURIComponent(errorCode)}`);
-
-  const authConfig = await options.configProvider.getConfig();
-  if (authConfig.loginMode === "tailscale") return reply.redirect("/?error=auth_failed");
-  const state = normalizeOptionalString(request.query.state);
-  const expectedState = parseCookies(request.headers.cookie)[OAUTH_STATE_COOKIE_NAME];
-  if (!expectedState || state !== expectedState) {
-    return reply.redirect("/?error=auth_failed");
-  }
-  const code = normalizeOptionalString(request.query.code);
-  if (!code) return reply.redirect("/?error=auth_failed");
-
-  if (authConfig.loginMode !== "google") {
-    return reply.redirect("/?error=auth_failed");
-  }
-  try {
-    const tokenResponse = await options.httpClient.post({
-      url: "https://oauth2.googleapis.com/token",
-      data: {
-        code,
-        client_id: authConfig.googleClientId,
-        client_secret: authConfig.googleClientSecret,
-        redirect_uri: callbackUrl(request, authConfig.callbackUrl),
-        grant_type: "authorization_code",
-      },
-    });
-    if (!isSuccessStatus(tokenResponse.statusCode) || !isRecord(tokenResponse.body)) {
-      return reply.redirect("/?error=auth_failed");
-    }
-    const accessToken = normalizeOptionalString(tokenResponse.body.access_token);
-    if (!accessToken) return reply.redirect("/?error=auth_failed");
-
-    const userinfoResponse = await options.httpClient.get({
-      url: "https://www.googleapis.com/oauth2/v2/userinfo",
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!isSuccessStatus(userinfoResponse.statusCode) || !isRecord(userinfoResponse.body)) {
-      return reply.redirect("/?error=auth_failed");
-    }
-    const email = normalizeOptionalString(userinfoResponse.body.email);
-    if (!email) return reply.redirect("/?error=auth_failed");
-    const user = {
-      email,
-      name: normalizeOptionalString(userinfoResponse.body.name) ?? "",
-      picture: normalizeOptionalString(userinfoResponse.body.picture) ?? "",
-    };
-    const authError = await authorizeUser(options, user);
-    if (authError) return reply.redirect(`/?error=${encodeURIComponent(authError)}`);
-
-    const token = await options.jwt.issueToken(user);
-    const returnTo = safeReturnTo(parseCookies(request.headers.cookie)[RETURN_TO_COOKIE_NAME]);
-    return redirectWithCookies(reply, returnTo, [
-      serializeCookie(cookieName(authConfig), token, {
-        httpOnly: true,
-        sameSite: "Lax",
-        maxAge: 7 * 24 * 3600,
-        secure: isHttpsRequest(request),
-      }),
-      deleteCookie(OAUTH_STATE_COOKIE_NAME),
-      deleteCookie(RETURN_TO_COOKIE_NAME),
-    ]);
-  } catch {
-    return reply.redirect("/?error=auth_failed");
-  }
 }
 
 async function authorizeUser(
@@ -439,14 +376,6 @@ function routeError(reply: FastifyReply, statusCode: number, detail: string): Fa
   return reply.code(statusCode).send({ detail });
 }
 
-function redirectWithCookies(
-  reply: FastifyReply,
-  location: string,
-  cookies: readonly string[],
-): FastifyReply {
-  return reply.header("set-cookie", [...cookies]).redirect(location);
-}
-
 function normalizeOptionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
@@ -459,37 +388,43 @@ function passwordMatches(password: string, configuredDigestHex: string): boolean
   return timingSafeEqual(provided, configured);
 }
 
-function headerString(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
-}
-
-function callbackUrl(request: FastifyRequest, configuredCallbackUrl: string): string {
-  if (configuredCallbackUrl.startsWith("http")) return configuredCallbackUrl;
-  const host = headerString(request.headers.host) ?? "localhost";
-  const scheme = headerString(request.headers["x-forwarded-proto"]) ?? request.protocol;
-  return `${scheme}://${host}${configuredCallbackUrl}`;
-}
-
-function isHttpsRequest(request: FastifyRequest): boolean {
-  return (headerString(request.headers["x-forwarded-proto"]) ?? request.protocol) === "https";
-}
-
-function isSafeReturnTo(value: unknown): value is string {
-  return typeof value === "string" && value.startsWith("/") && !value.startsWith("//");
-}
-
-function safeReturnTo(value: unknown): string {
-  return isSafeReturnTo(value) ? value : "/";
-}
-
-function defaultState(): string {
-  return crypto.randomUUID().replaceAll("-", "");
-}
-
-function isSuccessStatus(statusCode: number): boolean {
-  return statusCode >= 200 && statusCode < 300;
-}
-
 function devDefaultAvatarUrl(email: string): string {
   return DEV_DEFAULT_AVATAR_URL_TEMPLATE.replace("{seed}", encodeURIComponent(email));
+}
+
+type DesktopAuth = Pick<AuthRouteOptions, "configProvider" | "jwt" | "authorizeUser">;
+
+/** Only orch writes the dashboard session. A ticket leaves the map before any await. */
+export function registerDesktopHandoff(
+  app: FastifyInstance,
+  auth: DesktopAuth,
+  consumeAccess: (token: string) => Promise<AuthUserPayload | undefined>,
+): void {
+  const tickets = new Map<string, { user: AuthUserPayload; expires: number }>();
+  app.post("/api/oauth/desktop/ticket", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const bearer = extractBearerToken(request.headers.authorization);
+    const user = bearer && await consumeAccess(bearer);
+    if (!user) return reply.code(401).send();
+    if (await auth.authorizeUser?.(user)) return reply.code(403).send();
+    const ticket = randomBytes(32).toString("base64url");
+    tickets.set(ticket, { user, expires: Date.now() + 60_000 });
+    setTimeout(() => tickets.delete(ticket), 60_000).unref();
+    return { ticket };
+  });
+  app.get<{ Querystring: { ticket?: string } }>("/api/oauth/desktop/redeem", async (request, reply) => {
+    reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer");
+    if (request.headers["sec-fetch-site"] === "cross-site") return reply.code(403).send();
+    const ticket = request.query.ticket;
+    const entry = ticket && tickets.get(ticket);
+    if (!entry) return reply.code(401).send();
+    tickets.delete(ticket);
+    if (entry.expires <= Date.now()) return reply.code(401).send();
+    if (await auth.authorizeUser?.(entry.user)) return reply.code(403).send();
+    const config = await auth.configProvider.getConfig();
+    const token = await auth.jwt.issueToken(entry.user);
+    return reply.header("set-cookie", serializeCookie(cookieName(config), token, {
+      httpOnly: true, sameSite: "Lax", maxAge: 7 * 24 * 3600, secure: request.protocol === "https",
+    })).redirect("/");
+  });
 }

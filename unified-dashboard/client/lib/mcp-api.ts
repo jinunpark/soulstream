@@ -1,77 +1,17 @@
+import { mcpRequestErrorText as sharedRequestErrorText } from "../../../packages/wire-schema/src/agent_profile_mcp_errors";
+import type { createI18n } from "@soulstream/i18n";
 import type { McpPreviewResult as WireMcpPreviewResult, McpPreviewVariant as WireMcpPreviewVariant } from "../../../packages/wire-schema/generated/typescript/index";
-
+import type { Definition, McpBindingInput, McpConfig, McpProfile, McpServer, McpTestInput, McpTestResult } from "../../../packages/wire-schema/src/agent_profile_mcp";
 export type McpIcon =
   | { kind: "brand"; slug: string; hex: string }
   | { kind: "symbol"; name: string; color: string }
   | { kind: "upload"; ref: string; content_hash: string; url?: string };
-export type McpType = "stdio" | "streamable_http" | "sse";
-export type Definition = {
-  name?: string;
-  type: McpType;
-  config: Record<string, unknown>;
-};
-export type McpServer = Omit<Definition, "name"> & {
-  id: string;
-  name: string | null;
-  node_scope: string[];
-  node_overrides: Record<string, Definition>;
-  icon: McpIcon | null;
-  version: number;
-};
-export type McpProfile = {
-  id: string;
-  name: string | null;
-  description: string | null;
-  mcp_servers: string[];
-  hosted_tools: unknown[];
-  node_scope: string[];
-  version: number;
-};
-export type McpSecret = {
-  name: string;
-  updated_at: string | null;
-  servers: string[];
-  profiles: string[];
-};
-export type McpConfig = {
-  current_revision: number;
-  servers: McpServer[];
-  profiles: McpProfile[];
-  secrets: McpSecret[];
-  bindings: {
-    agent_id: string;
-    node_id: string;
-    mcp_profile_id: string;
-    version: number;
-  }[];
-  managed_nodes: {
-    node_id: string;
-    connected: boolean;
-    central_sync_supported: boolean;
-    applied_revision: number;
-    ack: { revision: number } | null;
-  }[];
-};
 export type McpRevision = {
   id: number;
   target: string;
   target_id: string;
   created_at: string;
 };
-export type McpBindingInput = {
-  node_ids: string[];
-  mcp_profile_id: string | null;
-  expected_version?: number;
-  expected_revision?: number;
-  fork?: boolean;
-};
-export type McpTestInput = { node_id: string } & (
-  | { server_id: string }
-  | { draft_server: Definition & { id: string; node_scope: string[]; node_overrides?: Record<string, Definition> }; inline_secrets?: Record<string, string> }
-);
-export type McpTestResult =
-  | { ok: true; latency_ms: number; server_info?: { name: string; version: string }; tool_count: number; tools: string[] }
-  | { ok: false; latency_ms: number; error_stage: "config" | "connect" | "initialize" | "list_tools" | "timeout"; error_message: string };
 export type McpPreviewRow = WireMcpPreviewVariant["servers"][number] & {
   icon?: McpIcon | null;
   node_override?: boolean;
@@ -90,18 +30,9 @@ export class McpApiError extends Error {
     super(message);
   }
 }
-export function mcpRequestErrorText(error: unknown): string {
-  if (!(error instanceof McpApiError)) return "요청에 실패했습니다. 다시 시도해 주세요.";
-  const codes: Record<string, string> = {
-    MCP_NODE_NOT_MANAGED: "이 노드는 중앙 MCP 관리 목록에 없습니다.",
-    MCP_SERVER_OUT_OF_SCOPE: "이 서버는 이 노드 범위에 없습니다.",
-    MCP_PORTABLE_NODE: "무설치 노드는 중앙 MCP 설정을 받지 않습니다.",
-  };
-  if (codes[error.code]) return codes[error.code];
-  if (error.status === 403) return "관리자만 볼 수 있습니다.";
-  if (error.status === 404) return "에이전트, 프로필이나 서버를 찾지 못했습니다. 다시 읽어 주세요.";
-  if (error.status === 503) return /[가-힣]/.test(error.message) ? error.message : "노드에 연결할 수 없거나 노드가 이 기능을 받지 않습니다.";
-  return "요청에 실패했습니다. 다시 시도해 주세요.";
+
+export function mcpRequestErrorText(error: unknown, t: ReturnType<typeof createI18n>["t"]): string {
+  return sharedRequestErrorText(error instanceof McpApiError ? error : { code: "", message: "" }, t);
 }
 export function createMcpApi(request: typeof fetch = fetch) {
   async function call<T>(
@@ -128,7 +59,7 @@ export function createMcpApi(request: typeof fetch = fetch) {
       throw new McpApiError(
         response.status,
         error.code ?? "",
-        error.message ?? error.detail ?? "요청에 실패했습니다.",
+        error.message ?? error.detail ?? "",
       );
     }
     return response.json() as Promise<T>;

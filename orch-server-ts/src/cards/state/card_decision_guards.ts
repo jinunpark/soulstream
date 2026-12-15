@@ -18,7 +18,7 @@ function need(command:CardDecisionCommand,stage:ServerEvidenceStage,...condition
  const key=`needs.${command}.${stage}`;decisionGuards[key]=and([fact('evidenceMissing',stage),...conditions]);
  rejections[command]!.push({guard:key,stage});
 }
-function statusRights(command:CardDecisionCommand){reject(command,'statusOwner','statusOwner',and([agent,not(effectiveOwner),not(and([session,not(any('a_human','a_session')),rest])),not(and([session,inside('s_review'),fact('target','done'),fact('supervises')]))]));}
+function statusRights(command:CardDecisionCommand){reject(command,'statusOwner','statusOwner',and([agent,not(effectiveOwner),not(and([session,not(any('a_human','a_session')),rest])),not(and([session,or([and([inside('s_review'),fact('target','done')]),and([inside('s_supervisor_review'),or([fact('target','review'),fact('target','done')])])]),fact('supervises')]))]));}
 statusRights('SET_STATUS');
 reject('SET_STATUS','verificationOwner','verificationOwner',and([fact('target','verification'),not(or([inside('a_session'),and([session,fact('claim')])]))]));
 for(const value of ['missing','empty','tooLong','invalid','past','tooLate'])reject('SET_STATUS',`verification_${value}`,`verification_${value}`,and([fact('target','verification'),fact('wait',value)]));
@@ -41,10 +41,8 @@ reject('ADD_COMMENT','replyLength','replyLength',and([fact('reply'),or([fact('ha
 reject('ADD_COMMENT','userInput','replyUserInput',and([fact('reply'),or([fact('hasItems'),fact('hasQuestion')]),not(fact('userInput'))]));
 reject('ADD_COMMENT','itemMissing','itemMissing',and([fact('hasItem'),not(fact('itemExists'))]));
 need('START_WORK','execution');reject('START_WORK','execution','workExecution',not(fact('execution')));
-need('START_WORK','workAdmission');
-reject('START_WORK','admission','workAdmission',and([fact('admissionReceipt'),not(fact('admissionValid'))]));
-need('START_WORK','claim',not(fact('admitted')));
-reject('START_WORK','owner','workOwner',not(or([effectiveOwner,fact('admitted')])));
+need('START_WORK','claim');
+reject('START_WORK','owner','workOwner',not(effectiveOwner));
 need('CONFIRM_EXECUTION','executionSession');
 reject('CONFIRM_EXECUTION','executionMatches','executionMatches',not(fact('sessionMatch')));
 need('CONFIRM_EXECUTION','executionStatus');
@@ -57,13 +55,6 @@ reject('RESUME_SHORT_LIMIT','sameDueReservation','shortReservation',not(and([ins
 reject('RESUME_LONG_LIMIT','sameLongReservation','longReservation',not(and([inside('s_limit'),inside('arch_active'),fact('sessionMatch'),inside('r_longLimit')])));
 reject('RESUME_VERIFICATION','sameReservation','verificationReservation',not(and([inside('s_verification'),inside('a_session'),fact('sessionMatch'),inside('r_verify'),fact('verificationTimeMatch')])));
 for(const c of ['DISPATCH','RESUME_LONG_LIMIT','RESUME_SHORT_LIMIT'] as const){need(c,'pending');reject(c,'pending','pending',fact('pending'));}
-for(const c of ['DISPATCH','RESUME_LONG_LIMIT'] as const){
- need(c,'policy');
- reject(c,'policyDisabled','policyDisabled',and([not(fact('policyEnabled')),fact('hasAdmission')]));
- reject(c,'admissionRequired','admissionRequired',and([fact('policyEnabled'),not(fact('hasAdmission'))]));
- need(c,'admission',fact('policyEnabled'),fact('hasAdmission'));
- for(const a of ['lockedPolicyDisabled','stale','capacity','missingCapacity','ineligible'])reject(c,a,`admission_${a}`,and([fact('policyEnabled'),fact('hasAdmission'),fact('admission',a)]));
-}
 reject('BULK_SET_STATUS','human','bulkHuman',inside('a_human'));
 reject('BULK_SET_STATUS','cardRunning','bulkRunning',and([fact('hasOwnerSession'),inside('s_running')]));
 need('BULK_SET_STATUS','ownerState');
@@ -84,7 +75,11 @@ reject('SAVE_EXECUTION_SETTINGS','pending','pending',fact('pending'));reject('SA
 reject('REGISTER_REPLACEMENT','owner','replacementOwner',not(fact('previousOwnerMatch')));
 for(const c of Object.keys(CARD_FACT_VALUES))decisionGuards[`permitted.${c}`]=not(or(rejections[c]!.map(r=>r.guard)));
 decisionGuards.humanResumable=resumable;
-decisionGuards.commentResumable=and([resumable,not(fact('reply')),not(fact('hasQuestion'))]);
+// Agent followups have their own delivery and cannot resolve an owner question.
+decisionGuards.commentResumable=and([
+ resumable,not(fact('reply')),not(fact('hasQuestion')),
+ not(and([inside('s_question'),fact('entrance','followup'),agent])),
+]);
 decisionGuards.lastQuestion=and([inside('s_question'),not(fact('otherOpen'))]);
 decisionGuards.claiming=and([agent,fact('claim')]);
 export const permitted=(c:CardDecisionCommand,...conditions:any[])=>and([`permitted.${c}`,...conditions]);

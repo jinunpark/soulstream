@@ -1,6 +1,3 @@
-import { prepareCardReminderSchema } from "./card-reminder-postgres-fixture.js";
-import { readFile } from "node:fs/promises";
-import { CardOrchestrationRepository } from "../src/cards/card_orchestration_repository.js";
 import { endedCardWork } from "../src/cards/card_work_lifecycle.js";
 import { CardDispatcher } from "../src/cards/card_dispatcher.js";
 import { CardDispatchRepository } from "../src/cards/card_dispatch_repository.js";
@@ -8,27 +5,23 @@ import { beforeAll, beforeEach, afterAll, describe, expect, it } from "vitest";
 import { createPagePostgresHarness, type PagePostgresHarness } from "./page/page_postgres_harness.js";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
 import { CardControlPlaneService } from "../src/cards/card_control_plane_service.js";
-import { appendCardEventTx, prepareCardWorkSchema, recordWorkReceipt, consumeCardDelivery } from "./card-work-postgres-fixture.js";
+import { CardVersionConflict } from "../src/cards/control_plane/card_models.js";
+import { appendCardEventTx, recordWorkReceipt } from "./card-work-postgres-fixture.js";
+import { upsertSystemSetting } from "./helpers/schema_test_setup.js";
 
 describe("explicit manual card work", () => {
-  let h: PagePostgresHarness, cards: CardControlPlaneService, repo:CardOrchestrationRepository;
+  let h: PagePostgresHarness, cards: CardControlPlaneService;
   let execution={registrationId:"registration",executionCommandId:"command"};
   beforeAll(async () => {
-    h = await createPagePostgresHarness();
-    await prepareCardWorkSchema(h);
-    await prepareCardReminderSchema(h);
+    h = await createPagePostgresHarness({ currentSchema: true });
     await h.sql`INSERT INTO folders(id,name) VALUES('work','작업')`;
     await h.sql`INSERT INTO sessions(session_id,node_id,status,execution_registration_id,execution_command_id) VALUES('owner','node','running','registration','command'),('other','node','running','other-reg','other-command')`;
     await h.sql`UPDATE sessions SET agent_id='profile',model_preset='model'`;
-    await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
-    await h.sql`INSERT INTO system_settings VALUES('card_dispatch','{"nodeConcurrency":{"default":1}}',1,NOW(),'migration')`;
-    await h.sql.unsafe(await readFile(new URL('../../packages/db-schema/sql/migrations/113_card_orchestration.sql',import.meta.url),'utf8'));
-    await h.sql`UPDATE system_settings SET value=jsonb_set(value,'{enabled}','true') WHERE setting_key='card_orchestration'`;
+    await upsertSystemSetting(h.sql, "card_dispatch", { nodeConcurrency: { default: 1 } });
     await recordWorkReceipt(h,"owner","running",execution);
-    repo=new CardOrchestrationRepository(async()=>createFolderContentSqlAdapter(h.liveSql));
     cards = new CardControlPlaneService(createFolderContentSqlAdapter(h.liveSql), { appendEventTx: appendCardEventTx },
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-      { defaultExecutionNodeId: "eiaserinnys" });
+      );
   }, 60000);
   beforeEach(async () => { await h.sql`UPDATE cards SET archived=TRUE,limit_resume_session_id=NULL,limit_resume_at=NULL`; });
   afterAll(async () => h?.cleanup());
@@ -47,6 +40,32 @@ describe("explicit manual card work", () => {
     const replay = await cards.startCardWork(declaration(id, "todo-start"));
     expect(replay.idempotent).toBe(true);
   });
+  it("records the running owner's declaration with the version read before execution confirmation", async () => {
+    const id = await make();
+    await h.sql`UPDATE cards SET status='running',version=version+1 WHERE id=${id}`;
+    await cards.startCardWork(declaration(id, "stale-owner-start"));
+    expect((await cards.getCard(id))!.card.status).toBe("running");
+    expect(await h.sql`SELECT actor_session_id FROM folder_operations WHERE target_id=${id} AND operation_type='start_card_work'`)
+      .toMatchObject([{actor_session_id:"owner"}]);
+  });
+  it.each(["queued", "todo"])("starts %s for its owner with the version read before assignment", async status => {
+    const id = await make(status);
+    await h.sql`UPDATE cards SET version=version+1 WHERE id=${id}`;
+    await cards.startCardWork(declaration(id, `stale-${status}-owner`));
+    expect((await cards.getCard(id))!.card.status).toBe("running");
+  });
+  it("rejects a stale queued declaration from another session", async () => {
+    const id = await make("queued");
+    await h.sql`UPDATE cards SET version=version+1 WHERE id=${id}`;
+    await expect(cards.startCardWork({ ...declaration(id, "stale-queued-other"), actorSessionId: "other" })).rejects.toBeInstanceOf(CardVersionConflict);
+  });
+  it("rejects stale declarations from another session or after cancellation", async () => {
+    const id = await make();
+    await h.sql`UPDATE cards SET status='running',version=version+1 WHERE id=${id}`;
+    await expect(cards.startCardWork({...declaration(id, "stale-other-start"),actorSessionId:"other"})).rejects.toBeInstanceOf(CardVersionConflict);
+    await h.sql`UPDATE cards SET status='cancelled',version=version+1 WHERE id=${id}`;
+    await expect(cards.startCardWork(declaration(id, "stale-cancelled-start"))).rejects.toBeInstanceOf(CardVersionConflict);
+  });
 it.each(["review","queued","blocked","on_hold","done","cancelled","running"])("starts manual %s without report, reason or admission",async status=>{
     const id=await make(status);
     await cards.startCardWork(declaration(id,`manual-${status}`));
@@ -62,82 +81,41 @@ it.each(["review","queued","blocked","on_hold","done","cancelled","running"])("s
     expect((await h.sql`SELECT withdrawn_at,withdrawn_by_session_id FROM card_questions WHERE id=${questionId}`)[0])
       .toMatchObject({withdrawn_at:null,withdrawn_by_session_id:null});
   });
-  it("allows a manual owner execution while its automatic delivery is still pending",async()=>{
-    const id=await make("queued","session","other"),identity={registrationId:"other-reg",executionCommandId:"other-command"};
-    await recordWorkReceipt(h,"other","running",identity);
-    const r=(await repo.claim({inputHash:id,policyVersion:1,snapshot:[{cardId:id,cardVersion:1}],target:{agentId:"judge",nodeId:"node",modelPreset:"model",minimumRemainingPercent:15}}))!;
-    await repo.prepareLaunch(r);
-    await repo.decide(r,{decisions:[{cardId:id,cardVersion:1,action:"run",reason:"자동"}]},1,"revision");
-    await cards.recordDispatch({cardId:id,expectedVersion:1,sessionId:"other",nodeId:"node",admission:{runId:r.id,leaseToken:r.lease_token,workerInput:{agentId:"profile",modelPreset:"model",existingSession:true,deliveryId:"pending-other"}}});
-    await repo.claimWorker("other");
-    const d=(await repo.pendingWorkers()).find(d=>d.card_id===id)!;
-    await repo.authorizeWorker({runId:r.id,sessionId:"other",executionToken:d.launch_token,nodeId:"node",cardId:id});
-    await cards.startCardWork({actorKind:"agent",actorSessionId:"other",cardId:id,expectedVersion:2,idempotencyKey:"manual-pending",execution:identity});
-    expect((await cards.getCard(id))!.card.status).toBe("running");
-    expect((await h.sql`SELECT state,input FROM card_orchestration_dispatches WHERE card_id=${id}`)[0]).toMatchObject({state:"launching"});
-    expect(await repo.workerObserved("other",r.id,id)).toBe(false);
-    await repo.workerState("other","rejected","superseded by manual work");
-    await repo.finish(r,"completed","manual write");
-    await h.sql`DELETE FROM cards WHERE id=${id}`;
-  });
-  it("consumption alone keeps queued; only admission-correlated owner declaration starts it", async () => {
-    const id=await make("queued");
-    const r=(await repo.claim({inputHash:id,policyVersion:1,snapshot:[{cardId:id,cardVersion:1}],target:{agentId:"judge",nodeId:"node",modelPreset:"model",minimumRemainingPercent:15}}))!;
-    await repo.prepareLaunch(r);
-    await repo.decide(r,{decisions:[{cardId:id,cardVersion:1,action:"run",reason:"승인"}]},1,"revision");
-    await cards.recordDispatch({cardId:id,expectedVersion:1,sessionId:"owner",nodeId:"node",admission:{runId:r.id,leaseToken:r.lease_token,workerInput:{agentId:"profile",modelPreset:"model",existingSession:true,deliveryId:"delivery"}}});
-    expect((await cards.getCard(id))?.card.status).toBe("queued");
-    await repo.claimWorker("owner");
-    const d=(await repo.pendingWorkers()).find(d=>d.card_id===id)!;
-    expect(await repo.authorizeWorker({runId:r.id,sessionId:"owner",executionToken:d.launch_token,nodeId:"node",cardId:id})).toBe(true);
-    expect(await repo.workerObserved("owner",r.id,id)).toBe(false);
-    const request={...declaration(id,"auto-start"),expectedVersion:2};
-    await consumeCardDelivery(h,"delivery","owner");
-    expect((await cards.getCard(id))?.card.status).toBe("queued");
-    await cards.startCardWork(request);
-    expect((await cards.getCard(id))?.card.status).toBe("running");
-    expect(await repo.workerObserved("owner",r.id,id)).toBe(true);
-    await repo.finish(r,"completed","applied");
-
-  });
-  it.each([true,false])("keeps declared work running while waiting for delegated reports, policy=%s", async enabled => {
-    await h.sql`UPDATE system_settings SET value=jsonb_set(value,'{enabled}',${h.sql.json(enabled)}) WHERE setting_key='card_orchestration'`;
+  it("keeps declared work running while waiting for delegated reports", async () => {
     const id=await make(), untouched=await make("todo","agent"),reported=await make("todo","session","other");
-    await cards.startCardWork(declaration(id,`end-work-${enabled}`));
-    await cards.startCardWork({...declaration(reported,`reported-work-${enabled}`),actorSessionId:"other",execution:{registrationId:"other-reg",executionCommandId:"other-command"}});
+    await cards.startCardWork(declaration(id,"end-work"));
+    await cards.startCardWork({...declaration(reported,"reported-work"),actorSessionId:"other",execution:{registrationId:"other-reg",executionCommandId:"other-command"}});
     await cards.addReport({actorKind:"agent",actorSessionId:"owner",cardId:reported,title:"보고",body:"증거",format:"markdown"});
     await recordWorkReceipt(h,"owner","completed",null);
     const ended=await endedCardWork(createFolderContentSqlAdapter(h.liveSql),"owner");
     expect(ended.map(r=>r.card_id)).toContain(id);
     expect(ended.map(r=>r.card_id)).not.toContain(untouched);
     const warnings:string[]=[];
-    const dispatcher=new CardDispatcher({ defaultNodeId:"eiaserinnys", deliveryExists: async () => false,abandonDelivery:async()=>{},repository:new CardDispatchRepository(async()=>createFolderContentSqlAdapter(h.liveSql)),
+    const dispatcher=new CardDispatcher({ defaultNodeId:()=>"node-a", deliveryExists: async () => false,abandonDelivery:async()=>{},repository:new CardDispatchRepository(async()=>createFolderContentSqlAdapter(h.liveSql)),
       cards:async()=>cards,resolveTarget:()=>({nodeId:"node",agentId:"profile",modelPreset:"model",available:true,reason:null}),
-      launch:async()=>{},sendMessage:async()=>{},notify:async()=>{},warn:m=>warnings.push(m),
-      orchestration:{enabled:async()=>enabled,ownsSession:async()=>false,kick:async()=>{}}});
+      launch:async()=>{},sendMessage:async()=>{},notify:async()=>{},warn:m=>warnings.push(m)});
     await dispatcher.sessionEnded("owner");
     expect((await cards.getCard(id))?.card).toMatchObject({status:"running",blocked_kind:null});
     expect((await cards.getCard(untouched))?.card.status).toBe("todo");
     expect((await cards.getCard(reported))?.card.status).toBe("running");
     expect(warnings).toEqual([]);
-    execution={registrationId:`new-reg-${enabled}`,executionCommandId:`new-command-${enabled}`};
+    execution={registrationId:"new-reg",executionCommandId:"new-command"};
     await recordWorkReceipt(h,"owner","running",execution);
     await cards.patchCard({actorKind:"user",actorSessionId:null,cardId:id,archived:true});
     const fresh=await make();
-    await cards.startCardWork({...declaration(fresh,`later-work-${enabled}`),execution:{...execution}});
+    await cards.startCardWork({...declaration(fresh,"later-work"),execution:{...execution}});
     expect((await endedCardWork(createFolderContentSqlAdapter(h.liveSql),"owner")).map(r=>r.card_id)).not.toContain(fresh);
   });
   it("classifies quota termination from the declared execution's canonical receipt",async()=>{
-    await h.sql`UPDATE system_settings SET value=jsonb_set(value,'{enabled}','true') WHERE setting_key='card_orchestration'`;
     const id=await make();
     await cards.startCardWork(declaration(id,"limited-work"));
     await recordWorkReceipt(h,"owner","error",null,"limit_hit");
     const ended=await endedCardWork(createFolderContentSqlAdapter(h.liveSql),"owner");
     expect(ended.find(w=>w.card_id===id)?.terminal_session).toMatchObject({status:"error",termination_reason:"limit_hit"});
-    const dispatcher=new CardDispatcher({ defaultNodeId:"eiaserinnys", deliveryExists: async () => false,abandonDelivery:async()=>{},repository:new CardDispatchRepository(async()=>createFolderContentSqlAdapter(h.liveSql)),
+    const dispatcher=new CardDispatcher({ defaultNodeId:()=>"node-a", deliveryExists: async () => false,abandonDelivery:async()=>{},repository:new CardDispatchRepository(async()=>createFolderContentSqlAdapter(h.liveSql)),
       cards:async()=>cards,resolveTarget:()=>({nodeId:"node",agentId:"profile",modelPreset:"model",available:true,reason:null}),
       launch:async()=>{},sendMessage:async()=>{},notify:async()=>{},warn:m=>{throw new Error(m);},
-      orchestration:{enabled:async()=>true,ownsSession:async()=>false,kick:async()=>{}}});
+});
     await dispatcher.sessionEnded("owner");
     expect((await cards.getCard(id))?.card).toMatchObject({status:"blocked",blocked_kind:"limit"});
     execution={registrationId:"final-reg",executionCommandId:"final-command"};
@@ -146,12 +124,12 @@ it.each(["review","queued","blocked","on_hold","done","cancelled","running"])("s
   it("keeps the card running after a fallback generation takes over a limit stop, and blocks only the last limit",async()=>{
     const id=await make();
     await cards.startCardWork(declaration(id,"fallback-work"));
-    const dispatcher=new CardDispatcher({ defaultNodeId:"eiaserinnys", deliveryExists: async () => false,abandonDelivery:async()=>{},repository:new CardDispatchRepository(async()=>createFolderContentSqlAdapter(h.liveSql)),
+    const dispatcher=new CardDispatcher({ defaultNodeId:()=>"node-a", deliveryExists: async () => false,abandonDelivery:async()=>{},repository:new CardDispatchRepository(async()=>createFolderContentSqlAdapter(h.liveSql)),
       cards:async()=>cards,resolveTarget:()=>({nodeId:"node",agentId:"profile",modelPreset:"model",available:true,reason:null}),
       launch:async()=>{},sendMessage:async()=>{},notify:async()=>{},warn:m=>{throw new Error(m);},
-      orchestration:{enabled:async()=>true,ownsSession:async()=>false,kick:async()=>{}}});
+});
     const pending=(on:boolean)=>h.sql`UPDATE sessions SET metadata=${h.sql.json(on
-      ? [{type:"persistent_generation",value:{pending:{reason:"session_model_fallback",targetModelPreset:"claude-opus"}}}] : [])} WHERE session_id='owner'`;
+      ? [{type:"persistent_generation",value:{pending:{reason:"session_model_fallback",targetModelPreset:"claude-sigma"}}}] : [])} WHERE session_id='owner'`;
     const status=async()=>(await cards.getCard(id))!.card;
     // Argon 한도: 대체 세대가 예약돼 있으면 막지 않는다.
     await pending(true);
@@ -200,6 +178,6 @@ it.each(["review","queued","blocked","on_hold","done","cancelled","running"])("s
     await cards.startCardWork(declaration(archived, "archived"));
     expect((await cards.getCard(archived))!.card).toMatchObject({status:"running",archived:true});
     const id = await make();
-    await expect(cards.startCardWork({...declaration(id,"stale"),execution:{registrationId:"old",executionCommandId:"old"}})).rejects.toThrow("execution");
+    await expect(cards.startCardWork({...declaration(id,"stale"),execution:{registrationId:"old",executionCommandId:"old"}})).rejects.toThrow("카드 실행 신원");
   });
 });

@@ -29,7 +29,7 @@ import {
  stateValueToColumns,
  type SessionStateValue,
 } from '../src/session/state/session_state_value.js';
-import { repositoryModelCatalog } from './helpers/model_catalog.js';
+import { sampleModelCatalogStore } from './helpers/model_catalog.js';
 import {
  createFullSchemaPostgresHarness,
  type FullSchemaPostgresHarness,
@@ -37,13 +37,14 @@ import {
 
 let h: FullSchemaPostgresHarness;
 
-beforeAll(async()=>{h=await createFullSchemaPostgresHarness();},120000);
+beforeAll(async()=>{h=await createFullSchemaPostgresHarness();await h.sql`INSERT INTO users(email,is_admin) VALUES('fixture@example.test',true)`;},120000);
 afterAll(async()=>{await h?.cleanup();});
 
 const rows=sessionDecisionTable();
 
 async function reset():Promise<void>{
- await h.sql.unsafe('TRUNCATE TABLE sessions, worktrees CASCADE');
+ await h.sql`DELETE FROM sessions`;
+ await h.sql`DELETE FROM worktrees`;
 }
 
 async function seed(sessionId:string,options:{
@@ -59,9 +60,10 @@ async function seed(sessionId:string,options:{
  const columns=stateValueToColumns(options.state);
  await h.sql`
  INSERT INTO sessions (
- session_id,node_id,session_type,status,termination_event_id,termination_reason,
+ created_by_user_id,session_id,node_id,session_type,status,termination_event_id,termination_reason,
  review_required,review_state,execution_registration_id,worktree_id,updated_at
  ) VALUES (
+ creation_owner(NULL,NULL),
  ${sessionId},${options.nodeId??'n1'},'worker',${columns.status},
  ${options.terminationEventId===undefined?columns.termination_event_id:options.terminationEventId},
  ${options.state.termination==='recorded'?'completed':null},
@@ -411,7 +413,7 @@ it('matches the event ingress stale registration rejection and current acceptanc
  {resolveSql:async()=>h.sql as unknown as EventIngressSql},
  undefined,
  undefined,
- {modelCatalog:repositoryModelCatalog()},
+ {modelCatalog:sampleModelCatalogStore()},
  );
  function envelope(sessionId:string,registrationId:string|null,sourceSeq:number,hash:string):EventIngressEnvelope{
  return {
@@ -508,9 +510,10 @@ it('classifies rows the same way in SQL and TypeScript',async()=>{
  for(const fixture of fixtures){
  await h.sql`
  INSERT INTO sessions (
- session_id,node_id,status,termination_event_id,termination_reason,
+ created_by_user_id,session_id,node_id,status,termination_event_id,termination_reason,
  review_state,execution_registration_id
  ) VALUES (
+ creation_owner(NULL,NULL),
  ${fixture.id},'n1',${fixture.row.status},${fixture.row.termination_event_id??null},
  ${fixture.row.termination_reason??null},${fixture.row.review_state??'not_required'},
  ${fixture.row.execution_registration_id??null}

@@ -9,9 +9,6 @@ import { TabletPaneHeader } from './TabletPaneHeader';
 import { SearchScreen } from '../../screens/SearchScreen';
 import { useSearchStore } from '../../store/searchStore';
 import { useUIStore } from '../../store/uiStore';
-import { LiquidGlassButton } from '../LiquidGlassButton';
-import Ionicons from '@expo/vector-icons/Ionicons';
-import { recordUiUsageEvent } from '../../lib/ui-usage-events';
 import { useDuoBandOwnsPanelActions } from '../../navigation/duoSideBand';
 
 /**
@@ -27,37 +24,21 @@ export function TabletSessionFeedPane({ width, onOpenSession }: {
   const searchActive = useSearchStore((state) => state.tabletActive);
   const duo = useDuoBandOwnsPanelActions();
   const folderOverlayVisible = useUIStore((state) => state.folderOverlayVisible);
+  // 검색대(TwoPaneWithDrawer·ThreePaneLayout)가 서는 일반 태블릿에서는 이 칸이 숨는다.
+  const showSearch = searchActive && duo;
 
   return (
     <View style={[styles.container, width === undefined ? null : { width }]}>
       {!duo ? <TabletPaneHeader testID="tablet-feed-header">
         <View testID="tablet-feed-title" style={styles.title}>
-          <RootSectionHeaderTitle
-            section="FeedTab"
-            title={searchActive ? '검색' : undefined}
-          />
+          <RootSectionHeaderTitle section="FeedTab" />
         </View>
-        {searchActive ? (
-          <LiquidGlassButton
-            iconOnly
-            accessibilityLabel="검색 닫기"
-            onPress={useSearchStore.getState().closeTabletSearch}
-            contentStyle={styles.closeAction}
-          >
-            <Ionicons
-              name="close"
-              color={t.colors.textPrimary}
-              size={t.iconSize.standard}
-            />
-          </LiquidGlassButton>
-        ) : null}
       </TabletPaneHeader> : null}
       <View style={styles.body}>
-        {searchActive ? (
+        {showSearch ? (
           <SearchScreen
             tablet
-            showInput={duo}
-            autoFocus={duo}
+            reserveHomeComposerSpace
             onOpenSession={(sessionId, eventId, storyOpenRequestId) =>
               openPlannerSessionWorkspace(
                 sessionId,
@@ -66,20 +47,6 @@ export function TabletSessionFeedPane({ width, onOpenSession }: {
                 'search',
               )
             }
-            onOpenFolder={(result) => {
-              recordUiUsageEvent({
-                type: 'view_open',
-                target: { kind: 'folder', id: result.folderId },
-                from: { kind: 'view', id: 'search' },
-                entry: 'search',
-              });
-              useUIStore.getState().setActiveSection({
-                kind: 'project',
-                folderId: result.folderId,
-                projectPageId: result.projectPageId,
-              });
-              useSearchStore.getState().closeTabletSearch();
-            }}
           />
         ) : (
           <SessionFeedScreen
@@ -96,13 +63,7 @@ export function TabletSessionFeedPane({ width, onOpenSession }: {
 function makeStyles(t: DesignTokens) {
   return StyleSheet.create({
     container: { flex: 1, minWidth: 0, minHeight: 0 },
-    title: { flexShrink: 1 },
+    title: { flex: 1 },
     body: { flex: 1 },
-    closeAction: {
-      minWidth: t.hitTarget.min,
-      minHeight: t.hitTarget.min,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
   });
 }

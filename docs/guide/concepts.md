@@ -2,6 +2,16 @@
 
 Soulstream organizes ongoing agent work around folders, cards, sessions, and nodes. The web dashboard (`unified-dashboard`) and mobile client (`soul-app`) present the same core entities backed by the central `orch-server-ts` control plane.
 
+## Feature overview
+
+- **Long-lived agent sessions** with live streaming output, follow-up messages, mid-turn intervention, file attachments, and resumable history.
+- **Structured work cards** inside hierarchical folders, tracking the request, check items with evidence, a one-line status (`now`), user questions, and review completion.
+- **Persistent assistant sessions** with card status change notices, active task lists, session monitoring, and weekly quota headroom.
+- **Three execution backends** configured through node-local agent profiles and model presets: Claude, Codex, and Antigravity.
+- **Multi-node routing** where the TypeScript orchestrator (`orch-server-ts`) dispatches authenticated WebSocket commands to TypeScript workers (`soul-server-ts`).
+- **Built-in MCP tools** for service reflection, session search, git worktrees, on-demand skill loading (`load_skill`), recurring jobs, and card or folder management. See [Agents and tools](agents-and-tools.md).
+- **Release-safe operations** with [Haniel](https://github.com/eiaserinnys/haniel) manifests that keep PostgreSQL migration authority on the central orchestrator while remote workers stay database-free. See [Deployment](deployment.md).
+
 ## Folders
 
 Folders are hierarchical containers that group related work by project, domain, or team.
@@ -25,6 +35,28 @@ Each card tracks:
 - **Status and review**: cards move through active work (`start_card_work`), review (`request_card_review`), and completion (`set_card_status`). In the dashboard and mobile app, reviewing a card shows all check items and evidence, with support for completing the card and an undo countdown gauge if a card is closed by mistake.
 - **Linked sessions**: every card tracks its assignee session (`assignee`) and any delegated member sessions (`member`) attached to the work.
 
+### Card statuses
+
+A card is always in one of nine statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `todo` | Draft (shown as "할 일"). Nothing has started. |
+| `queued` | Waiting in the queue; the system runs it when its turn comes. |
+| `running` | An assignee session is working on it. |
+| `blocked` | Work stopped because of a usage limit, an open question, or a missing report. |
+| `awaiting_verification` | The assignee is waiting for something outside the session and wakes at `wake_at` or when all prerequisites are met if the wait opts in with `verification_condition: {"kind":"dependencies"}`. |
+| `review` | The work is done and waits for the user to check it. |
+| `on_hold` | Set aside; neither finished nor cancelled. |
+| `done` | Completed. |
+| `cancelled` | Closed without completing. |
+
+### Changing a card safely (`expected_version`)
+
+Every card has a `version` that goes up each time the card changes. Tools that change the card status or assignee (`set_card_status`, `start_card_work`, `transfer_card_assignee`) require `expected_version`: pass the `card.version` you just read with `get_card`. If another session changed the card first, the call is rejected with a message that the card's version changed. Read the card again with `get_card` and call once more with the new `card.version`. `idempotency_key` is any string you choose; reuse the same value when you resend the same request so it is applied only once.
+
+The full decision rules behind these statuses are in [card-state.md](../cards/card-state.md). That file is generated and meant for verification, so start here.
+
 ## Sessions and live intervention
 
 A session is a durable agent execution stream bound to a specific node, agent profile, and model preset.
@@ -33,23 +65,30 @@ A session is a durable agent execution stream bound to a specific node, agent pr
 - **Live intervention**: users and parent sessions do not have to wait for a turn to finish. They can send follow-up messages or intervene mid-turn (`send_message_to_session` or the chat input) to steer the running agent.
 - **Durable history**: every turn, tool invocation, and attachment is recorded in PostgreSQL through the orchestrator, allowing sessions to be resumed, searched, or inspected after completion.
 
-## Persistent assistant session and report board
+## Persistent assistant session
 
 The persistent assistant session (PAS) provides a dedicated, always-available coordinator view at `/persistent` and `/persistent/:sessionId` on the web dashboard and in `PersistentSessionScreen` on `soul-app`. When you visit `/` in a new browser, the web dashboard opens this view by default. The dashboard saves this choice per user in that browser, and you can change it in **Settings > Appearance** (`설정 > 화면과 읽기`).
 
 Key surfaces inside the persistent assistant view include:
 
-- **Report board (shown as 지금의 보고 in the UI)**: rendered by `PersistentReportDeck` on the web and `PersistentReportSheet` on mobile. It surfaces active and recently completed cards so the user can expand card reports, review results, and toggle the report window directly alongside the assistant chat.
+- **Card status notice and card desk**: on the web, `PersistentCardNotice` shows the latest card status change next to the assistant, and selecting it opens the card workspace beside the chat. The report board (지금의 보고) is context for the persistent assistant and the app has no sheet for it. A card entry on that board cannot be dismissed; it comes down when the card status changes.
 - **Task list and session controls**: `PersistentSessionTaskList` and task configuration controls track ongoing background work and session settings.
 - **Session monitoring**: `PersistentSessionMonitoring` displays the turn timeline and per-turn token usage.
 - **Weekly usage widget**: `PersistentSessionWeeklyUsage` displays remaining weekly provider quota percentages and reset countdowns for the session's node.
+
+<p>
+  <img src="../screenshots/persistent-session.png" alt="Persistent assistant session with the report board and chat" width="74.5%">
+  <img src="../screenshots/mobile.png" alt="The same persistent session on a phone-sized screen" width="21.5%">
+</p>
+
+The screenshots use demo data served by a Playwright fixture.
 
 ## Agents and model presets
 
 Soulstream separates **who the agent is** from **which model runs the turn**:
 
-- **Agent profiles (`agents.yaml`)**: define the agent's `id`, display `name`, execution `backend`, `workspace_dir`, portrait, tool restrictions (`allowed_tools`, `disallowed_tools`), `context_scope`, and optional default preset.
-- **Model presets (`packages/model-catalog/data/model-catalog.yaml`)**: the repository data file defines the selectable presets. Each preset specifies its `backend`, underlying `model` string, `supported_efforts`, `default_effort`, and optional preset-specific environment variables.
+- **Agent profiles (central settings)**: define the agent's `id`, display `name`, execution `backend`, `workspace_dir`, portrait, tool restrictions (`allowed_tools`, `disallowed_tools`), `context_scope`, and optional default preset.
+- **Model presets**: the central model catalog defines the selectable presets, and nodes cache it in their data directories. Each preset specifies its `backend`, underlying `model` string, `supported_efforts`, `default_effort`, and optional preset-specific environment variables.
 
 When starting a session or dispatching a card, the caller chooses an agent profile and can keep the profile's default preset or override the model preset and reasoning effort for that session. See [Configuration](configuration.md) and [Agents and tools](agents-and-tools.md) for schema details.
 

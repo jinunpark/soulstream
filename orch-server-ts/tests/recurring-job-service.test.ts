@@ -1,3 +1,4 @@
+import { evaluateFolders } from "../src/board/folder_policy.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { InMemoryNodeRegistry } from "../src/node/registry.js";
@@ -18,7 +19,7 @@ import type {
 const actor: RecurringJobActor = {
   ownerEmail: "owner@example.com",
   actorId: "agent-session-1",
-  callerInfo: { source: "agent", email: "owner@example.com", agent_id: "roselin" },
+  callerInfo: { source: "agent", email: "owner@example.com", agent_id: "agent-q" },
   source: "agent",
 };
 
@@ -26,7 +27,7 @@ describe("RecurringJobService", () => {
   it("dispatches with an available fallback and reports all candidates unavailable", async () => {
     const repository = memoryRepository();
     const registry = new InMemoryNodeRegistry();
-    registry.registerNode({ type: "node_register", node_id: "node-a", agents: [{ id: "roselin", backend: "codex" }],
+    registry.registerNode({ type: "node_register", node_id: "node-a", agents: [{ id: "agent-q", backend: "codex" }],
       model_presets: ["first", "second"].map(id => ({ id, label: id, backend: "codex", available: true })), supported_backends: ["codex"] });
     let allLimited = false;
     const chooseUsablePreset = vi.fn(() => allLimited ? "first" : "second");
@@ -49,7 +50,7 @@ describe("RecurringJobService", () => {
     const service = new RecurringJobService({ repository, now: () => new Date("2026-09-21T00:00:00.000Z"),
       validateTarget: createRecurringJobTargetValidator({ registry, modelPresetAvailability: { chooseUsablePreset, requireAvailable },
         listFolders: async () => [{ id: "folder-a" }],
-        findUserByEmail: async () => ({ email: actor.ownerEmail, isAdmin: false, allowedFolderIds: ["folder-a"] }) }),
+        findUserByEmail: async () => ({ email: actor.ownerEmail, isAdmin: false, allowedFolderIds: ["folder-a"], policy: evaluateFolders("member", [{id:"folder-a",parent_folder_id:null}], [{role_id:"r",resource_id:"folder-a",level:"use"}]) }) }),
       launcher: { isNodeConnected: () => true, createRecurringSession: launch, findDurableSession: async () => null } });
     await expect(service.create(actor, { ...createInput(), modelPreset: "first", modelPresetFallbacks: ["unknown"] }))
       .rejects.toMatchObject({ code: "VALIDATION", message: expect.stringContaining("not advertised") });
@@ -458,7 +459,7 @@ describe("RecurringJobService", () => {
     const registered = registry.registerNode({
       type: "node_register",
       node_id: "node-a",
-      agents: [{ id: "roselin", backend: "codex" }],
+      agents: [{ id: "agent-q", backend: "codex" }],
       supported_backends: ["codex"],
     });
     let current = new Date("2026-09-21T00:00:00.000Z");
@@ -478,7 +479,7 @@ describe("RecurringJobService", () => {
         findUserByEmail: async () => ({
           email: actor.ownerEmail,
           isAdmin: false,
-          allowedFolderIds: ["folder-a"],
+          allowedFolderIds: ["folder-a"], policy: evaluateFolders("member", [{id:"folder-a",parent_folder_id:null}], [{role_id:"r",resource_id:"folder-a",level:"use"}]),
         }),
       }),
     });
@@ -691,7 +692,7 @@ describe("RecurringJobService", () => {
     registry.registerNode({
       type: "node_register",
       node_id: "node-a",
-      agents: [{ id: "roselin", backend: "codex" }],
+      agents: [{ id: "agent-q", backend: "codex" }],
       supported_backends: ["codex"],
     });
     let folderArchived = false;
@@ -715,7 +716,7 @@ describe("RecurringJobService", () => {
         findUserByEmail: async () => ({
           email: actor.ownerEmail,
           isAdmin: false,
-          allowedFolderIds: ["folder-a"],
+          allowedFolderIds: ["folder-a"], policy: evaluateFolders("member", [{id:"folder-a",parent_folder_id:null}], [{role_id:"r",resource_id:"folder-a",level:"use"}]),
         }),
       }),
     });
@@ -1071,7 +1072,7 @@ function createInput() {
     timezone: "Asia/Seoul",
     scheduleExpressions: ["* * * * *"],
     nodeId: "node-a",
-    agentId: "roselin",
+    agentId: "agent-q",
     modelPreset: null,
     container: { kind: "folder" as const, id: "folder-a" },
     folderId: "folder-a",

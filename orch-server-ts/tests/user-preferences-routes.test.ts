@@ -4,17 +4,13 @@ import {
   UserPreferencesForeignKeyViolationError,
   createApp,
   loadContractFixtures,
-  parseOrchServerConfig,
   userPreferencesRouteAuthRequirements,
   type UserPreferencesRecord,
   type UserPreferencesRepository,
 } from "../src/index.js";
+import { createTestOrchConfig } from "./orch_test_config.js";
 
-const config = parseOrchServerConfig({
-  environment: "test",
-  databaseUrl: "postgres://soulstream_test@localhost/soulstream_test",
-  authBearerToken: "test-token",
-});
+const config = createTestOrchConfig();
 
 type RepositoryCall =
   | ["get", string]
@@ -92,6 +88,18 @@ describe("user preferences route harness", () => {
       ]);
   });
 
+  it("reads preferences for the dotless local owner email", async () => {
+    const { app, calls } = createHarness({ email: "owner@local" });
+
+    const response = await app.inject({ method: "GET", url: "/api/user/preferences" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ email: "owner@local" });
+    expect(calls[0]).toEqual(["get", "owner@local"]);
+
+    await app.close();
+  });
+
   it("returns Python-compatible default preferences for an authenticated user", async () => {
     const { app, calls } = createHarness();
 
@@ -120,6 +128,23 @@ describe("user preferences route harness", () => {
     expect(calls).toEqual([["get", "user@example.com"]]);
 
     await app.close();
+  });
+
+  it.each(["ja", "zh-Hans"])("saves and reads %s account preferences", async (language) => {
+    const stored = { email: "user@example.com", prefs: {}, hasBackground: false, updatedAt: null };
+    const { app, calls } = createHarness({ getRow: stored });
+    try {
+      const put = await app.inject({ method: "PUT", url: "/api/user/preferences", payload: { language } });
+      expect(put.statusCode).toBe(200);
+      expect(calls[1]).toMatchObject(["put", stored.email, { language }, { clearBackground: false }]);
+      expect(put.json().preferences.language).toBe(language);
+      stored.prefs = put.json().preferences;
+      const get = await app.inject({ method: "GET", url: "/api/user/preferences" });
+      expect(get.statusCode).toBe(200);
+      expect(get.json().preferences.language).toBe(language);
+    } finally {
+      await app.close();
+    }
   });
 
   it("serializes stored photo wallpaper background URLs with updated timestamp", async () => {
@@ -157,6 +182,56 @@ describe("user preferences route harness", () => {
       mode: "photo",
       customImage: "/api/user/background?v=1783566306",
     });
+
+    await app.close();
+  });
+
+  it("keeps a bundled wallpaper path for a user who also uploaded a photo", async () => {
+    const stored = {
+      appearance: "system",
+      chatFontSize: 14,
+      wallpaper: { mode: "photo", customImage: "/wallpapers/aurora.webp" },
+      glass: { enabled: true, refraction: 75, blur: 5, chromatic: 0.8, specular: 0.25, tint: 0.42 },
+    };
+    const { app, calls } = createHarness({
+      getRow: { email: "user@example.com", prefs: stored, hasBackground: true, updatedAt: "2026-07-09T03:05:06+00:00" },
+      putRow: { email: "user@example.com", prefs: stored, hasBackground: true, updatedAt: "2026-07-09T03:05:06+00:00" },
+    });
+
+    const put = await app.inject({
+      method: "PUT",
+      url: "/api/user/preferences",
+      payload: { wallpaper: { mode: "photo", customImage: "/wallpapers/aurora.webp" } },
+    });
+    const get = await app.inject({ method: "GET", url: "/api/user/preferences" });
+
+    expect(calls[1]).toMatchObject(["put", "user@example.com", { wallpaper: { mode: "photo", customImage: "/wallpapers/aurora.webp" } }, { clearBackground: false }]);
+    for (const response of [put, get]) {
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        hasBackground: true,
+        backgroundUrl: "/api/user/background?v=1783566306",
+      });
+      expect(response.json().preferences.wallpaper).toEqual({ mode: "photo", customImage: "/wallpapers/aurora.webp" });
+    }
+
+    await app.close();
+  });
+
+  it("rejects wallpaper paths that are not a bundled /wallpapers/<id>.webp", async () => {
+    const { app, calls } = createHarness();
+
+    for (const customImage of ["/wallpapers/../x.webp", "/etc/x.webp", "/wallpapers/a/b.webp", "/wallpapers/A.webp", "/wallpapers/x.png"]) {
+      calls.length = 0;
+      const response = await app.inject({
+        method: "PUT",
+        url: "/api/user/preferences",
+        payload: { wallpaper: { mode: "photo", customImage } },
+      });
+      expect(response.statusCode).toBe(200);
+      const saved = calls[1] as ["put", string, { wallpaper: Record<string, unknown> }, unknown];
+      expect(saved[2].wallpaper).toEqual({ mode: "photo" });
+    }
 
     await app.close();
   });
@@ -431,6 +506,24 @@ describe("user preferences route harness", () => {
     expect(repository.get).not.toHaveBeenCalled();
     expect(repository.put).not.toHaveBeenCalled();
 
+    await app.close();
+  });
+});
+
+describe("language preferences", () => {
+  it("stores and reads English, drops unsupported language, and preserves it in partial writes", async () => {
+    let row: UserPreferencesRecord | null = null;
+    const repository: UserPreferencesRepository = {
+      get: () => row,
+      put: (email, prefs) => { row = { email, prefs }; return row; },
+    };
+    const app = createApp({ config, userPreferencesRoutes: { repository, resolveAuthenticatedEmail: () => "user@example.com" } });
+    await app.inject({ method: "PUT", url: "/api/user/preferences", payload: { language: "en" } });
+    expect((await app.inject({ method: "GET", url: "/api/user/preferences" })).json().preferences.language).toBe("en");
+    await app.inject({ method: "PUT", url: "/api/user/preferences", payload: { appearance: "dark" } });
+    expect((await app.inject({ method: "GET", url: "/api/user/preferences" })).json().preferences.language).toBe("en");
+    await app.inject({ method: "PUT", url: "/api/user/preferences", payload: { language: "fr" } });
+    expect((await app.inject({ method: "GET", url: "/api/user/preferences" })).json().preferences.language).not.toBe("fr");
     await app.close();
   });
 });

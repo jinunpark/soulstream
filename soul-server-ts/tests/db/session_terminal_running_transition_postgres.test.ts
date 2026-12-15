@@ -1,17 +1,15 @@
-import { spawnSync } from "node:child_process";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { SessionMutationRepository } from
   "../../../orch-server-ts/src/control_plane/repositories/session_mutation_repository.js";
+import { decidePostgresTests } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import {
   createFullSchemaPostgresHarness,
-  hasFullSchemaPostgresBackend,
   type FullSchemaPostgresHarness,
 } from "./full_schema_postgres_harness.js";
 
-const describePostgres =
-  hasFullSchemaPostgresBackend || hasDockerBinary() ? describe : describe.skip;
+const describePostgres = decidePostgresTests().backendAvailable ? describe : describe.skip;
 
 describePostgres("terminal receipt running-transition fence", () => {
   let harness: FullSchemaPostgresHarness;
@@ -27,7 +25,7 @@ describePostgres("terminal receipt running-transition fence", () => {
   it("does not revive an interrupted session through a non-terminal resume", async () => {
     await harness.sql`
       INSERT INTO sessions (
-        session_id,
+        created_by_user_id, session_id,
         session_type,
         status,
         agent_id,
@@ -36,7 +34,7 @@ describePostgres("terminal receipt running-transition fence", () => {
         termination_event_id,
         last_event_id
       ) VALUES (
-        'interrupted-with-receipt',
+        creation_owner(NULL, NULL), 'interrupted-with-receipt',
         'codex',
         'interrupted',
         'worker',
@@ -78,18 +76,18 @@ describePostgres("terminal receipt running-transition fence", () => {
     const startupAt = new Date("2026-08-28T22:08:37.947Z");
     await harness.sql`
       INSERT INTO sessions (
-        session_id, node_id, session_type, status, agent_id,
+        created_by_user_id, session_id, node_id, session_type, status, agent_id,
         termination_reason, termination_detail, termination_event_id,
         last_event_id, was_running_at_shutdown, updated_at
       ) VALUES
         (
-          'terminal-receipt-at-startup', 'node-startup', 'codex', 'interrupted', 'worker',
+          creation_owner(NULL, NULL), 'terminal-receipt-at-startup', 'node-startup', 'codex', 'interrupted', 'worker',
           'unknown',
           'owner-null running migration could not prove a stable runner identity',
           531, 531, TRUE, ${interruptedAt}
         ),
         (
-          'disconnect-without-receipt', 'node-startup', 'codex', 'interrupted', 'worker',
+          creation_owner(NULL, NULL), 'disconnect-without-receipt', 'node-startup', 'codex', 'interrupted', 'worker',
           'killed', 'node_disconnect', NULL, NULL, TRUE, ${interruptedAt}
         )
     `;
@@ -151,7 +149,3 @@ describePostgres("terminal receipt running-transition fence", () => {
     ]);
   });
 });
-
-function hasDockerBinary(): boolean {
-  return spawnSync("docker", ["--version"], { stdio: "ignore" }).status === 0;
-}

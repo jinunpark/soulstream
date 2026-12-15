@@ -38,18 +38,18 @@ exports[`card orchestrator MCP roundtrip > preserves brief success 1`] = `
 }"
 `;
 
-exports[`card orchestrator MCP roundtrip > preserves comment default spoken 1`] = `
+exports[`card orchestrator MCP roundtrip > preserves comment default reply 1`] = `
 "{
   "content": [
     {
       "type": "text",
-      "text": "{\\n  \\"id\\": \\"<random-id>\\",\\n  \\"kind\\": \\"spoken\\",\\n  \\"authorKind\\": \\"user\\",\\n  \\"createdAt\\": \\"<time>\\"\\n}"
+      "text": "{\\n  \\"id\\": \\"<random-id>\\",\\n  \\"kind\\": \\"comment\\",\\n  \\"authorKind\\": \\"agent\\",\\n  \\"createdAt\\": \\"<time>\\"\\n}"
     }
   ],
   "structuredContent": {
     "id": "<random-id>",
-    "kind": "spoken",
-    "authorKind": "user",
+    "kind": "comment",
+    "authorKind": "agent",
     "createdAt": "<time>"
   }
 }"
@@ -128,7 +128,7 @@ exports[`card orchestrator MCP roundtrip > preserves get success 1`] = `
   "content": [
     {
       "type": "text",
-      "text": "{\\n  \\"card\\": {\\n    \\"id\\": \\"card-1\\",\\n    \\"number\\": 1,\\n    \\"folderId\\": \\"cards-a\\",\\n    \\"title\\": \\"기존 카드\\",\\n    \\"status\\": \\"todo\\",\\n    \\"archived\\": false,\\n    \\"version\\": 1,\\n    \\"assigneeKind\\": \\"session\\",\\n    \\"assigneeAgentId\\": null,\\n    \\"assigneeSessionId\\": \\"header-session\\",\\n    \\"assigneeUserId\\": null,\\n    \\"now\\": null,\\n    \\"items\\": [],\\n    \\"blockedKind\\": null,\\n    \\"blockedDetail\\": null\\n  },\\n  \\"available\\": {\\n    \\"request\\": true,\\n    \\"brief\\": false,\\n    \\"attachments\\": false,\\n    \\"comments\\": 1,\\n    \\"notes\\": 0,\\n    \\"reports\\": 1,\\n    \\"sessions\\": 1,\\n    \\"now_history\\": 0\\n  },\\n  \\"changeToken\\": \\"<random-id>\\",\\n  \\"questions\\": {\\n    \\"items\\": [\\n      {\\n        \\"id\\": \\"seed-question\\",\\n        \\"cardId\\": \\"card-1\\",\\n        \\"sessionId\\": \\"header-session\\",\\n        \\"text\\": \\"기존 질문\\",\\n        \\"options\\": null,\\n        \\"askedAt\\": \\"<time>\\",\\n        \\"answer\\": null,\\n        \\"answeredAt\\": null,\\n        \\"answeredBy\\": null,\\n        \\"title\\": null,\\n        \\"kind\\": \\"choice\\",\\n        \\"attachments\\": [],\\n        \\"selectedOption\\": null,\\n        \\"revision\\": 1,\\n        \\"revisedAt\\": null,\\n        \\"optionDetails\\": []\\n      }\\n    ],\\n    \\"nextCursor\\": null,\\n    \\"truncated\\": false\\n  }\\n}"
+      "text": "{\\n  \\"card\\": {\\n    \\"id\\": \\"card-1\\",\\n    \\"number\\": 1,\\n    \\"folderId\\": \\"cards-a\\",\\n    \\"title\\": \\"기존 카드\\",\\n    \\"status\\": \\"todo\\",\\n    \\"archived\\": false,\\n    \\"version\\": 1,\\n    \\"outcome\\": null,\\n    \\"links\\": {\\n      \\"outgoing\\": [],\\n      \\"incoming\\": []\\n    },\\n    \\"assigneeKind\\": \\"session\\",\\n    \\"assigneeAgentId\\": null,\\n    \\"assigneeSessionId\\": \\"header-session\\",\\n    \\"assigneeUserId\\": null,\\n    \\"now\\": null,\\n    \\"items\\": [],\\n    \\"closeWhen\\": \\"review\\",\\n    \\"blockedKind\\": null,\\n    \\"blockedDetail\\": null\\n  },\\n  \\"available\\": {\\n    \\"request\\": true,\\n    \\"brief\\": false,\\n    \\"attachments\\": false,\\n    \\"comments\\": 1,\\n    \\"notes\\": 0,\\n    \\"reports\\": 1,\\n    \\"sessions\\": 1,\\n    \\"now_history\\": 0\\n  },\\n  \\"changeToken\\": \\"<random-id>\\",\\n  \\"questions\\": {\\n    \\"items\\": [\\n      {\\n        \\"id\\": \\"seed-question\\",\\n        \\"cardId\\": \\"card-1\\",\\n        \\"sessionId\\": \\"header-session\\",\\n        \\"text\\": \\"기존 질문\\",\\n        \\"options\\": null,\\n        \\"askedAt\\": \\"<time>\\",\\n        \\"answer\\": null,\\n        \\"answeredAt\\": null,\\n        \\"answeredBy\\": null,\\n        \\"title\\": null,\\n        \\"kind\\": \\"choice\\",\\n        \\"attachments\\": [],\\n        \\"selectedOption\\": null,\\n        \\"revision\\": 1,\\n        \\"revisedAt\\": null,\\n        \\"optionDetails\\": []\\n      }\\n    ],\\n    \\"nextCursor\\": null,\\n    \\"truncated\\": false\\n  }\\n}"
     }
   ],
   "structuredContent": {
@@ -140,12 +140,18 @@ exports[`card orchestrator MCP roundtrip > preserves get success 1`] = `
       "status": "todo",
       "archived": false,
       "version": 1,
+      "outcome": null,
+      "links": {
+        "outgoing": [],
+        "incoming": []
+      },
       "assigneeKind": "session",
       "assigneeAgentId": null,
       "assigneeSessionId": "header-session",
       "assigneeUserId": null,
       "now": null,
       "items": [],
+      "closeWhen": "review",
       "blockedKind": null,
       "blockedDetail": null
     },
@@ -193,11 +199,11 @@ exports[`card orchestrator MCP roundtrip > preserves internal no session 1`] = `
   "content": [
     {
       "type": "text",
-      "text": "caller session id is required for card mutation. Send x-soulstream-agent-session-id."
+      "text": "Caller session required"
     }
   ],
   "structuredContent": {
-    "error": "caller session id is required for card mutation. Send x-soulstream-agent-session-id."
+    "error": "Caller session required"
   },
   "isError": true
 }"
@@ -533,11 +539,11 @@ exports[`card orchestrator MCP roundtrip > preserves version conflict 1`] = `
   "content": [
     {
       "type": "text",
-      "text": "folder card version conflict: card-1 expected version 999, actual version 1"
+      "text": "카드 #1의 판이 바뀌었습니다(읽은 판 999, 지금 판 1). get_card로 다시 읽고 새 version으로 다시 부르세요."
     }
   ],
   "structuredContent": {
-    "error": "folder card version conflict: card-1 expected version 999, actual version 1",
+    "error": "카드 #1의 판이 바뀌었습니다(읽은 판 999, 지금 판 1). get_card로 다시 읽고 새 version으로 다시 부르세요.",
     "code": "CARD_VERSION_CONFLICT"
   },
   "isError": true
@@ -564,11 +570,11 @@ exports[`card orchestrator MCP roundtrip > preserves work no execution 1`] = `
   "content": [
     {
       "type": "text",
-      "text": "Current work execution required; orchestration purpose cannot start work"
+      "text": "이 세션에는 카드 실행 신원이 없어 start_card_work를 쓸 수 없습니다. 카드 실행으로 뜬 담당 세션만 부를 수 있으니, 상태만 바꾸려면 set_card_status(running)를 쓰세요."
     }
   ],
   "structuredContent": {
-    "error": "Current work execution required; orchestration purpose cannot start work"
+    "error": "이 세션에는 카드 실행 신원이 없어 start_card_work를 쓸 수 없습니다. 카드 실행으로 뜬 담당 세션만 부를 수 있으니, 상태만 바꾸려면 set_card_status(running)를 쓰세요."
   },
   "isError": true
 }"

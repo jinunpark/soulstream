@@ -2,6 +2,7 @@ import type { FastifyRequest } from "fastify";
 
 import { isRecord } from "@soulstream/wire-schema/json-record";
 import {
+  folderPolicy,
   isBoardFolderAllowed,
   normalizeBoardAccess,
   visibleBoardFolderIds,
@@ -60,7 +61,41 @@ export function createSessionStreamEventFilter(
       return filterSessionDeletedEvent(event, access, feedOnly, options.repository);
     }
 
+    if (access.restricted && (event.type === "card_updated" || event.type === "folder_updated")) {
+      const folders = await options.repository.listFoldersForAccess();
+      return filterFolderDeltaEvent(event, visibleBoardFolderIds(access, folders));
+    }
+
     return event;
+  };
+}
+
+function filterFolderDeltaEvent(
+  event: SessionStreamEvent,
+  visibleFolderIds: ReadonlySet<string>,
+): SessionStreamEvent | null {
+  const isVisible = (value: unknown) => typeof value === "string" && visibleFolderIds.has(value);
+  if (!isVisible(event.folderId)) return null;
+  if (event.type === "folder_updated") return event;
+
+  const card = isRecord(event.card) ? event.card : null;
+  if (event.removedFromScope === true || (card !== null && !isVisible(card.folderId))) {
+    return {
+      type: "card_updated",
+      cardId: event.cardId,
+      folderId: event.folderId,
+      ...(event.version !== undefined ? { version: event.version } : {}),
+      changeScopes: ["deleted"],
+      removedFromScope: true,
+      ...(event.lastEventId !== undefined ? { lastEventId: event.lastEventId } : {}),
+    };
+  }
+  const { sourceFolderId, card: _card, ...visible } = event;
+  const { dependsOn: _crossFolderDependencies, ...visibleCard } = card ?? {};
+  return {
+    ...visible,
+    ...(isVisible(sourceFolderId) ? { sourceFolderId } : {}),
+    ...(card === null ? {} : { card: visibleCard }),
   };
 }
 
@@ -103,6 +138,27 @@ async function filterCatalogUpdatedEvent(
     const scopedFolders = visibleFolderIds
       ? filterFoldersByVisibleIds(folders, visibleFolderIds)
       : folders;
+    const items = filterCatalogDeltaEntries(event.board_items_delta, assignmentFolderId, visibleFolderIds, feedExcludedFolderIds);
+    if (visibleFolderIds) {
+      const targets = [];
+      for (const [key, item] of Object.entries(items)) {
+        if (!isRecord(item)) continue;
+        const kind = stringOrNull(item.itemType) ?? stringOrNull(item.item_type);
+        const id = stringOrNull(item.itemId) ?? stringOrNull(item.item_id);
+        if (!kind && !id && !folderPolicy(access)) continue;
+        if (!kind || !id) items[key] = null;
+        else if (kind === "subfolder") {
+          if (!visibleFolderIds.has(id)) items[key] = null;
+        } else targets.push({key, kind, id});
+      }
+      if (targets.length) {
+        const folders = await repository.boardTargetFolders?.(targets);
+        for (const {key} of targets) {
+          const target = folders?.get(key);
+          if (!target || !visibleFolderIds.has(target)) items[key] = null;
+        }
+      }
+    }
     return {
       ...event,
       folders: scopedFolders,
@@ -112,12 +168,7 @@ async function filterCatalogUpdatedEvent(
         visibleFolderIds,
         feedExcludedFolderIds,
       ),
-      board_items_delta: filterCatalogDeltaEntries(
-        event.board_items_delta,
-        (value) => assignmentFolderId(value),
-        visibleFolderIds,
-        feedExcludedFolderIds,
-      ),
+      board_items_delta: items,
     };
   }
 
@@ -157,7 +208,7 @@ function filterCatalogDeltaEntries(
     const folderId = resolveFolderId(value);
     if (
       (visibleFolderIds !== undefined
-        && (folderId === null || !visibleFolderIds.has(folderId)))
+        && !visibleFolderIds.has(folderId ?? ""))
       || (folderId !== null && feedExcludedFolderIds?.has(folderId) === true)
     ) {
       return [id, null];

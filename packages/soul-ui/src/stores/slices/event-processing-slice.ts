@@ -4,6 +4,8 @@ import type { SessionNotice } from "@soulstream/wire-schema/session-feed-contrac
 import type { EventTreeNode, SoulSSEEvent } from "@shared/types";
 import type { DashboardState, DashboardActions } from "../dashboard-store-types";
 import { pendingChatSendMatchesEvent } from "../pending-chat-send-match";
+import { forgetChatDelivery } from "../chat-outbox";
+import { withoutPendingChatSends } from "./pending-chat-send-slice";
 import {
   createProcessingContext,
 } from "../processing-context";
@@ -11,7 +13,7 @@ import {
   processEventsBatch,
 } from "../event-processor";
 import { applyClaudeRuntimeEvent } from "../../lib/claude-runtime-projection";
-import { flattenTree } from "../../lib/flatten-tree";
+import { flattenTree, trackEventTree } from "../../lib/flatten-tree";
 import { projectPersistentChatDisplayMessages } from "../../lib/persistent-jev-candidates";
 import { groupMessages } from "../../lib/grouping";
 import {
@@ -19,19 +21,35 @@ import {
   detailEventToSessionNotice,
 } from "../../shared/browser-notices";
 
-function clearMatchingPendingChatSend(
+function deliveredPendingChatSends(
   pendingChatSends: DashboardState["pendingChatSends"],
   sessionId: string | null,
   events: Array<{ event: SoulSSEEvent }>,
+): string[] {
+  const waiting = sessionId ? [...pendingChatSends[sessionId] ?? []] : [];
+  const delivered: string[] = [];
+  for (const { event } of events) {
+    const index = waiting.findIndex((pending) => pendingChatSendMatchesEvent(pending, event));
+    if (index !== -1) delivered.push(...waiting.splice(index, 1).map((pending) => pending.id));
+  }
+  return delivered;
+}
+
+function settlePendingChatSends(
+  state: DashboardState,
+  composerStore: ChatSessionStoreApi | undefined,
+  events: Array<{ event: SoulSSEEvent }>,
 ): DashboardState["pendingChatSends"] | undefined {
-  if (!sessionId) return undefined;
-  const pending = pendingChatSends[sessionId];
-  if (!pending) return undefined;
-  const delivered = events.some(({ event }) => pendingChatSendMatchesEvent(pending, event));
-  if (!delivered) return undefined;
-  const next = { ...pendingChatSends };
-  delete next[sessionId];
-  return next;
+  const sessionId = state.activeSessionKey;
+  const source = composerStore?.getState().pendingChatSends ?? state.pendingChatSends;
+  const delivered = deliveredPendingChatSends(source, sessionId, events);
+  if (!sessionId || delivered.length === 0) return undefined;
+  if (composerStore) {
+    for (const id of delivered) composerStore.getState().removePendingChatSend(sessionId, id);
+    return undefined;
+  }
+  for (const id of delivered) forgetChatDelivery(sessionId, id);
+  return withoutPendingChatSends(state.pendingChatSends, sessionId, delivered);
 }
 
 /**
@@ -113,7 +131,7 @@ export function createEventProcessingSlice(
 
   // --- SSE 이벤트 배치 처리 ---
 
-  processEvents: (events) => {
+  processEvents: (events, noticeText) => {
     if (events.length === 0) return;
 
     const state = get();
@@ -129,15 +147,8 @@ export function createEventProcessingSlice(
       state.activeSessionSummary,
       state.lastEventId,
     );
-    const matchingPendingChatSends = clearMatchingPendingChatSend(
-      composerStore?.getState().pendingChatSends ?? state.pendingChatSends,
-      state.activeSessionKey,
-      events,
-    );
-    const pendingChatSends = composerStore ? undefined : matchingPendingChatSends;
-    if (composerStore && matchingPendingChatSends && state.activeSessionKey) {
-      composerStore.getState().setPendingChatSend(state.activeSessionKey, null);
-    }
+    trackEventTree(result.root);
+    const pendingChatSends = settlePendingChatSends(state, composerStore, events);
 
     // prompt_suggestion: clear → set 순서. 같은 배치에 둘 다 있을 때 새 값이 정본이 됨.
     const composerActions = composerStore?.getState() ?? get();
@@ -153,8 +164,8 @@ export function createEventProcessingSlice(
 
     const notices = result.notifications.flatMap((event) => {
       const source = events.find((item) => item.event === event);
-      const notice = source
-        ? detailEventToSessionNotice(event, source.eventId, state.activeSessionKey)
+      const notice = source && noticeText
+        ? detailEventToSessionNotice(event, source.eventId, state.activeSessionKey, noticeText)
         : null;
       return notice ? [notice] : [];
     });
@@ -192,7 +203,7 @@ export function createEventProcessingSlice(
   // 쓰면 연속 tool 그룹 병합 시 grouped는 0개 늘었는데 firstItemIndex는 N만큼 줄어
   // 좌표가 어긋난다 (flashing + 끝 도달 실패의 원인).
   // (eventId dedup은 processEventsBatch 내부에서 처리됨)
-  processHistoryEvents: (events) => {
+  processHistoryEvents: (events, direction = "older") => {
     if (events.length === 0) return { addedCount: 0 };
 
     const state = get();
@@ -224,15 +235,8 @@ export function createEventProcessingSlice(
         state.lastEventId,
         true,
       );
-      const matchingPendingChatSends = clearMatchingPendingChatSend(
-        composerStore?.getState().pendingChatSends ?? state.pendingChatSends,
-        state.activeSessionKey,
-        events,
-      );
-      const pendingChatSends = composerStore ? undefined : matchingPendingChatSends;
-      if (composerStore && matchingPendingChatSends && state.activeSessionKey) {
-        composerStore.getState().setPendingChatSend(state.activeSessionKey, null);
-      }
+      trackEventTree(result.root);
+      const pendingChatSends = settlePendingChatSends(state, composerStore, events);
       const nextClaudeRuntime = events.reduce(
         (runtime, item) => applyClaudeRuntimeEvent(runtime, item.event),
         state.claudeRuntime,
@@ -258,6 +262,10 @@ export function createEventProcessingSlice(
         : beforeGrouped;
       addedGrouped = afterGrouped - beforeGrouped;
 
+      // 앞(prepend)으로 붙는 쪽만 firstItemIndex 좌표를 민다. 아래로 잇는 쪽은
+      // 기존 행 인덱스를 그대로 둬야 보던 말풍선이 밀리지 않는다.
+      const prependsRows = direction === "older" || direction === "around";
+
       set({
         ...(pendingChatSends ? { pendingChatSends } : {}),
         ...(result.updated
@@ -266,15 +274,20 @@ export function createEventProcessingSlice(
               treeVersion: state.treeVersion + 1,
               // tree와 같은 set() 안에서 atomic 갱신 — Zustand subscribe 1회로
               // ChatView 1렌더 사이클 정합 보장 (async batching 무의존).
-              chatPrependedCount: state.chatPrependedCount + addedGrouped,
+              ...(prependsRows
+                ? { chatPrependedCount: state.chatPrependedCount + addedGrouped }
+                : {}),
             }
           : {}),
         ...(nextClaudeRuntime !== state.claudeRuntime
           ? { claudeRuntime: nextClaudeRuntime }
           : {}),
-        // history prepend의 result.maxEventId는 과거 ID라 작을 수 있다. 라이브 SSE의
+        // older 페이지의 result.maxEventId는 과거 ID라 작을 수 있다. 라이브 SSE의
         // 큰 lastEventId가 prepend로 줄어들면 이후 라이브 dedup이 무력화되므로 max로 보호.
-        lastEventId: Math.max(state.lastEventId, result.maxEventId),
+        // around/newer 창은 라이브 위치가 아니므로 커서를 진행시키지 않는다.
+        ...(direction === "older"
+          ? { lastEventId: Math.max(state.lastEventId, result.maxEventId) }
+          : {}),
       });
     } finally {
       // 라이브 SSE 텍스트 스트림 보존을 위해 항상 복원.

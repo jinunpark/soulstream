@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { access, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import nodeProcess from "node:process";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { Logger } from "pino";
 import type { ResolvedMcpServer } from "../../mcp_config_service.js";
 import type { ModelCatalogConfig } from "@soulstream/model-catalog";
@@ -18,7 +19,7 @@ import type {
   SSEEventPayload,
 } from "../protocol.js";
 import { withScratchWorkspaceEnv } from "../scratch_workspace_env.js";
-import { antigravityMcpGatewayUpstreams, writeAntigravityAgentDefinition, writeAntigravityMcpGatewayConfig } from "./agent_definition.js";
+import { antigravityMcpGatewayUpstreams, writeAntigravityMcpGatewayConfig } from "./agent_definition.js";
 import { antigravityTurnCostUsd } from "../list_price.js";
 import {
   addAntigravityUsage,
@@ -28,10 +29,11 @@ import {
   type AntigravityGenerationUsage,
 } from "./events.js";
 import { resolveAntigravityMcpGatewayLaunch } from "./mcp_schema_proxy_launch.js";
-import { antigravityGatewayServerName } from "./mcp_gateway.js";
+import { antigravityGatewayServerName, antigravityInternalServerName } from "./mcp_gateway.js";
+import { isSoulstreamInternalMcpServer } from "../soulstream_internal_mcp.js";
 import { antigravityArguments, antigravityUserMessage } from "./params.js";
 import { launchAntigravityProcess } from "./process.js";
-import { materializeAntigravityRestrictedBundle, writeAntigravityRestrictedBundle } from "./restricted_bundle.js";
+import { antigravityWorkspacePaths, prepareAntigravityWorkspaceLink, writeAntigravityDefaultWorkspace } from "./default_workspace.js";
 
 export interface AntigravityAdapterOptions {
   workspaceDir: string;
@@ -108,27 +110,30 @@ export class AntigravityEngineAdapter implements EnginePort {
     if (this.executing) throw new Error("Antigravity engine already has an active turn");
     this.executing = true;
     const resumeStructure = Boolean(params.resumeSessionId) && params.systemPrompt === undefined;
+    const internalServerName = this.options.resolvedMcpServers?.find(
+      server => isSoulstreamInternalMcpServer({ name: server.name, type: server.type }),
+    )?.name;
     const mapper = new AntigravityEventMapper(
       randomUUID(),
       Boolean(params.resumeSessionId),
       antigravityGatewayServerName(this.options.agentId),
       this.options.getModelCatalog,
       params.resumeSessionId,
+      internalServerName === undefined ? undefined
+        : { alias: antigravityInternalServerName(this.options.agentId), name: internalServerName },
     );
-    let agentSelection: { name: string } | undefined;
-    let removeDefinitions: (() => Promise<void>) | undefined;
     let process: ReturnType<typeof launchAntigravityProcess> | undefined;
     try {
       if (!this.options.executablePath) throw new Error("Antigravity CLI not found; configure AGY_CLI_PATH or install agy on this node");
       if (!params.agentSessionId) throw new Error("Antigravity agentSessionId is required");
       const sessionDirectory = this.options.sessionDirectory ?? runnerProcessPaths(this.options.stateDirectory!, params.agentSessionId).sessionDirectory;
-      // Validate effort before writing anything containing session credentials.
-      antigravityArguments(params, join(sessionDirectory, "antigravity.log"));
+      antigravityArguments(params, join(sessionDirectory, "antigravity.log"), undefined, sessionDirectory);
       await mkdir(sessionDirectory, { recursive: true, mode: 0o700 });
       const gatewayConfigPath = join(sessionDirectory, "antigravity-mcp-gateway.json");
       if (params.useMcp !== false) {
         await writeAntigravityMcpGatewayConfig(gatewayConfigPath, antigravityMcpGatewayUpstreams({
           resolvedMcpServers: this.options.resolvedMcpServers, useMcp: params.useMcp, logger: this.logger,
+          disallowedTools: params.disallowedTools ?? this.options.disallowedTools,
         }));
       }
       const effectiveAllowedTools = params.allowedTools ?? this.options.allowedTools;
@@ -136,42 +141,45 @@ export class AntigravityEngineAdapter implements EnginePort {
       const restrictedAllowedTools = effectivePermissionMode === "dontAsk" && Array.isArray(effectiveAllowedTools)
         ? effectiveAllowedTools
         : undefined;
-      if (restrictedAllowedTools) {
-        const policyDirectory = join(sessionDirectory, "antigravity-tool-policy");
-        if (!params.resumeSessionId) {
-          if (params.systemPrompt === undefined) throw new Error("이 세션은 첫 턴에서 대화를 만들지 못했습니다. 새 세션을 시작해 주십시오.");
-          const bundle = await writeAntigravityRestrictedBundle({
-            directory: policyDirectory,
-            agentId: this.options.agentId,
-            agentSessionId: params.agentSessionId,
-            systemPrompt: params.systemPrompt,
-            gatewayConfigPath,
-            resolvedMcpServers: this.options.resolvedMcpServers,
-            internalMcpUrl: this.options.internalMcpUrl,
-            useMcp: params.useMcp,
-            mcpGatewayLaunch: resolveAntigravityMcpGatewayLaunch(import.meta.url, nodeProcess.execPath),
-            allowedTools: restrictedAllowedTools,
-            disallowedTools: params.disallowedTools ?? this.options.disallowedTools,
-            profileWorkspaceDir: this.options.profileWorkspaceDir ?? this.options.workspaceDir,
-            logger: this.logger,
-          });
-          agentSelection = { name: bundle.mainName };
-        }
-        const materialized = await materializeAntigravityRestrictedBundle(policyDirectory);
-        removeDefinitions = materialized.remove;
-      } else if (!params.resumeSessionId) {
-        if (params.systemPrompt === undefined) throw new Error("이 세션은 첫 턴에서 대화를 만들지 못했습니다. 새 세션을 시작해 주십시오.");
-        const written = await writeAntigravityAgentDefinition({
-          agentId: this.options.agentId, agentSessionId: params.agentSessionId, systemPrompt: params.systemPrompt, gatewayConfigPath,
-          resolvedMcpServers: this.options.resolvedMcpServers, internalMcpUrl: this.options.internalMcpUrl,
-          useMcp: params.useMcp, mcpGatewayLaunch: resolveAntigravityMcpGatewayLaunch(import.meta.url, nodeProcess.execPath),
-          logger: this.logger,
-        });
-        agentSelection = { name: written.name };
-        removeDefinitions = written.remove;
+      const markerPath = join(sessionDirectory, "antigravity-default-conversation");
+      let markedConversation: string | undefined;
+      try { markedConversation = await readFile(markerPath, "utf8"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      if (params.resumeSessionId && params.resumeSessionId !== markedConversation
+        && params.resumeSessionId !== params.antigravityDefaultConversationId) {
+        throw new Error("Antigravity conversation is not recorded as a default conversation; start a new generation");
+      }
+      if (!params.resumeSessionId) await rm(markerPath, { force: true });
+      const paths = antigravityWorkspacePaths(await realpath(sessionDirectory), await realpath(this.workspaceDir), homedir());
+      let instructionsPresent = true;
+      try { await access(join(paths.physical, "instructions", "chunk-000000.txt")); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        instructionsPresent = false;
+      }
+      const fresh = !params.resumeSessionId || !instructionsPresent;
+      if (fresh && params.systemPrompt === undefined) {
+        throw new Error(params.resumeSessionId
+          ? "Antigravity workspace instructions are missing; rebuild the session context before starting"
+          : "이 세션은 첫 턴에서 대화를 만들지 못했습니다. 새 세션을 시작해 주십시오.");
+      }
+      await prepareAntigravityWorkspaceLink(paths);
+      const workspaceDirectory = paths.addDir;
+      if (paths.fallback) this.logger.warn({ cwd: this.workspaceDir, workspaceDirectory }, "Antigravity workspace order fallback: ordered path is not suitable for the profile workspace");
+      await writeAntigravityDefaultWorkspace({
+        directory: paths.physical, fresh,
+        agentId: this.options.agentId, agentSessionId: params.agentSessionId,
+        systemPrompt: params.systemPrompt ?? "", gatewayConfigPath,
+        resolvedMcpServers: this.options.resolvedMcpServers, internalMcpUrl: this.options.internalMcpUrl,
+        useMcp: params.useMcp, mcpGatewayLaunch: resolveAntigravityMcpGatewayLaunch(import.meta.url, nodeProcess.execPath),
+        allowedTools: restrictedAllowedTools, disallowedTools: params.disallowedTools ?? this.options.disallowedTools,
+        parentConversationFile: resolve(markerPath),
+        protectedPaths: [resolve(sessionDirectory), paths.physical, paths.ordered],
+        profileWorkspaceDir: this.options.profileWorkspaceDir ?? this.options.workspaceDir, logger: this.logger,
+      });
+      if (params.resumeSessionId) await writeFile(markerPath, params.resumeSessionId, { mode: 0o600 });
       process = launchAntigravityProcess({ executablePath: this.options.executablePath,
-        args: antigravityArguments(params, join(sessionDirectory, "antigravity.log"), agentSelection),
+        args: antigravityArguments(params, join(sessionDirectory, "antigravity.log"), undefined, workspaceDirectory),
         cwd: this.workspaceDir,
         env: withScratchWorkspaceEnv(
           Object.fromEntries(Object.entries(this.options.processEnv).filter(
@@ -181,9 +189,12 @@ export class AntigravityEngineAdapter implements EnginePort {
         ),
         input: antigravityUserMessage(params.prompt), logger: this.logger,
       });
-      const cleanedUp = process.done.then(async () => await removeDefinitions?.());
+      const cleanedUp = process.done;
       this.active = { process, cleanedUp };
-      for await (const raw of process.events) for (const event of mapper.accept(raw)) yield engineEventFrame(event);
+      for await (const raw of process.events) for (const event of mapper.accept(raw)) {
+        if (event.type === "session") await writeFile(markerPath, event.session_id, { mode: 0o600 });
+        yield engineEventFrame(event);
+      }
       const exit = await process.done;
       await cleanedUp;
       const terminalEvents = mapper.terminal(exit, process.interruptSignalled);
@@ -225,7 +236,6 @@ export class AntigravityEngineAdapter implements EnginePort {
       }
     } catch (error) {
       if (process) { process.interrupt(); await process.done; }
-      await removeDefinitions?.();
       const usage = addAntigravityUsage(this.usageCarry, mapper.usage);
       const firstCall = this.firstCallCarry ?? mapper.firstCall ?? undefined;
       const generationUsage = this.mergeGenerationUsage(mapper, resumeStructure);
@@ -246,7 +256,6 @@ export class AntigravityEngineAdapter implements EnginePort {
     } finally {
       // If a frame consumer stops early, keep ownership until the CLI closes.
       if (process) { process.interrupt(); await process.done; }
-      await removeDefinitions?.();
       this.active = undefined;
       this.executing = false;
     }

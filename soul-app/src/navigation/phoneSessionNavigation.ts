@@ -1,3 +1,4 @@
+import { translate } from '../i18n/appI18n';
 import { Alert } from 'react-native';
 import { useSearchStore } from '../store/searchStore';
 import { resolvePlannerSessionFolder } from '../lib/planner-folder-workspace';
@@ -36,6 +37,7 @@ export function openPhoneChat(
   focusEventId?: number,
   storyOpenRequestId?: number,
   usageEntry?: 'notification',
+  cardChat?: boolean,
 ): boolean {
   latestSearchOpenRequest += 1;
   const tabs = navigation.getParent();
@@ -53,6 +55,7 @@ export function openPhoneChat(
       sessionId,
       ...(returnTab === undefined ? {} : { returnTab }),
       ...(usageEntry === undefined ? {} : { usageEntry }),
+      ...(cardChat ? { cardChat } : {}),
       ...(focusEventId === undefined ? {} : { focusEventId }),
       ...(storyOpenRequestId === undefined ? {} : { storyOpenRequestId }),
     },
@@ -60,22 +63,29 @@ export function openPhoneChat(
   return true;
 }
 
-/** Keep the resolved task on the Folder stack, then open the exact chat result. */
-export async function openPhoneSearchSession(
+/** 인앱 세션 링크: 폴더를 거치지 않고 그 대화를 연다. */
+export function openPhoneSearchSession(
   navigation: PhoneStackNavigation,
   sessionId: string,
   focusEventId?: number,
   storyOpenRequestId?: number,
+): boolean {
+  return openPhoneChat(navigation, sessionId, focusEventId, storyOpenRequestId);
+}
+
+/** 앱 밖 링크: 연결된 과제의 폴더를 연 뒤 그 대화를 연다. */
+export async function openPhoneSearchSessionFromRoot(
+  navigation: PhoneRootNavigation,
+  sessionId: string,
+  focusEventId?: number,
   onResolutionFailure?: () => void,
 ): Promise<boolean> {
   const requestId = ++latestSearchOpenRequest;
-  const tabs = navigation.getParent();
-  if (!tabs) return false;
   try {
     const folder = await resolvePlannerSessionFolder(sessionId);
     if (requestId !== latestSearchOpenRequest) return false;
     if (folder) {
-      tabs.navigate('FolderTab', {
+      navigation.navigate('FolderTab', {
         screen: 'FolderWorkspace',
         params: {
           folderPageId: folder.page.id,
@@ -89,27 +99,16 @@ export async function openPhoneSearchSession(
       onResolutionFailure();
     } else {
       Alert.alert(
-        '폴더 연결을 확인하지 못했습니다',
-        '세션을 열지 않았습니다. 잠시 후 다시 시도해 주세요.',
+        translate('app-shell:phoneSessionNavigation.couldntVerifyTheLinkedFolder'),
+        translate('app-shell:phoneSessionNavigation.theSessionDidntOpenTryAgainShortly'),
       );
     }
     return false;
   }
-  return openPhoneChat(navigation, sessionId, focusEventId, storyOpenRequestId);
-}
-
-export function openPhoneSearchSessionFromRoot(
-  navigation: PhoneRootNavigation,
-  sessionId: string,
-  focusEventId?: number,
-  onResolutionFailure?: () => void,
-): Promise<boolean> {
-  return openPhoneSearchSession(
+  return openPhoneChat(
     { getParent: () => navigation },
     sessionId,
     focusEventId,
-    undefined,
-    onResolutionFailure,
   );
 }
 

@@ -11,7 +11,7 @@ import {
 } from "../soulstream_internal_mcp.js";
 import { ANTIGRAVITY_AGENT_TOOLS } from "./agent_tools.js";
 import { ANTIGRAVITY_MCP_GATEWAY_CONFIG_ENV, type AntigravityMcpProxyLaunch } from "./mcp_schema_proxy_launch.js";
-import { antigravityGatewayServerName, type AntigravityMcpGatewayUpstream } from "./mcp_gateway.js";
+import { antigravityGatewayServerName, antigravityInternalServerName, type AntigravityMcpGatewayUpstream } from "./mcp_gateway.js";
 
 export interface DefinitionOptions {
   agentId: string;
@@ -31,15 +31,24 @@ export interface DefinitionOptions {
   bodySuffix?: string;
 }
 
-function mcpServers(options: DefinitionOptions): object[] {
+interface AntigravityMcpServer {
+  name: string;
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export function antigravityMcpServers(options: DefinitionOptions): AntigravityMcpServer[] {
   if (options.useMcp === false) return [];
-  const servers: object[] = [];
+  const servers: AntigravityMcpServer[] = [];
   for (const server of options.resolvedMcpServers ?? []) {
     const name = server.name;
     if (!name || !isSoulstreamInternalMcpServer({ name, type: server.type })) continue;
     if (!("url" in server) || !server.url) throw new Error(`Antigravity MCP server ${name} requires a URL`);
     if (!options.internalMcpUrl) throw new Error("Antigravity internal MCP URL is required");
-    servers.push({ name, url: normalizeSoulstreamInternalMcpUrl(options.internalMcpUrl),
+    servers.push({ name: antigravityInternalServerName(options.agentId), url: normalizeSoulstreamInternalMcpUrl(options.internalMcpUrl),
       headers: mergeSoulstreamAgentSessionHeader(server.headers, options.agentSessionId) });
   }
   const launch = options.mcpGatewayLaunch;
@@ -52,6 +61,7 @@ function mcpServers(options: DefinitionOptions): object[] {
 export function antigravityMcpGatewayUpstreams(options: {
   resolvedMcpServers?: ResolvedMcpServer[];
   useMcp?: boolean;
+  disallowedTools?: readonly string[];
   logger: Pick<Logger, "warn">;
 }): AntigravityMcpGatewayUpstream[] {
   if (options.useMcp === false) return [];
@@ -65,6 +75,12 @@ export function antigravityMcpGatewayUpstreams(options: {
       options.logger.warn({ serverName: name }, "Antigravity skips unsupported SSE MCP server");
       continue;
     }
+    const prefix = `mcp__${name}__`;
+    const disabledTools = (options.disallowedTools ?? [])
+      .filter(tool => tool.startsWith(prefix))
+      .map(tool => tool.slice(prefix.length))
+      .filter(tool => tool.length > 0);
+    const disabled = disabledTools.length ? { disabled_tools: disabledTools } : {};
     if (server.type === "stdio") {
       if (!server.command || server.full_command) throw new Error(`Antigravity MCP server ${name} requires command and args`);
       servers.push({ name, upstream: {
@@ -72,12 +88,12 @@ export function antigravityMcpGatewayUpstreams(options: {
         ...(server.args !== undefined ? { args: server.args } : {}),
         ...(server.env !== undefined ? { env: server.env } : {}),
         ...(server.cwd !== undefined ? { cwd: server.cwd } : {}),
-      } });
+      }, ...disabled });
       continue;
     }
     if (!server.url) throw new Error(`Antigravity MCP server ${name} requires a URL`);
     servers.push({ name, upstream: { type: "streamable_http", url: server.url,
-      ...(server.headers !== undefined ? { headers: server.headers } : {}) } });
+      ...(server.headers !== undefined ? { headers: server.headers } : {}) }, ...disabled });
   }
   return servers;
 }
@@ -96,7 +112,7 @@ export function antigravityAgentDefinitionText(options: DefinitionOptions): { na
   const name = antigravityDefinitionName(options.agentSessionId);
   const frontmatter = stringify({ name, description: "Soulstream session instructions", mainAgent: true,
     subagent: false, tools: [...(options.tools ?? ANTIGRAVITY_AGENT_TOOLS)],
-    ...(options.hooks ? { hooks: [...options.hooks] } : {}), mcpServers: mcpServers(options) });
+    ...(options.hooks ? { hooks: [...options.hooks] } : {}), mcpServers: antigravityMcpServers(options) });
   return { name, text: `---\n${frontmatter}---\n${options.systemPrompt}${options.bodySuffix ?? ""}\n` };
 }
 
@@ -162,25 +178,13 @@ function subagentToolNames(tools: unknown): string[] {
 }
 
 export interface AntigravitySubagentListing {
-  originalName: string;
-  invokeName: string;
+  name: string;
   description: string;
 }
 
 export function antigravitySubagentSection(entries: readonly AntigravitySubagentListing[]): string {
   if (entries.length === 0) return "";
   const lines = entries.map(entry =>
-    `- ${entry.originalName} → ${entry.invokeName}: ${entry.description.replace(/\s+/g, " ").trim()}`);
-  return `\n## 하위 에이전트\n\n${lines.join("\n")}\n`;
-}
-
-export function antigravitySubagentDefinitionText(options: {
-  name: string;
-  description: string;
-  tools: readonly string[];
-  body: string;
-}): string {
-  const frontmatter = stringify({ name: options.name, description: options.description,
-    mainAgent: false, subagent: true, model: "inherit", tools: [...options.tools] });
-  return `---\n${frontmatter}---\n${options.body}`;
+    `- ${entry.name}: ${entry.description.replace(/\s+/g, " ").trim()}`);
+  return `\n## 하위 에이전트\n\ninvoke_subagent를 호출할 때 TypeName "research", Role에 아래 이름을 넣고 Prompt에는 작업만 쓴다. Workspace와 Model은 생략한다. 하위 에이전트 지침은 자동 주입된다.\n${lines.join("\n")}\n`;
 }

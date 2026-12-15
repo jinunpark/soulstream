@@ -6,7 +6,7 @@ import { rowToStateValue } from '../src/cards/state/card_state_value.js';
 import { type CardDecision, decideCardTransition } from '../src/cards/state/card_decision.js';
 import { generateKeyBetween } from '@soulstream/fractional-position';
 import { assigneeToFields } from '../src/cards/control_plane/card_models.js';
-import { questionCardNow, checkCardReviewAsk, reviewCardNowFromCheckedAsk, makeCardNow, openCardItemFix } from '../src/cards/card_item_rules.js';
+import { assignmentChangedCardNow, questionCardNow, checkCardReviewAsk, reviewCardNowFromCheckedAsk, makeCardNow, openCardItemFix } from '../src/cards/card_item_rules.js';
 import { verificationWaitNow } from '../src/cards/card_verification_wait.js';
 import { formatLimitResumeClock } from '../src/cards/card_limit_auto_resume.js';
 import { mergedCloseNow } from '../src/cards/card_maintenance_tx.js';
@@ -15,8 +15,6 @@ import { formatCardDecisionRejection } from '../src/cards/state/card_decision_er
 import type { CardCommand } from '../src/cards/state/card_decision_facts.js';
 import type { DecisionObservation } from './card-decision-observation.js';
 import { resolveCardQuestionAnswer } from '../src/cards/card_question_rules.js';
-// 녹화된 표본은 이 설치 기본값으로 판정됐다. 운영 조립도 같은 값을 판정 입력으로 넘긴다.
-const DEFAULT_EXECUTION_NODE_ID='eiaserinnys';
 const METHODS:Record<string,CardCommand['type']>={createCardTx:'CREATE',addCommentTx:'ADD_COMMENT',createCard:'CREATE',setCardStatus:'SET_STATUS',requestCardReview:'REQUEST_REVIEW',resumeBlockedCardOnHumanInput:'HUMAN_INPUT',askQuestion:'ASK_QUESTION',answerQuestion:'ANSWER_QUESTION',withdrawQuestion:'WITHDRAW_QUESTION',addComment:'ADD_COMMENT',startCardWork:'START_WORK',recordExecution:'CONFIRM_EXECUTION',recordDispatch:'DISPATCH',blockCardForLimit:'BLOCK_FOR_LIMIT',resumeLimitedCard:'RESUME_SHORT_LIMIT',resumeDispatchedCard:'RESUME_LONG_LIMIT',resumeVerificationCard:'RESUME_VERIFICATION',noteMissingAssignee:'NOTE_MISSING',bulkSetCardStatus:'BULK_SET_STATUS',mergeCards:'MERGE_SOURCE',patchCard:'PATCH_CARD_CONTROL',updateUnstartedCard:'UPDATE_UNSTARTED',saveExecutionSettings:'SAVE_EXECUTION_SETTINGS'};
 /** Reconstruct SQL boundary results from their recorded rows. This adapter never
  * reads observed after or result to select an outcome or any write. */
@@ -24,17 +22,19 @@ export function predictObservation(r:DecisionObservation) {
  const row=r.before as any, c:{type:CardCommand['type'];[key:string]:any}={...r.command,type:METHODS[r.method]!},actor=r.actor;
  // 운영 answerQuestion처럼 답 꼴(mode)을 저장될 답 글과 고른 안으로 풀어 기계에 넘긴다.
  if(c.type==='ANSWER_QUESTION'&&'mode' in c)Object.assign(c,resolveCardQuestionAnswer(undefined,c as never,false));
- if(c.type==='ADD_COMMENT')c.entrance=r.method==='addCommentTx'?'followup':'direct';
+ if(c.type==='ADD_COMMENT'){
+  c.entrance=r.method==='addCommentTx'?'followup':'direct';
+  if(c.entrance==='direct'&&actor.kind==='agent'&&c.mode===undefined&&c.kind===undefined)c.mode='reply';
+ }
  const reads=r.evidence.decisionReads as any;
  const session=(id:unknown)=>reads.sessions.find((s:any)=>s.session_id===id);
  const worker=session(actor.sessionId);
  if(c.type==='CREATE'&&actor.kind==='agent'&&actor.sessionId&&c.assignee===undefined)c.assignee={kind:'agent',agentId:worker.agent_id};
  const evidence={
   ...humanCardEvidence(r.evidence.claimableSessions as {session_id:string}[],actor.sessionId,reads.userInputAfterLastReply),
-  ...serverCardEvidence({rows:reads as ServerEvidenceRows,card:row??{},command:c,actorSessionId:actor.sessionId,checkedAt:r.checkedAt,
-   requests:r.evidence.executionRequests as {state:string}[],dispatches:r.evidence.dispatches as any[],
-   claimCandidates:r.evidence.claimableSessions as {session_id:string}[],resumeAt:r.evidence.limitAutoResumeAt?new Date(String(r.evidence.limitAutoResumeAt)):null,
-   defaultNodeId:DEFAULT_EXECUTION_NODE_ID}),
+  ...serverCardEvidence({rows:reads as ServerEvidenceRows,card:row??{},command:c,actorSessionId:actor.sessionId,
+   requests:r.evidence.executionRequests as {state:string}[],
+   claimCandidates:r.evidence.claimableSessions as {session_id:string}[],resumeAt:r.evidence.limitAutoResumeAt?new Date(String(r.evidence.limitAutoResumeAt)):null}),
  };
  if(c.type in CARD_REMAINING_EVIDENCE_STAGES)Object.assign(evidence,remainingCardEvidence({
   loaded:CARD_REMAINING_EVIDENCE_STAGES[c.type as keyof typeof CARD_REMAINING_EVIDENCE_STAGES],
@@ -61,13 +61,19 @@ export function predictObservation(r:DecisionObservation) {
  },lazy:{
  'queue.new':()=>generateKeyBetween(reads.cards.filter((card:any)=>card.status==='queued'&&!card.archived&&card.id!==row?.id).sort((a:any,b:any)=>a.queue_position_key<b.queue_position_key?-1:a.queue_position_key>b.queue_position_key?1:a.id.localeCompare(b.id)).at(-1)?.queue_position_key??null,null),
  'formatted.question':()=>questionCardNow(row.now??null,c.text??'',stamp,actor.sessionId),
- 'formatted.review':()=>reviewCardNowFromCheckedAsk(row.now??null,checkedAsk,stamp,actor.sessionId),
+ 'formatted.review':()=>{const now=reviewCardNowFromCheckedAsk(row.now??null,checkedAsk,stamp,actor.sessionId);return now&&c.reviewer==='supervisor'?{...now,turn:'outside'}:now;},
+ 'formatted.promotion':()=>reviewCardNowFromCheckedAsk(row.now??null,row.now?.ask??undefined,stamp,actor.sessionId),
+ 'formatted.supervisorReview':()=>row.now?{...row.now,turn:'outside'}:null,
  'formatted.verification':()=>verificationWaitNow(c.waitingFor.trim(),new Date(c.wakeAt),at,actor.sessionId),
  'formatted.limitDetail':()=>evidence.resumeAt?`사용량 한도, ${formatLimitResumeClock(new Date(String(evidence.resumeAt)))} 자동 재개`:'세션 사용량 한도',
- 'formatted.limit':()=>evidence.resumeAt?makeCardNow({text:`사용량 한도로 멈춤, ${formatLimitResumeClock(new Date(String(evidence.resumeAt)))}에 저절로 이어집니다`,turn:'outside'},stamp,null):null,
- 'formatted.limitResume':()=>makeCardNow({text:'담당이 이어서 진행합니다',turn:'agent'},stamp,null),
- 'formatted.verificationResume':()=>makeCardNow({text:'담당이 기다리던 것을 확인합니다',turn:'agent'},stamp,c.sessionId??null),
- 'formatted.replacement':()=>makeCardNow({text:'담당이 바뀌어 자동 재개 예약을 해제했습니다',turn:'agent'},stamp,actor.sessionId),
+ 'formatted.limit':()=>{
+  if(!evidence.resumeAt)return null;
+  const resumeAt=new Date(String(evidence.resumeAt));
+  return makeCardNow({text:`사용량 한도로 멈춤, ${formatLimitResumeClock(resumeAt)}에 저절로 이어집니다`,turn:'outside'},stamp,null,{code:'limitWait',params:{resumeAt:resumeAt.toISOString()}});
+ },
+ 'formatted.limitResume':()=>makeCardNow({text:'담당이 이어서 진행합니다',turn:'agent'},stamp,null,{code:'limitResumed'}),
+ 'formatted.verificationResume':()=>makeCardNow({text:'담당이 기다리던 것을 확인합니다',turn:'agent'},stamp,c.sessionId??null,{code:'verificationResumed'}),
+ 'formatted.replacement':()=>assignmentChangedCardNow(stamp,actor.sessionId),
  'formatted.merge':()=>mergedCloseNow(reads.cards.find((card:any)=>card.id===c.targetCardId),stamp,actor.sessionId),
  'formatted.items':()=>openCardItemFix(row.items??[],c.itemId),
  }};

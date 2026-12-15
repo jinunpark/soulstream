@@ -1,12 +1,5 @@
-/**
- * SettingFieldWidget — 설정 필드 입력 위젯
- *
- * value_type(str/int/float/bool/csv)별 입력 분기,
- * sensitive 마스킹(show/hide 토글),
- * read_only disabled, hot_reloadable 인디케이터를 제공한다.
- */
-
-import { useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { useId, useState, type MouseEvent, type ReactNode } from "react";
 import { cn, Input } from "@seosoyoung/soul-ui";
 import { Eye, EyeOff, RotateCcw } from "lucide-react";
 
@@ -73,6 +66,7 @@ function SensitiveInput({
   onChange: (v: string) => void;
   disabled: boolean;
 }) {
+  const { t } = useTranslation();
   const [visible, setVisible] = useState(false);
 
   return (
@@ -89,7 +83,7 @@ function SensitiveInput({
         type="button"
         onClick={() => setVisible(!visible)}
         className="p-1 text-muted-foreground hover:text-foreground transition-colors"
-        title={visible ? "숨기기" : "보기"}
+        title={visible ? t("admin.config.hide") : t("admin.config.show")}
       >
         {visible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
       </button>
@@ -151,6 +145,11 @@ function FieldInput({
   );
 }
 
+const focusControl = (controlId: string) => (event: MouseEvent) => {
+  event.preventDefault();
+  document.getElementById(controlId)?.focus();
+};
+
 export function SettingFieldWidget({
   field,
   value,
@@ -159,6 +158,7 @@ export function SettingFieldWidget({
   interactionBlocked = false,
   saving,
   controlSlot,
+  controlId,
   statusSlot,
 }: {
   field: SettingField;
@@ -169,24 +169,30 @@ export function SettingFieldWidget({
   /** PAS callers pass false while idle to keep the status slot and row geometry stable. */
   saving?: boolean;
   controlSlot?: ReactNode;
+  controlId?: string;
   statusSlot?: ReactNode;
 }) {
+  const { t } = useTranslation();
+  const LabelElement = controlId ? "label" : "span";
+  const switchRow = field.value_type === "bool" && controlSlot === undefined;
+  const input = <FieldInput field={field} value={value} onChange={onChange} interactionBlocked={interactionBlocked} />;
   return (
     <div
       data-testid="config-field-row"
       className={cn(
-        "grid grid-cols-1 gap-2 items-start px-1 py-1.5 rounded-floor sm:grid-cols-[minmax(0,1fr)_minmax(16rem,1.2fr)]",
+        "grid gap-2 items-start px-1 py-1.5 rounded-floor",
+        switchRow ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(16rem,1.2fr)]",
         className,
       )}
     >
       <div className={cn("min-w-0", field.read_only && "opacity-60")}>
-        <div className="flex items-center gap-1">
-          <span className="text-xs font-medium text-foreground truncate">
+        <div className={cn("flex items-center gap-1", switchRow && "min-h-5")}>
+          <LabelElement htmlFor={controlId} onClick={controlId ? focusControl(controlId) : undefined} className={cn("text-xs font-medium text-foreground", switchRow ? "min-w-0 [overflow-wrap:anywhere] [word-break:var(--locale-word-break,keep-all)]" : "truncate")}>
             {field.label}
-          </span>
+          </LabelElement>
           {!field.hot_reloadable && !field.read_only && (
             <span
-              title="재시작 후 적용"
+              title={t("admin.config.restart")}
               className="shrink-0 text-muted-foreground"
             >
               <RotateCcw className="h-3 w-3" />
@@ -197,11 +203,17 @@ export function SettingFieldWidget({
           {field.description}
         </p>
       </div>
-      {controlSlot ?? (saving === undefined ? <FieldInput field={field} value={value} onChange={onChange} interactionBlocked={interactionBlocked} /> : <div className="relative min-w-0">
-        <FieldInput field={field} value={value} onChange={onChange} interactionBlocked={interactionBlocked} />
-        {saving ? <span role="status" className="pointer-events-none absolute inset-y-0 right-0 flex items-center text-xs text-muted-foreground">저장 중…</span> : null}
+      {controlSlot ?? (saving === undefined ? input : <div className={cn("relative min-w-0", switchRow && "shrink-0")}>
+        {input}
+        {saving ? <span role="status" className={cn("pointer-events-none absolute inset-y-0 flex items-center text-xs text-muted-foreground", switchRow ? "right-full mr-2 whitespace-nowrap" : "right-0")}>{t("admin.config.saving")}</span> : null}
       </div>)}
-      {statusSlot ? <div className="col-start-1 sm:col-start-2">{statusSlot}</div> : null}
+      {statusSlot ? <div className={switchRow ? "col-span-2" : "col-start-1 sm:col-start-2"}>{statusSlot}</div> : null}
     </div>
   );
+}
+
+export function SettingSelectRow({ label, children }: { label: string; children(controlId: string): ReactNode }) {
+  const controlId = useId();
+  const field: SettingField = { key: controlId, field_name: controlId, label, description: "", value: "", value_type: "str", sensitive: false, hot_reloadable: true, read_only: false };
+  return <SettingFieldWidget field={field} value="" onChange={() => undefined} controlId={controlId} controlSlot={<div className="min-w-0">{children(controlId)}</div>} />;
 }

@@ -14,30 +14,30 @@ const expectedV3DialogConsumers = [
   "FolderArchiveDialog.tsx",
   "FolderDetailArchiveDialog.tsx",
   "ProjectDialog.tsx",
-  "RitualModal.tsx",
   "SessionSuccessionModal.tsx",
   "FolderMoveDialog.tsx",
   "FolderParentMoveDialog.tsx",
   "FrameLoadingReviewSample.tsx",
   "V3ContextMenu.tsx",
+  "V3SearchModal.tsx",
 ] as const;
 
 const sharedV3DialogConsumers = [
   "../components/AccessLinksTab.tsx",
+  "../components/AntigravityConsentDialog.tsx",
   "../components/ConfigModal.tsx",
+  "../components/DirectorySettings.tsx",
   "../components/InboundWebhooksSection.tsx",
+  "../components/LoginSettingsTab.tsx",
   "../components/OutboundWebhooksSection.tsx",
   "../components/OwnedAgentsTab.tsx",
-  "../components/SearchModal.tsx",
   "../components/UserManagementTab.tsx",
 ] as const;
 
 const soulUiDialogConsumers = [
   "../../../packages/soul-ui/src/components/AttachmentViewer.tsx",
   "../../../packages/soul-ui/src/components/FileAttachmentPreview.tsx",
-  "../../../packages/soul-ui/src/components/FolderContextMenu.tsx",
   "../../../packages/soul-ui/src/components/FolderDialog.tsx",
-  "../../../packages/soul-ui/src/components/FolderSettingsDialog.tsx",
   "../../../packages/soul-ui/src/components/MarkdownDeleteDialog.tsx",
   "../../../packages/soul-ui/src/components/RenameSessionDialog.tsx",
   "../../../packages/soul-ui/src/components/SessionContextMenu.tsx",
@@ -85,7 +85,6 @@ describe("v3 modal shell contract", () => {
 
   it("keeps only mobile context menus on the explicit bottom-sheet exception", () => {
     expect(read("./V3ContextMenu.tsx")).toContain("bottomStickOnMobile");
-    expect(read("../../../packages/soul-ui/src/components/FolderContextMenu.tsx")).toContain("bottomStickOnMobile");
     expect(read("../../../packages/soul-ui/src/components/SessionContextMenu.tsx")).toContain("bottomStickOnMobile");
   });
 
@@ -93,32 +92,30 @@ describe("v3 modal shell contract", () => {
     expect(read("./v3-context-succession.css")).not.toMatch(
       /\.v3-succession-modal\s*\{[^}]*border-radius/s,
     );
-    expect(read("./ritual.css")).not.toMatch(/\.v3-ritual-modal\s*\{[^}]*border-radius/s);
   });
 
   it("orders the new-session sections and exposes the bounded document preview", () => {
     const source = read("./SessionSuccessionModal.tsx");
-    const initialInstruction = source.indexOf('aria-label="초기 지시"');
-    const executionEnvironment = source.indexOf('<CreationDisclosure title="실행 환경"');
-    const materials = source.indexOf('<CreationDisclosure title="함께 전달할 자료"');
+    const initialInstruction = source.indexOf('aria-label={t("sessions.initialInstruction")}');
+    const executionEnvironment = source.indexOf('<CreationDisclosure title={t("sessions.environment")}');
+    const materials = source.indexOf('<CreationDisclosure title={t("sessions.sharedMaterials")}');
 
     expect(initialInstruction).toBeGreaterThanOrEqual(0);
     expect(executionEnvironment).toBeGreaterThanOrEqual(0);
     expect(materials).toBeGreaterThanOrEqual(0);
     expect(initialInstruction).toBeLessThan(executionEnvironment);
     expect(executionEnvironment).toBeLessThan(materials);
-    expect(source).toMatch(/<CreationDisclosure title="실행 환경"[\s\S]*?<AgentNodeAssignmentFields/);
-    expect(source).toMatch(/<CreationDisclosure title="함께 전달할 자료"[\s\S]*?<strong>보드 문서<\/strong>/);
-    expect(source).toContain("<ProjectAtomFields request={atomRequest} value={atomDraft}");
-    expect(source).toMatch(/<strong>추가 참고 자료<\/strong>[\s\S]*?setAtomDraft\(\{ \.\.\.atomValue \}\)/);
+    expect(source).toMatch(/<CreationDisclosure title=\{t\("sessions\.environment"\)\}[\s\S]*?<AgentNodeAssignmentFields/);
+    expect(source).toMatch(/<CreationDisclosure title=\{t\("sessions\.sharedMaterials"\)\}[\s\S]*?<strong>\{t\("sessions\.boardDocuments"\)\}<\/strong>/);
+    expect(source).toContain("<ReferencePicker request={atomRequest} value={atomDraft.value}");
+    expect(source).toMatch(/<strong>\{t\("sessions\.references"\)\}<\/strong>[\s\S]*?openAtom\(null, event\.currentTarget\)/);
     expect(source).not.toContain("추가 지침");
     expect(source).not.toContain("기본 지침");
     expect(source).not.toContain("실행 에이전트");
+    expect(source).toMatch(/<div className="v3-material-documents">[\s\S]*?documentOptions\.map/);
+    expect(read("./v3-folder-settings.css")).toMatch(/\.v3-material-documents\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s);
     expect(source).toContain("initialInstruction,");
     expect(source).not.toContain("buildSessionInitiationPrompt");
     expect(source).not.toContain("./session-initiation-prompt");
-    expect(read("./v3-context-succession.css")).toMatch(
-      /\.v3-succession-document-options\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s,
-    );
   });
 });

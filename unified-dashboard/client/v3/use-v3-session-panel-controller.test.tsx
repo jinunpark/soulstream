@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
-import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { useCardBoardNoticeOpen } from "./notification-open";
+import { act, useState } from "react";
+import { type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useDashboardStore, type SessionSummary } from "@seosoyoung/soul-ui";
 import { useV3SessionPanelController } from "./use-v3-session-panel-controller";
@@ -8,6 +9,7 @@ import { useCardStore } from "@seosoyoung/soul-ui/cards/card-store";
 import { reviewCard } from "./components-review-fixtures";
 import { acceptV3SessionStreamEvent, invalidateV3, resetV3InvalidationForTest } from "./v3-live-invalidation-plane";
 import { useCardMembership } from "./use-card-membership";
+import { createDomView, enableReactAct } from "../tests/dom_test_helpers";
 
 const cardRequest = vi.hoisted(() => vi.fn());
 vi.mock("@seosoyoung/soul-ui/cards/card-api", () => ({ cardRequest }));
@@ -15,24 +17,31 @@ vi.mock("@seosoyoung/soul-ui/cards/card-api", () => ({ cardRequest }));
 const owner:SessionSummary={agentSessionId:"owner",displayName:"담당 세션",status:"completed",eventCount:1,folderId:"folder-1"};
 const linked:SessionSummary={agentSessionId:"linked",displayName:"소속 세션",status:"completed",eventCount:1,folderId:"folder-1",cardId:"card-1"};
 const folder={folderId:"folder-1"} as never;
-const openCard=vi.fn(),clearCard=vi.fn(),selectFolder=vi.fn(async()=>undefined),clearFolder=vi.fn(),setChatOpen=vi.fn(),notify=vi.fn();
+const openCard=vi.fn(),clearCard=vi.fn(),selectFolder=vi.fn(async(_task: unknown)=>undefined),clearFolder=vi.fn(),setChatOpen=vi.fn(),notify=vi.fn();
 let host:HTMLDivElement,root:Root;
 
 function Harness({session}:{session:SessionSummary}){
+  const [opened, setOpened] = useState(false);
+  const clear = () => { clearFolder(); setOpened(false); };
+  const notice = useCardBoardNoticeOpen({
+    mobileMode: false, mobileTab: "today", setMobileTab: vi.fn(), setChatOpen,
+    clearFolder: clear, focusMain: vi.fn(), openSession: (target): Promise<boolean> => controller.openSession(target),
+  });
   const controller=useV3SessionPanelController({api:{} as never,catalog:{sessionList:[session]} as never,currentFolderEntries:[folder],acknowledgedReviewIds:new Set(),
-    onSelectFolder:selectFolder,onClearFolder:clearFolder,setChatOpen,notify,openCard,clearCard});
-  return <button onClick={()=>void controller.openFeedSession(session)}>select feed row</button>;
+    onSelectFolder:async task => { await selectFolder(task); setOpened(true); },onClearFolder:clear,onStandaloneSessionOpened:target => notice.markSession(target,null),setChatOpen,notify,openCard,clearCard});
+  return opened ? <button onClick={notice.closeSession}>폴더 대화 닫기</button> :
+    <button onClick={()=>void controller.openFeedSession(session)}>카드 보드</button>;
 }
 
 async function click(session:SessionSummary){await act(()=>root.render(<Harness session={session}/>));await act(()=>host.querySelector("button")!.click());}
 
 beforeEach(()=>{
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  enableReactAct();
   cardRequest.mockReset();openCard.mockReset();clearCard.mockReset();selectFolder.mockClear();clearFolder.mockClear();setChatOpen.mockClear();notify.mockClear();
   useDashboardStore.setState({catalog:null,drafts:{}});
   useCardStore.getState().reset();
   resetV3InvalidationForTest();
-  host=document.createElement("div");document.body.append(host);root=createRoot(host);
+  ({ container: host, root } = createDomView());
 });
 afterEach(async()=>{await act(()=>root.unmount());host.remove();vi.restoreAllMocks();(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;});
 
@@ -103,12 +112,19 @@ it.each(["folder","catalog"] as const)("falls back during and after %s changes r
   expect(cardRequest.mock.calls.filter(call=>call[0]==="/api/cards?includeCompleted=true")).toHaveLength(2);
 });
 
-it("clears an old card before the existing folder path handles a session without a card",async()=>{
+it("opens a card-less session in its folder",async()=>{
   cardRequest.mockResolvedValue({cards:[]});
   await click(owner);
   expect(clearCard).toHaveBeenCalledTimes(1);
   expect(selectFolder).toHaveBeenCalledWith(folder);
+  expect(clearFolder).not.toHaveBeenCalled();
   expect(openCard).not.toHaveBeenCalled();
+  expect(useDashboardStore.getState().activeSessionKey).toBe("owner");
+  expect(setChatOpen).toHaveBeenCalledWith(true);
+  expect(host.textContent).toBe("폴더 대화 닫기");
+  await act(() => host.querySelector("button")!.click());
+  expect(host.textContent).toBe("카드 보드");
+  expect(useDashboardStore.getState().activeSessionKey).toBeNull();
 });
 
 it("reports card-list failure without treating it as a no-card session",async()=>{

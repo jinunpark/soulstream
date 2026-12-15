@@ -10,8 +10,8 @@ const key = (r: Row): AgentCredential => ({ id: String(r.id), agentId: String(r.
   lastUsedAt: nullableDate(r.last_used_at), revokedAt: nullableDate(r.revoked_at) });
 async function credential(sql: FolderContentQuerySql, hash: string): Promise<CredentialRecord | null> {
   const rows = await sql`SELECT c.id,c.agent_id,c.created_at,c.last_used_at,c.revoked_at,
-    a.owner_email,a.name,a.enabled,a.created_at AS agent_created_at,a.updated_at AS agent_updated_at
-    FROM external_agent_credentials c JOIN external_agents a ON a.id=c.agent_id WHERE c.token_hash=${hash}`;
+    u.email AS owner_email,a.name,(a.enabled AND NOT u.disabled) AS enabled,a.created_at AS agent_created_at,a.updated_at AS agent_updated_at
+    FROM external_agent_credentials c JOIN external_agents a ON a.id=c.agent_id JOIN users u ON u.id=a.owner_user_id WHERE c.token_hash=${hash}`;
   const r = rows[0];
   return r ? { ...key(r), agent: agent({ ...r, id: r.agent_id, created_at: r.agent_created_at, updated_at: r.agent_updated_at }) } : null;
 }
@@ -23,7 +23,7 @@ export class SqlOwnedAgentRepository implements OwnedAgentRepository {
   async find(id: string) { const sql = await this.resolver.resolveSql();
     const rows = await sql`SELECT * FROM external_agents WHERE id=${id}`; return rows[0] ? agent(rows[0]) : null; }
   async create(email: string, name: string) { const sql = await this.resolver.resolveSql();
-    return agent((await sql`INSERT INTO external_agents(owner_email,name) VALUES(${email},${name}) RETURNING *`)[0]!); }
+    return agent((await sql`INSERT INTO external_agents(owner_user_id,owner_email,name) VALUES((SELECT id FROM users WHERE email=${email}),${email},${name}) RETURNING *`)[0]!); }
   async update(id: string, email: string, input: { name?: string; enabled?: boolean }) {
     const sql = await this.resolver.resolveSql();
     const rows = await sql`UPDATE external_agents SET name=COALESCE(${input.name ?? null},name),
@@ -52,7 +52,7 @@ export class SqlOwnedAgentRepository implements OwnedAgentRepository {
           throw new OwnedAgentError(409, "Existing connection belongs to another owner or is disabled/revoked");
         return existing;
       }
-      const a = agent((await tx`INSERT INTO external_agents(owner_email,name) VALUES(${email},${name}) RETURNING *`)[0]!);
+      const a = agent((await tx`INSERT INTO external_agents(owner_user_id,owner_email,name) VALUES((SELECT id FROM users WHERE email=${email}),${email},${name}) RETURNING *`)[0]!);
       const c = key((await tx`INSERT INTO external_agent_credentials(agent_id,token_hash,created_by)
         VALUES(${a.id},${hash},${email}) RETURNING id,agent_id,created_at,last_used_at,revoked_at`)[0]!);
       return { ...c, agent: a };

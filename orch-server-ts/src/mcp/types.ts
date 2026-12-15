@@ -1,6 +1,5 @@
 import type { SessionActionCommandRouteOptions } from "../session/session_action_command_routes.js";
 import type { RecurringJobHostRouteOptions } from "../recurring-jobs/recurring_job_host_routes.js";
-import type { CardOrchestrationRouteOptions } from "../cards/card_orchestration_routes.js";
 import type { NodeSnapshotRouteOptions } from "../node/node_snapshot_routes.js";
 import type { NodeAgentProfileRouteOptions, NodeAgentProfileProvider } from "../node/node_agent_profile_routes.js";
 import type { CogitoRouteOptions } from "../cogito/cogito_routes.js";
@@ -31,6 +30,8 @@ import type {
 } from "../node/event_ingress_delivery_latency.js";
 
 export interface McpCallContext {
+  /** Assigned only by the authenticated host, never parsed from tool arguments. */
+  systemCaller?: true;
   signal?: AbortSignal;
   principal: "internal" | "external";
   callerSessionId: string | null;
@@ -43,6 +44,13 @@ export interface McpCallContext {
 }
 
 export interface McpHostOptions {
+  workerRepositories?: () => Promise<Pick<import("../control_plane/persistence_host_runtime.js").PersistenceHostRepositories, "sessionReadComposites" | "sessionReads" | "worktrees">>;
+  legacyServiceAccess?: "on" | "off" | undefined;
+  systemBearerToken?: string | undefined;
+  systemTimezone?: () => string;
+  app?: import("fastify").FastifyInstance;
+  resolveOwnerAccess?: (email: string) => Promise<BoardAccess>;
+  isAdminEmail?: import("../admin/admin_access.js").AdminAccessProvider["isAdminEmail"];
   resolveSessionOwner?: import("../session/session_owner.js").SessionOwnerResolver;
   ownedAgents?: import("../owned-agents/service.js").OwnedAgentService;
   sessionMessages?: SessionActionCommandRouteOptions;
@@ -70,7 +78,6 @@ export interface McpHostOptions {
   /** Node pairing credentials; `null` is explicit outside production composition. */
   nodeCredentials: import("../node_credentials/types.js").NodeCredentialResolver | null;
   recurringJobs: RecurringJobHostRouteOptions;
-  cardOrchestration: CardOrchestrationRouteOptions;
   cluster: {
     nodes: NodeSnapshotRouteOptions;
     nodeAgentProfiles: NodeAgentProfileRouteOptions;
@@ -82,7 +89,7 @@ export interface McpHostOptions {
     };
     cogito: CogitoRouteOptions;
     sessions: SessionCommandRouteOptions;
-    readSession(sessionId: string): Promise<{ folder_id?: string | null } | null>;
+    readSession(sessionId: string): Promise<{ folder_id?: string | null; node_id?: string | null; agent_id?: string | null } | null>;
     /** event ingress 읽기 전용 조회 도구의 자리. 없는 host는 그 도구에서만 오류를 낸다. */
     eventIngress?: {
       listDeadLetters(input: EventIngressDeadLetterListInput): Promise<EventIngressDeadLetterListResult>;
@@ -101,6 +108,7 @@ export interface McpHostOptions {
     workDispatchServiceProvider?: (authorizeFolder: (folderId: string, actor: DispatchWorkActor) => Promise<void>) => Promise<CardWorkDispatchService>;
     runConfirm?: { intervalMs: number; timeoutMs: number } };
   board: {
+    resolveMoveAccess?: (email: string) => Promise<BoardAccess>;
     host: FlatFolderContentHost;
     getSession: (id: string) => Promise<{ folder_id: string | null } | null>;
     listAgentProfiles: NodeAgentProfileProvider["listAgentProfiles"];

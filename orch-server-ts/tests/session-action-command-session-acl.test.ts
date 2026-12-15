@@ -141,15 +141,12 @@ function createProductionProviders(
   } as unknown as LiveOrchestratorProviderBundle;
 }
 
-/**
- * Mirrors the live dashboard access provider: it resolves the user ACL from the
- * body caller_info.email, so a service-token completion notification carrying
- * an unregistered email would be denied without the service-bearer bypass.
- */
-function createEmailAclApp() {
+// Exercise production worker authentication with a member who cannot see the target.
+function createEmailAclApp(cardServiceProvider?: () => Promise<unknown>, legacyServiceAccess: "on" | "off" = "off") {
+  const appConfig = { ...config, legacyServiceAccess, systemBearerToken: "system" };
   const policy = {
-    resolveAccess: async (request: FastifyRequest | ServiceCaller) => {
-      if (isServiceCaller(request)) return { restricted: false, allowedFolderIds: [] };
+    resolveAccess: async (request: FastifyRequest | ServiceCaller, context?: { accessEmail?: string | null }) => {
+      if (isServiceCaller(request)) return { restricted: true, allowedFolderIds: context?.accessEmail === "member@example.com" ? ["folder-allowed"] : [] };
       const email = callerInfoEmail(request);
       if (email === "allowed@example.com") {
         return { restricted: true, allowedFolderIds: ["folder-allowed"] };
@@ -179,51 +176,39 @@ function createEmailAclApp() {
     type: "intervene_ack",
     status: "ok",
   }));
+  const register = vi.fn(async () => ({ conflict: false }));
   const nodeCredentials: NodeCredentialResolver = {
     resolve: (token) => (token === "node-token"
       ? { credential_id: "credential-1", node_id: "node-1", company_pc: false }
       : null),
     onRevoked: () => () => {},
   };
-  const options = buildProductionRouteOptions(
-    config,
-    RUNTIME_STUB,
-    createProductionProviders(accessProvider, {
+  const options = buildProductionRouteOptions({
+    config: appConfig,
+    runtime: RUNTIME_STUB,
+    providers: createProductionProviders(accessProvider, {
       router: { routeExistingSessionPendingCommand, respond } as never,
       bridge: { sendPendingCommand } as never,
     }),
-    async () => ({
+    resolveMcpSessionOwner: async id => id === "member" ? { ownerEmail: "member@example.com", callerInfo: {} } : null,
+    persistenceRepositoryProvider: async () => ({
+      sessionReads: { getSession: async (id: string) => ({ session_id: id, node_id: "node-1", folder_id: "folder-other", created_by_user_id: "owner" }) },
       persistentReports: { acceptReply: async () => ({ action: "none" }) },
-      deliveries: { register: async () => ({ conflict: false }) },
+      deliveries: { register },
     }) as never,
-    {} as never,
+    usageSummary: {} as never,
     nodeCredentials,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    "test-node",
-  );
+    cardServiceProvider: cardServiceProvider as never,
+    defaultExecutionNodeId: () => "node-a",
+  });
   const app = createApp({
-    config,
+    config: appConfig,
     productionAuth: options.productionAuth,
     sessionActionCommandRoutes: options.sessionActionCommandRoutes,
     sessionBackgroundScheduleRoutes: options.sessionBackgroundScheduleRoutes,
     sessionCommandRoutes: options.sessionCommandRoutes,
   });
-  return { app, routeExistingSessionPendingCommand, respond };
+  return { app, routeExistingSessionPendingCommand, respond, options, register };
 }
 
 function callerInfoEmail(request: FastifyRequest): string | null {
@@ -236,6 +221,23 @@ function callerInfoEmail(request: FastifyRequest): string | null {
 }
 
 describe("session folder ACL on session action, background, and respond routes", () => {
+  it("resumes another blocked assigned card after recording a direct message", async () => {
+    const current = { id: "current", version: 2, archived: false, status: "running", assignee_kind: "session", assignee_session_id: "owner" };
+    const blocked = { id: "blocked", version: 7, archived: false, status: "blocked", blocked_kind: "question", assignee_kind: "session", assignee_session_id: "owner" };
+    const cards = {
+      getDirectInputCardId: vi.fn(async () => "current"),
+      getAssignedCardContext: vi.fn(async () => ({ cards: [{ id: "current", status: "running" }, { id: "blocked", status: "blocked" }] })),
+      getCard: vi.fn(async (id: string) => ({ card: id === "current" ? current : blocked })),
+      addComment: vi.fn(async () => ({})),
+      resumeBlockedCardOnHumanInput: vi.fn(async () => ({})),
+    };
+    const { app, options } = createEmailAclApp(async () => cards);
+    await options.sessionActionCommandRoutes!.onHumanSessionInput!("owner", "계속", { source: "browser", user_id: "a@b" });
+    expect(cards.addComment).toHaveBeenCalledOnce();
+    expect(cards.resumeBlockedCardOnHumanInput).toHaveBeenCalledWith({ cardId: "blocked", expectedVersion: 7 });
+    await app.close();
+  });
+
   it("denies a restricted account outside its folders on every guarded route", async () => {
     const { app, routeExistingSessionPendingCommand, respond } = createAclApp();
 
@@ -258,7 +260,7 @@ describe("session folder ACL on session action, background, and respond routes",
     await app.close();
   });
 
-  it("allows a restricted account inside its folders and the service token everywhere", async () => {
+  it("allows members inside their folders and limits worker turns to relays", async () => {
     const { app, routeExistingSessionPendingCommand, respond } = createAclApp();
 
     const intervene = await app.inject({
@@ -290,18 +292,21 @@ describe("session folder ACL on session action, background, and respond routes",
     expect(background.statusCode).toBe(200);
     expect(respondAllowed.statusCode).toBe(200);
 
-    const serviceIntervene = await app.inject({
+    expect(routeExistingSessionPendingCommand).toHaveBeenCalledTimes(3);
+    expect(respond).toHaveBeenCalledTimes(1);
+    const worker = createEmailAclApp();
+    const serviceIntervene = await worker.app.inject({
       method: "POST",
       url: "/api/sessions/sess-denied/intervene",
-      headers: { authorization: SERVICE_AUTHORIZATION },
+      headers: { "x-soulstream-node-id": "node-1", authorization: SERVICE_AUTHORIZATION },
       payload: { text: "hello" },
     });
-    const serviceBackground = await app.inject({
+    const serviceBackground = await worker.app.inject({
       method: "GET",
       url: "/api/sessions/sess-denied/schedules",
       headers: { authorization: SERVICE_AUTHORIZATION },
     });
-    const serviceRespond = await app.inject({
+    const serviceRespond = await worker.app.inject({
       method: "POST",
       url: "/api/sessions/sess-denied/respond",
       headers: { authorization: SERVICE_AUTHORIZATION },
@@ -310,9 +315,11 @@ describe("session folder ACL on session action, background, and respond routes",
 
     expect(serviceIntervene.statusCode).toBe(200);
     expect(serviceBackground.statusCode).toBe(200);
-    expect(serviceRespond.statusCode).toBe(200);
-    expect(routeExistingSessionPendingCommand).toHaveBeenCalledTimes(5);
-    expect(respond).toHaveBeenCalledTimes(2);
+    expect(serviceRespond.statusCode).toBe(403);
+    expect(serviceRespond.json()).toMatchObject({ error: { code: "SESSION_ACCESS_DENIED" } });
+    expect(worker.routeExistingSessionPendingCommand).toHaveBeenCalledTimes(2);
+    expect(worker.respond).not.toHaveBeenCalled();
+    await worker.app.close();
 
     await app.close();
   });
@@ -355,31 +362,15 @@ describe("session folder ACL on session action, background, and respond routes",
       },
     } as unknown as LiveOrchestratorProviderBundle;
 
-    const options = buildProductionRouteOptions(
+    const options = buildProductionRouteOptions({
       config,
-      RUNTIME_STUB,
+      runtime: RUNTIME_STUB,
       providers,
-      async () => ({}) as never,
-      {} as never,
-      null,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      "test-node",
-    );
+      persistenceRepositoryProvider: async () => ({}) as never,
+      usageSummary: {} as never,
+      nodeCredentials: null,
+      defaultExecutionNodeId: () => "node-a",
+    });
 
     const guard = options.sessionActionCommandRoutes?.accessProvider;
     expect(guard).toBeDefined();
@@ -391,19 +382,44 @@ describe("session folder ACL on session action, background, and respond routes",
     expect(runtimeCommand).not.toHaveProperty("accessProvider");
   });
 
-  it("lets service-token and node-credential callers through with a body email", async () => {
-    const { app, routeExistingSessionPendingCommand, respond } = createEmailAclApp();
+  it("denies headerless intervention in strict mode", async () => {
+    const { app, routeExistingSessionPendingCommand } = createEmailAclApp();
+    const send = (extra = {}) => app.inject({ method: "POST", url: "/api/sessions/sess-denied/intervene",
+      headers: { authorization: SERVICE_AUTHORIZATION, ...extra }, payload: { text: "done" } });
+    expect((await send()).statusCode).toBe(403);
+    expect((await send({ "x-soulstream-agent-session-id": "agent" })).statusCode).toBe(403);
+    expect(routeExistingSessionPendingCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { authorization: "Bearer system", mode: "off" },
+    { authorization: SERVICE_AUTHORIZATION, mode: "on" },
+  ] as const)("dispatches a bearer-only Haniel intervention once with switch $mode", async ({ authorization, mode }) => {
+    const { app, routeExistingSessionPendingCommand } = createEmailAclApp(undefined, mode);
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/sessions/sess-denied/intervene",
+      headers: { authorization },
+      payload: { text: "done" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(routeExistingSessionPendingCommand).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it("allows authenticated worker relays regardless of body email", async () => {
+    const { app, routeExistingSessionPendingCommand, respond, register } = createEmailAclApp();
 
     const serviceIntervene = await app.inject({
       method: "POST",
       url: "/api/sessions/sess-denied/intervene",
-      headers: { authorization: SERVICE_AUTHORIZATION },
+      headers: { "x-soulstream-node-id": "node-1", authorization: SERVICE_AUTHORIZATION },
       payload: { text: "done", caller_info: { email: "stranger@example.com" } },
     });
     const nodeIntervene = await app.inject({
       method: "POST",
       url: "/api/sessions/sess-denied/intervene",
-      headers: { authorization: "Bearer node-token" },
+      headers: { "x-soulstream-node-id": "node-1", authorization: "Bearer node-token" },
       payload: { text: "done", caller_info: { email: "restricted@example.com" } },
     });
     const serviceInterrupt = await app.inject({
@@ -425,8 +441,15 @@ describe("session folder ACL on session action, background, and respond routes",
 
     expect(serviceIntervene.statusCode).toBe(200);
     expect(nodeIntervene.statusCode).toBe(200);
-    expect(serviceInterrupt.statusCode).toBe(200);
-    expect(serviceRespond.statusCode).toBe(200);
+    expect(register).toHaveBeenCalledTimes(2);
+    expect(register).toHaveBeenNthCalledWith(1, expect.anything(), true);
+    expect(register).toHaveBeenNthCalledWith(2, expect.anything(), true);
+    const missingNode = await app.inject({ method: "POST", url: "/api/sessions/sess-denied/intervene",
+      headers: { authorization: "Bearer node-token" }, payload: { text: "done" } });
+    for (const denied of [serviceInterrupt, serviceRespond, missingNode]) {
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json()).toMatchObject({ error: { code: "SESSION_ACCESS_DENIED" } });
+    }
 
     // The same body email without a service identity still goes through the
     // email-derived user ACL (this is the completion-notifier regression).
@@ -441,9 +464,23 @@ describe("session folder ACL on session action, background, and respond routes",
       error: { code: "SESSION_ACCESS_DENIED" },
     });
 
-    expect(routeExistingSessionPendingCommand).toHaveBeenCalledTimes(3);
-    expect(respond).toHaveBeenCalledTimes(1);
+    expect(routeExistingSessionPendingCommand).toHaveBeenCalledTimes(2);
+    expect(respond).not.toHaveBeenCalled();
 
     await app.close();
   });
+});
+
+it("resolves first-turn card access from the stored session owner", async () => {
+  const { app, options } = createEmailAclApp();
+  const access = (id: string, token: string) => options.folderRoutes!.accessProvider.resolveAccess({
+    method: "GET", routeOptions: { url: "/api/cards/:id" },
+    headers: { authorization: token, "x-soulstream-agent-session-id": id },
+    query: { access_email: "admin@example.com" },
+  } as unknown as FastifyRequest);
+  for (const token of [SERVICE_AUTHORIZATION, "Bearer node-token"]) {
+    await expect(access("member", token)).resolves.toMatchObject({ restricted: true, allowedFolderIds: ["folder-allowed"] });
+    await expect(access("missing", token)).resolves.toMatchObject({ restricted: true, allowedFolderIds: [] });
+  }
+  await app.close();
 });

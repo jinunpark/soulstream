@@ -1,17 +1,13 @@
 import { asRecord } from "@soulstream/wire-schema/json-record";
 import type { NodeRegistryEvent } from "../node/registry.js";
 import type { CardNotification } from "../cards/card_dispatcher.js";
-import type { PersistentReportEntry } from "@soulstream/wire-schema/persistent-report";
 import type { PushNotificationData } from "@soulstream/wire-schema/push-notification";
 import { clip } from "../session/persistent_report_service.js";
+import type { NormalizedUserPreferences } from "../user/user_preferences_routes.js";
 import type { PushRegistrationRepository } from "./push_routes.js";
 import { SessionForegroundObserverTracker } from "./session_foreground_observer_tracker.js";
 
 export { SessionForegroundObserverTracker } from "./session_foreground_observer_tracker.js";
-export {
-  PUSH_NOTIFICATION_DEDUPE_MAX_ENTRIES,
-  PUSH_NOTIFICATION_DEDUPE_TTL_MS,
-} from "./push_notification_dedupe.js";
 
 export type PushDeviceToken = {
   readonly deviceId: string;
@@ -68,6 +64,7 @@ export type PushNotifierOptions = {
     sessionId: string,
   ) => Promise<PushSessionReviewState | undefined>;
   readonly resolveNodeEmail: (nodeId: string) => string | undefined;
+  readonly loadRecipientLanguage?: (email: string) => Promise<NormalizedUserPreferences["language"]>;
   readonly foregroundObservers?: SessionForegroundObserverTracker;
   readonly onInfo?: (event: PushNotificationLogEvent) => void;
   readonly onWarning: (message: string, error?: unknown) => void;
@@ -92,9 +89,43 @@ export type PushNotificationLogEvent = {
     | "llm_session";
 };
 
-export const PUSH_TOOL_INPUT_TTL_MS = 60 * 60_000;
 export const PUSH_EVENT_MAX_AGE_MS = 10 * 60_000;
 const PUSH_BODY_MAX = 100;
+const PUSH_TITLE_PREFIXES = {
+  ko: { question: "확인 요청: ", request: "부탁: ", review: "검수 요청: " },
+  en: { question: "Question: ", request: "Request: ", review: "Review requested: " },
+  ja: { question: "質問：", request: "依頼：", review: "レビュー依頼：" },
+  "zh-Hans": { question: "问题：", request: "请求：", review: "审核请求：" },
+} satisfies Record<NonNullable<NormalizedUserPreferences["language"]>, Record<"question" | "request" | "review", string>>;
+type PushLanguage = keyof typeof PUSH_TITLE_PREFIXES;
+
+const RELOGIN_COPY = {
+  ko: {
+    title: "클로드 계정 다시 로그인 필요",
+    nodeBody: (nodeId, email) => `${nodeId}의 ${email} 계정 자격 갱신이 끊겼습니다. 설정에서 다시 로그인해 주세요.`,
+    centralBody: (email) => `중앙 풀의 ${email} 계정 자격 갱신이 끊겼습니다. 설정에서 다시 로그인해 주세요.`,
+  },
+  en: {
+    title: "Sign in to the Claude account again",
+    nodeBody: (nodeId, email) => `The credentials for ${email} on ${nodeId} could no longer be renewed. Sign in again in Settings.`,
+    centralBody: (email) => `The credentials for ${email} in the central pool could no longer be renewed. Sign in again in Settings.`,
+  },
+  ja: {
+    title: "Claude アカウントへの再ログインが必要です",
+    nodeBody: (nodeId, email) => `${nodeId} の ${email} の認証情報を更新できなくなりました。設定から再ログインしてください。`,
+    centralBody: (email) => `中央プールの ${email} の認証情報を更新できなくなりました。設定から再ログインしてください。`,
+  },
+  "zh-Hans": {
+    title: "需要重新登录 Claude 账号",
+    nodeBody: (nodeId, email) => `${nodeId} 上的 ${email} 账号凭据无法续期。请在设置中重新登录。`,
+    centralBody: (email) => `中央账号池中的 ${email} 账号凭据无法续期。请在设置中重新登录。`,
+  },
+} satisfies Record<PushLanguage, {
+  title: string;
+  nodeBody: (nodeId: string, email: string) => string;
+  centralBody: (email: string) => string;
+}>;
+
 export type CardQuestionPushInput = {
   ownerEmail: string;
   cardId: string;
@@ -105,10 +136,10 @@ export type CardQuestionPushInput = {
   questionTitle?: string | null;
   questionKind?: "choice" | "request" | null;
 };
-function cardQuestionPushTitle(input: CardQuestionPushInput): string {
+function cardQuestionPushTitle(input: CardQuestionPushInput, prefixes: typeof PUSH_TITLE_PREFIXES.ko): string {
   const title = typeof input.questionTitle === "string" && input.questionTitle.trim() !== "" ? input.questionTitle : null;
-  if (title === null) return `확인 요청: ${clip(input.cardTitle, 24)}`;
-  return input.questionKind === "request" ? `부탁: ${title}` : `확인 요청: ${title}`;
+  if (title === null) return prefixes.question + clip(input.cardTitle, 24);
+  return (input.questionKind === "request" ? prefixes.request : prefixes.question) + title;
 }
 
 export class PushNotifier {
@@ -129,66 +160,14 @@ export class PushNotifier {
 
   private async notifyReviewCard(input: CardNotification): Promise<boolean> {
     if (await this.folderExcludes(input.folderId)) return false;
-    const title = `검수 요청: ${input.title}`;
-    return this.sendToUser(input.nodeId, title, title, {
+    return this.sendToUser(input.nodeId, {
+      message: (language) => {
+        const title = PUSH_TITLE_PREFIXES[language].review + input.title;
+        return { title, body: title };
+      },
       cardId: input.cardId,
       folderId: input.folderId,
       kind: "card_review",
-    });
-  }
-
-  async notifyPersistentReport(input: {
-    ownerEmail: string;
-    sessionId: string;
-    entry: PersistentReportEntry;
-    cardId?: string;
-    questionId?: string;
-    folderId?: string;
-  }): Promise<boolean> {
-    if (this.closed || !input.ownerEmail.trim() || input.entry.state !== "open") {
-      return false;
-    }
-    return this.trackSend(this.notifyPersistentReportOwner(input));
-  }
-
-  private async notifyPersistentReportOwner(input: {
-    ownerEmail: string;
-    sessionId: string;
-    entry: PersistentReportEntry;
-    cardId?: string;
-    questionId?: string;
-    folderId?: string;
-  }): Promise<boolean> {
-    let folderId = input.folderId;
-    try {
-      if (input.cardId !== undefined) {
-        if (input.folderId === undefined || await this.folderExcludes(input.folderId)) {
-          return false;
-        }
-      } else {
-        folderId ??= (await this.options.catalog.findSessionFolderId(input.sessionId)) ?? undefined;
-        if (folderId !== undefined && await this.folderExcludes(folderId)) return false;
-      }
-    } catch (error) {
-      this.warn(`Push folder settings lookup failed for ${input.sessionId}`, error);
-    }
-
-    const title = input.entry.kind === "ask"
-      ? `확인 요청: ${input.entry.title}`
-      : `지금의 보고: ${input.entry.title}`;
-    const body = truncate(firstMeaningful(
-      input.entry.context,
-      input.entry.action,
-      input.entry.title,
-    ), PUSH_BODY_MAX);
-    return this.sendToEmail(input.ownerEmail.trim(), title, body, {
-      kind: "persistent_report",
-      persistentSessionId: input.sessionId,
-      entryKey: input.entry.key,
-      reportKind: input.entry.kind,
-      ...(input.cardId ? { cardId: input.cardId } : {}),
-      ...(input.questionId ? { questionId: input.questionId } : {}),
-      ...(input.folderId ? { folderId: input.folderId } : {}),
     });
   }
 
@@ -208,9 +187,10 @@ export class PushNotifier {
     } catch (error) {
       this.warn(`Push folder settings lookup failed for ${input.cardId}`, error);
     }
+    const email = input.ownerEmail.trim();
     return this.sendToEmail(
-      input.ownerEmail.trim(),
-      cardQuestionPushTitle(input),
+      email,
+      cardQuestionPushTitle(input, PUSH_TITLE_PREFIXES[await this.recipientLanguage(email)]),
       truncate(input.question, PUSH_BODY_MAX),
       {
         kind: "card_question",
@@ -228,12 +208,13 @@ export class PushNotifier {
     accountEmail: string;
   }): Promise<boolean> {
     if (this.closed) return false;
-    return this.trackSend(this.sendToUser(
-      input.nodeId,
-      "클로드 계정 다시 로그인 필요",
-      `${input.nodeId}의 ${input.accountEmail} 계정 자격 갱신이 끊겼습니다. 설정에서 다시 로그인해 주세요.`,
-      { kind: "claude_account_relogin", nodeId: input.nodeId, accountId: input.accountId },
-    ));
+    return this.trackSend(this.sendToUser(input.nodeId, {
+      message: (language) => {
+        const copy = RELOGIN_COPY[language];
+        return { title: copy.title, body: copy.nodeBody(input.nodeId, input.accountEmail) };
+      },
+      kind: "claude_account_relogin", nodeId: input.nodeId, accountId: input.accountId,
+    }));
   }
 
   /** 중앙 풀 계정의 재로그인 알림. 계정이 노드에 매이지 않으므로 소유자에게 보낸다. */
@@ -251,12 +232,11 @@ export class PushNotifier {
       );
       return false;
     }
-    return this.trackSend(this.sendToEmail(
-      email,
-      "클로드 계정 다시 로그인 필요",
-      `중앙 풀의 ${input.accountEmail} 계정 자격 갱신이 끊겼습니다. 설정에서 다시 로그인해 주세요.`,
-      { kind: "claude_account_relogin", accountId: input.accountId },
-    ));
+    return this.trackSend(this.recipientLanguage(email).then((language) => {
+      const copy = RELOGIN_COPY[language];
+      return this.sendToEmail(email, copy.title, copy.centralBody(input.accountEmail),
+        { kind: "claude_account_relogin", accountId: input.accountId });
+    }));
   }
 
   async flush(): Promise<void> {
@@ -291,6 +271,16 @@ export class PushNotifier {
     return { toolInputs: 0, notificationEvents: 0, total: 0 };
   }
 
+  private async recipientLanguage(email: string): Promise<PushLanguage> {
+    try {
+      const language = await this.options.loadRecipientLanguage?.(email);
+      return language ?? "ko";
+    } catch (error) {
+      this.warn(`Push language lookup failed for ${email}`, error);
+      return "ko";
+    }
+  }
+
   private async folderExcludes(folderId: string): Promise<boolean> {
     const folders = await this.options.catalog.listFolders();
     return folders.some((folder) => {
@@ -302,12 +292,11 @@ export class PushNotifier {
 
   private async sendToUser(
     nodeId: string,
-    title: string,
-    body: string,
-    data: PushNotificationData,
+    { message, ...data }: PushNotificationData & { message: (language: PushLanguage) => { title: string; body: string } },
   ): Promise<boolean> {
     const email = this.options.resolveNodeEmail(nodeId)?.trim();
     if (!email) return false;
+    const { title, body } = message(await this.recipientLanguage(email));
     return this.sendToEmail(email, title, body, data);
   }
 
@@ -356,20 +345,6 @@ export class PushNotifier {
     void pending.then(() => this.pending.delete(pending));
     return tracked;
   }
-}
-
-function firstMeaningful(...values: unknown[]): string {
-  for (const value of values) {
-    const text = meaningful(value);
-    if (text) return text;
-  }
-  return "";
-}
-
-function meaningful(value: unknown): string {
-  const text = typeof value === "string" ? value.trim() : value == null ? "" : String(value).trim();
-  if (!text || ["{}", "[]", "null", "undefined"].includes(text)) return "";
-  return /[\p{L}\p{N}]/u.test(text) ? text : "";
 }
 
 function truncate(value: string, maxLength: number): string {

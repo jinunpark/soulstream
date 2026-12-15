@@ -1,3 +1,4 @@
+import "./admin_owner_fixture.js";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -114,7 +115,6 @@ function makeRuntime(worktreeService: WorktreeService): McpRuntime {
     onResume: () => undefined,
     agentRegistry: new AgentRegistry([]),
     agentProfileSource: {},
-    agentConfigService: {},
     mcpConfigService: {},
     catalogService: {},
     worktreeService,

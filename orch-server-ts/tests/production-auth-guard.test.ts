@@ -268,9 +268,12 @@ describe("production auth guard", () => {
       routeUrl: "/yjs/:containerKind/:containerId",
       websocket: true,
     })).toBeUndefined();
+    expect(resolveProductionRouteAuthRequirement({ method: "HEAD", routeUrl: "/api/status" })).toBe(true);
+    expect(resolveProductionRouteAuthRequirement({ method: "HEAD", routeUrl: "/api/config" })).toBe(false);
+    expect(resolveProductionRouteAuthRequirement({ method: "POST", routeUrl: "/api/status" })).toBeUndefined();
+    expect(resolveProductionRouteAuthRequirement({ method: "GET" })).toBeUndefined();
     for (const [method, routeUrl] of [
       ["GET", "/api/pages"],
-      ["POST", "/api/pages/daily"],
       ["GET", "/api/pages/:pageId"],
       ["GET", "/api/pages/search"],
       ["GET", "/api/pages/:pageId/backlinks"],

@@ -16,7 +16,7 @@ const mutation = z.object({ expectedVersion: version, idempotencyKey: id, reason
 const context = z.object({
   guidance: z.string(),
   atomReferences: z.array(z.object({
-    instance: z.enum(["atom", "atom-nl"]), nodeId: id, nodeTitle: z.string(),
+    instance: z.enum(["atom"]), nodeId: id, nodeTitle: z.string(),
     depth: z.number().int().nonnegative(), titlesOnly: z.boolean(), mode: z.enum(["full", "index", "titles"]).optional(), limit: z.number().int().positive().optional(),
   })),
   sessionDefaults: z.object({ agentId: id, nodeId: id, modelPreset: id.optional() }).optional(),
@@ -76,6 +76,7 @@ export interface FolderSnapshotReadOptions {
   includeArchived?: unknown;
   limit?: unknown;
   cursor?: unknown;
+  allowedFolderIds?: readonly string[] | null;
 }
 
 export async function readFolderSnapshot(
@@ -87,7 +88,7 @@ export async function readFolderSnapshot(
   options: FolderSnapshotReadOptions = {},
 ) {
   z.enum(["full", "outline"]).parse(view ?? "full");
-  const snapshot = await service.getFolder(folderId,includeCompleted);
+  const snapshot = await service.getFolder(folderId,includeCompleted,options.allowedFolderIds);
   if (!snapshot) throw Object.assign(new Error("Folder not found"), { statusCode: 404 });
   const outline = view === "outline";
   const directCard = Boolean(cardId);

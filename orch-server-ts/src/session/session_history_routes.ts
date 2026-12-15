@@ -5,11 +5,13 @@ import {
   setSseHeaders,
   type SseStreamPush,
 } from "../sse/sse_stream.js";
-import { queryValue } from "../http/route_validation.js";
+import { nonEmptyStringOrNull } from "../http/input_helpers.js";
+import { queryValue, sendCodedError } from "../http/route_validation.js";
 import type { SessionParams } from "./session_action_command_payloads.js";
 import {
   SessionHistoryReadService,
   type SessionHistoryProvider,
+  type SessionTimelineWindow,
 } from "./session_history_service.js";
 import {
   buildSessionHistoryInitialState,
@@ -34,6 +36,7 @@ import type { SessionHistoryResetReason } from
   "@soulstream/wire-schema/session-feed-contract";
 import { registerSessionConversationRoute } from "./session_conversation_routes.js";
 import { isRecord } from "@soulstream/wire-schema/json-record";
+import type { ThawService } from "../archive/thaw_service.js";
 
 export type SessionHistoryRouteOptions = {
   provider: SessionHistoryProvider;
@@ -42,6 +45,11 @@ export type SessionHistoryRouteOptions = {
   keepaliveMs?: number;
   closeAfterHistorySync?: boolean;
   foregroundObservers?: SessionHistoryForegroundObservers;
+  archiveThaw?: {
+    service: ThawService;
+    userKey: (request: FastifyRequest) => string | Promise<string>;
+    waitMs?: number;
+  };
 };
 
 export type SessionHistoryLiveEventSource = {
@@ -86,6 +94,7 @@ type QueryParseError = { ok: false; field: string; message: string };
 const DEFAULT_LIMIT = 50;
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 200;
+const MAX_VIEWPORT_ROWS = 500;
 const DEFAULT_KEEPALIVE_MS = 30_000;
 
 export function registerSessionHistoryRoutes(
@@ -114,8 +123,11 @@ export function registerSessionHistoryRoutes(
     if (!yMin.ok) return sendInvalidQuery(reply, yMin);
     const yMax = requiredPositiveIntegerQuery(request.query, "y_max");
     if (!yMax.ok) return sendInvalidQuery(reply, yMax);
+    if (yMax.value - yMin.value + 1 > MAX_VIEWPORT_ROWS) {
+      return sendInvalidQuery(reply, { ok: false, field: "y_max", message: `Invalid viewport range: at most ${MAX_VIEWPORT_ROWS} rows` });
+    }
 
-    if (!(await ensureSessionAccess(options, request, reply))) return;
+    if ((await prepareArchiveRead(options, request, reply)) === "blocked") return;
     return service.readViewport(sessionParams(request).session_id, yMin.value, yMax.value);
   });
 
@@ -124,23 +136,13 @@ export function registerSessionHistoryRoutes(
     const { session_id: sessionId, event_id: rawEventId } = sessionEventParams(request);
     const eventId = positiveIntegerQueryValue(rawEventId, "event_id");
     if (!eventId.ok) {
-      return reply.code(400).send({
-        error: {
-          code: "SESSION_EVENT_INVALID_ID",
-          message: "event_id must be a positive safe integer",
-        },
-      });
+      return sendCodedError(reply, 400, "SESSION_EVENT_INVALID_ID", "event_id must be a positive safe integer");
     }
 
     if (!(await ensureSessionAccess(options, request, reply))) return;
     const record = await service.readEvent(sessionId, eventId.value);
     if (record === null) {
-      return reply.code(404).send({
-        error: {
-          code: "SESSION_EVENT_NOT_FOUND",
-          message: `event를 찾을 수 없습니다: ${eventId.value}`,
-        },
-      });
+      return sendCodedError(reply, 404, "SESSION_EVENT_NOT_FOUND", `event를 찾을 수 없습니다: ${eventId.value}`);
     }
     return record;
   });
@@ -152,7 +154,7 @@ export function registerSessionHistoryRoutes(
     if (!(await ensureSessionAccess(options, request, reply))) return;
     return service.readMessagesPage(
       sessionParams(request).session_id,
-      optionalStringQuery(request.query, "before"),
+      nonEmptyStringOrNull(queryValue(request.query, "before")),
       limit.value,
     );
   });
@@ -170,21 +172,37 @@ export function registerSessionHistoryRoutes(
     if (!eventTypes.ok) return sendInvalidQuery(reply, eventTypes);
     const debugKinds = parseTimelineDebugKindsQuery(queryValues(request.query, "debug_kinds"));
     if (!debugKinds.ok) return sendInvalidQuery(reply, debugKinds);
+    const windowQuery = timelineWindowQuery(request.query);
+    if (!windowQuery.ok) return sendInvalidQuery(reply, windowQuery);
 
-    if (!(await ensureSessionAccess(options, request, reply))) return;
-    return service.readTimelinePage(
+    const archive = await prepareArchiveRead(options, request, reply);
+    if (archive === "blocked") return;
+    const page = await service.readTimelinePage(
       sessionParams(request).session_id,
-      optionalStringQuery(request.query, "before"),
+      windowQuery.before,
       limit.value,
       eventTypes.value,
       debugKinds.value,
+      windowQuery.value,
     );
+    if (page === null) {
+      const missingEventId = windowQuery.value !== undefined && "around" in windowQuery.value
+        ? windowQuery.value.around
+        : 0;
+      return sendCodedError(
+        reply,
+        404,
+        "SESSION_EVENT_NOT_FOUND",
+        `event를 찾을 수 없습니다: ${missingEventId}`,
+      );
+    }
+    return archive === "unavailable" ? { ...page, archive: { state: "unavailable" } } : page;
   });
 
   app.get("/api/sessions/:session_id/timeline/:timeline_id/trace", async (request, reply) => {
     const { session_id: sessionId, timeline_id: timelineId } =
       timelineTraceParams(request);
-    if (!(await ensureSessionAccess(options, request, reply))) return;
+    if ((await prepareArchiveRead(options, request, reply)) === "blocked") return;
     const trace = await service.readTimelineTrace(sessionId, timelineId);
     if (trace === null || trace === undefined) {
       return reply.code(404).send({
@@ -254,6 +272,64 @@ function limitQuery(query: unknown): QueryParseResult<number> {
   return parsed;
 }
 
+type TimelineWindowQueryResult =
+  | {
+      ok: true;
+      before: string | null;
+      value: SessionTimelineWindow | undefined;
+    }
+  | QueryParseError;
+
+const TIMELINE_AFTER_CURSOR =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})),(\d+)$/;
+
+function timelineWindowQuery(query: unknown): TimelineWindowQueryResult {
+  const before = nonEmptyStringOrNull(queryValue(query, "before"));
+  const rawAround = queryValue(query, "around");
+  const rawAfter = queryValue(query, "after");
+  let around: number | undefined;
+  if (rawAround !== undefined) {
+    const parsed = positiveIntegerQueryValue(rawAround, "around");
+    if (!parsed.ok) return parsed;
+    around = parsed.value;
+  }
+  let after: string | undefined;
+  if (rawAfter !== undefined) {
+    if (!isTimelineAfterCursor(rawAfter)) {
+      return { ok: false, field: "after", message: 'after must be "<iso>,<integer>"' };
+    }
+    after = rawAfter;
+  }
+  const provided =
+    (around === undefined ? 0 : 1) +
+    (before === null ? 0 : 1) +
+    (after === undefined ? 0 : 1);
+  if (provided > 1) {
+    return {
+      ok: false,
+      field: around !== undefined ? "around" : "after",
+      message: "only one of around, before, after is allowed",
+    };
+  }
+  return {
+    ok: true,
+    before,
+    value: around !== undefined
+      ? { around }
+      : after !== undefined
+        ? { after }
+        : undefined,
+  };
+}
+
+function isTimelineAfterCursor(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = TIMELINE_AFTER_CURSOR.exec(value);
+  if (match === null) return false;
+  const id = Number.parseInt(match[2] ?? "", 10);
+  return Number.isSafeInteger(id) && id > 0;
+}
+
 function positiveIntegerQueryValue(value: unknown, field: string): QueryParseResult<number> {
   if (typeof value !== "string" || !/^\d+$/.test(value)) {
     return { ok: false, field, message: `${field} must be a positive integer` };
@@ -263,11 +339,6 @@ function positiveIntegerQueryValue(value: unknown, field: string): QueryParseRes
     return { ok: false, field, message: `${field} must be a positive integer` };
   }
   return { ok: true, value: parsed };
-}
-
-function optionalStringQuery(query: unknown, key: string): string | null {
-  const value = queryValue(query, key);
-  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function queryValues(query: unknown, key: string): unknown {
@@ -478,14 +549,26 @@ async function ensureSessionAccess(
   }
 }
 
+async function prepareArchiveRead(
+  options: SessionHistoryRouteOptions, request: FastifyRequest, reply: FastifyReply,
+): Promise<"blocked" | "ready" | "unavailable"> {
+  if (!(await ensureSessionAccess(options, request, reply))) return "blocked";
+  const thaw = options.archiveThaw;
+  if (!thaw) return "ready";
+  const result = await thaw.service.ensureThawed(sessionParams(request).session_id, {
+    userKey: await thaw.userKey(request), waitMs: thaw.waitMs ?? 15_000,
+  });
+  if (result.state === "thawing") {
+    reply.code(202).send({ code: "SESSION_ARCHIVE_THAWING", retryAfterMs: 2000 });
+    return "blocked";
+  }
+  if (result.state === "ready" && result.thawed && !(await ensureSessionAccess(options, request, reply))) return "blocked";
+  return result.state;
+}
+
 function sendSessionAccessError(reply: FastifyReply, error: unknown): FastifyReply {
   if (error instanceof SessionResourceAccessError) {
-    return reply.code(error.statusCode).send({
-      error: {
-        code: error.code,
-        message: error.message,
-      },
-    });
+    return sendCodedError(reply, error.statusCode, error.code, error.message);
   }
   throw error;
 }
@@ -493,7 +576,7 @@ function sendSessionAccessError(reply: FastifyReply, error: unknown): FastifyRep
 function resolveSessionHistoryAfterId(request: FastifyRequest): number {
   const raw =
     headerValue(request.headers["last-event-id"]) ??
-    optionalStringQuery(request.query, "lastEventId") ??
+    nonEmptyStringOrNull(queryValue(request.query, "lastEventId")) ??
     "0";
   if (!/^\d+$/.test(raw)) {
     return 0;

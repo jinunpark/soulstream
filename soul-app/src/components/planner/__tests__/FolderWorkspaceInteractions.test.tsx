@@ -10,15 +10,8 @@ const mockOpenChildFolderManagement = jest.fn();
 const mockUsePlannerProject = jest.fn();
 const mockToggleFolderCardCreate = jest.fn();
 
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
-jest.mock('@expo/vector-icons/MaterialCommunityIcons', () => 'MaterialCommunityIcons');
 jest.mock('../../../api/client', () => ({ createApiClient: jest.fn(() => ({})) }));
 jest.mock('../../../hooks/usePlannerReads', () => ({
-  usePlannerDaily: () => ({
-    data: { folders: [] },
-    loading: false,
-    error: null,
-  }),
   usePlannerPageDetail: () => ({ data: { blocks: [] }, loading: false, error: null }),
   usePlannerFolderDetail: (...args: unknown[]) => {
     const result = mockUsePlannerProject(...args);
@@ -51,16 +44,14 @@ jest.mock('../../../hooks/usePlannerActions', () => ({
     createFolder: jest.fn(),
     renameFolderPage: jest.fn(),
     saveFolderDescription: jest.fn(),
-    saveFolderSessionDefaults: jest.fn(),
   }),
 }));
-jest.mock('../ProjectContextEditor', () => ({
-  ProjectContextEditor: () => require('react').createElement(require('react-native').View, { testID: 'folder-context-editor' }),
+jest.mock('../FolderContextSection', () => ({
+  FolderContextSection: () => require('react').createElement(require('react-native').View, { testID: 'folder-context-section' }),
 }));
 jest.mock('../NewFolderSheet', () => ({ NewFolderSheet: (props: { visible: boolean }) => props.visible
   ? require('react').createElement(require('react-native').View, { testID: 'new-folder-sheet' })
   : null }));
-jest.mock('../FolderDefaultAssignment', () => ({ FolderDefaultAssignment: () => null }));
 jest.mock('../FolderCards', () => ({
   FolderCards: require('react').forwardRef((_props: unknown, ref: any) => {
     const React = require('react');
@@ -96,9 +87,9 @@ test('폴더 문맥은 남고 문서 동작 메뉴는 열리지 않는다', asyn
   usePlannerStore.setState({ selectedFolderSnapshot: folder });
 
   const screen = render(<FolderWorkspace api={null} folderPageId="task-1" />);
-  fireEvent(screen.getByText('설계 문서'), 'longPress');
+  fireEvent(screen.getByTestId('folder-context-section'), 'longPress');
 
-  expect(screen.getByText('설계 문서')).toBeTruthy();
+  expect(screen.getByTestId('folder-context-section')).toBeTruthy();
   expect(mockOpenProjectMenu).not.toHaveBeenCalled();
   expect(mockOpenChildFolderManagement).not.toHaveBeenCalled();
   await settleTimers();
@@ -175,7 +166,8 @@ test('서버 필드가 없는 폴더에서도 카드 목록은 항상 렌더된�
 
   const screen = render(<FolderWorkspace api={null} folderId="folder-1" folderPageId="project-1" />);
   expect(screen.queryByTestId('folder-parent-action')).toBeNull();
-  expect(screen.getByTestId('folder-context-editor')).toBeTruthy();
+  expect(screen.getByTestId('folder-context-section')).toBeTruthy();
+  expect(screen.queryByText('프로젝트 컨텍스트')).toBeNull();
   expect(screen.getByText('설명')).toBeTruthy();
   expect(screen.getByTestId('folder-checklist')).toBeTruthy();
   await settleTimers();
@@ -196,7 +188,7 @@ function plannerFolder(): PlannerFolder {
 
 function page(id: string, title: string): PlannerPage {
   return {
-    id, title, dailyDate: null, version: 1, archived: false,
+    id, title, version: 1, archived: false,
     metadata: {}, createdAt: '', updatedAt: '',
   };
 }
@@ -211,7 +203,7 @@ test.each([true, false])('듀오 폴더 메뉴는 항목을 직접 넘기고 중
   const view = render(<DuoSideBandContext.Provider value><FolderWorkspace api={null} folderId="task-1" folderPageId="task-1" /></DuoSideBandContext.Provider>);
   const actions = usePhoneRailActions.getState().overrides.at(-1)!.actions;
   expect(actions.find(action => action.id === 'starred')?.menuLabel).toBe(starred ? '중요 폴더 해제' : '중요 폴더로 지정');
-  expect(actions.find(action => action.id === 'today')?.menuLabel).toBe('오늘 데일리에 추가');
+  expect(actions.find(action => action.id === 'today')).toBeUndefined();
   const menu = actions.find(action => action.id === 'menu')!;
   expect(menu.menuTitle).toBe('폴더 이름');
   expect(menu.menuItems?.()).toEqual(mockProjectMenuItems.mock.results.at(-1)?.value);

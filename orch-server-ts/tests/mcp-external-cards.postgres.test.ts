@@ -21,14 +21,13 @@ describe("external MCP card writes", () => {
   beforeAll(async () => {
     h = await createPagePostgresHarness();
     await prepareCardWorkSchema(h);
-    await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
     await h.sql`INSERT INTO system_settings(setting_key,value,updated_by) VALUES ('card_dispatch','{"nodeConcurrency":{"default":1}}','migration')`;
     const sql = createFolderContentSqlAdapter(h.liveSql);
     cards = new CardControlPlaneService(sql, { appendEventTx: appendCardEventTx }, undefined,
       change => dispatcher.acceptMutation(change),
-      undefined, undefined, undefined, undefined, undefined, undefined, { defaultExecutionNodeId: "eiaserinnys" });
-    dispatcher = new CardDispatcher({ defaultNodeId:"eiaserinnys", deliveryExists: async () => false, abandonDelivery: async () => {}, repository: new CardDispatchRepository(async () => sql), cards: async () => cards,
-      resolveTarget: () => ({ nodeId: "node", agentId: "roselin", modelPreset: null, available: true, reason: null }),
+      undefined, undefined, undefined, undefined, undefined, undefined);
+    dispatcher = new CardDispatcher({ defaultNodeId:()=>"node-a", deliveryExists: async () => false, abandonDelivery: async () => {}, repository: new CardDispatchRepository(async () => sql), cards: async () => cards,
+      resolveTarget: () => ({ nodeId: "node", agentId: "agent-q", modelPreset: null, available: true, reason: null }),
       launch: async () => {}, sendMessage: messages, notify, warn: warnings });
     executionOptions = { ...unusedClusterDependencies, board: undefined as never,
       authBearerToken: "token", nodeCredentials: null, folders: undefined as never, cards: {
@@ -314,6 +313,15 @@ describe("external MCP card writes", () => {
     expect((await h.sql`SELECT actor_kind,actor_session_id FROM folder_operations`)[0])
       .toMatchObject({ actor_kind: "llm", actor_session_id: null });
   });
+  it.each(["blocked", "on_hold"] as const)("stores the external %s reason as an agent note", async status => {
+    const reason = `외부 사유 ${status}`;
+    const result = await call("set_card_status", { card_id: "card", status, reason,
+      expected_version: 1, idempotency_key: `llm-${status}-reason` });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect((await cards.getCard("card"))!.card.status).toBe(status);
+    expect(await h.sql`SELECT author_kind,kind,body FROM card_comments WHERE card_id='card' AND kind='note'`)
+      .toEqual([{ author_kind: "agent", kind: "note", body: reason }]);
+  });
   it("returns a version that the next real card mutation can use", async () => {
     const brief = await call("update_card_brief", { card_id: "card", brief: "닷 경과" });
     expect(brief.isError).not.toBe(true);
@@ -335,13 +343,22 @@ describe("external MCP card writes", () => {
     expect((await h.sql`SELECT actor_kind,actor_session_id FROM folder_operations`)[0])
       .toMatchObject({ actor_kind: "llm", actor_session_id: null });
     expect(messages).toHaveBeenCalledOnce();
-    expect(messages).toHaveBeenCalledWith("owner", expect.stringContaining("닷 사용자 지시"), undefined,
+    expect(messages).toHaveBeenCalledWith("owner", expect.stringContaining("닷 사용자 지시"),
       expect.objectContaining({ actorKind: "llm", actorSessionId: null }));
     expect(warnings).not.toHaveBeenCalled();
   });
+  it("rejects an external review report while allowing a report-less review", async () => {
+    const withReport = await call("request_card_review", { card_id: "card", report: "외부 보고" });
+    expect(withReport.isError).toBe(true);
+    expect(JSON.stringify(withReport.content)).toContain("결과 보고는 카드 담당 세션만 남깁니다");
+    expect((await cards.getCard("card"))!.card.status).toBe("todo");
+    const withoutReport = await call("request_card_review", { card_id: "card" });
+    expect(withoutReport.isError).not.toBe(true);
+    expect((await cards.getCard("card"))!.card.status).toBe("review");
+  });
   it.each(["spoken", "reply"])("rejects explicit external comment mode %s", async mode => {
     const result = await call("add_card_comment", { card_id: "card", text: "지시", mode });
-    expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("Only trusted session actors may select a comment mode") }] });
+    expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining(mode === "spoken" ? "mode" : "mode는 신뢰된 세션만 고를 수 있습니다. 이 호출에서는 mode를 생략하세요.") }] });
     expect((await cards.getCard("card"))!.comments).toEqual([]);
   });
   it("records a null-session question without legacy push and stores the answer without external push or errors", async () => {
@@ -360,7 +377,7 @@ describe("external MCP card writes", () => {
     expect(messages.mock.calls).toEqual([
       ["owner", `사용자가 카드 「${(await cards.getCard("card"))!.card.title}」(card)를 막힘→실행 중으로 변경했습니다`
         + `\n[카드 질문 답변] 카드 「${(await cards.getCard("card"))!.card.title}」(card)\n질문: 닷 질문\n질문 ID: ${String(question.id)}`
-        + "\n고른 안: 진행\n덧붙임: 없음\n카드 상태: 실행 중", undefined, expect.any(Object)],
+        + "\n고른 안: 진행\n덧붙임: 없음\n카드 상태: 실행 중", expect.any(Object)],
     ]);
     expect((await cards.getCard("card"))!.card.status).toBe("running");
     expect(warnings).not.toHaveBeenCalled();

@@ -1,4 +1,3 @@
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 jest.mock('react-native-safe-area-context', () => ({
   SafeAreaView: require('react-native').View,
   useSafeAreaInsets: () => ({ top: 24, bottom: 20, left: 0, right: 0 }),
@@ -8,7 +7,6 @@ jest.mock('react-native/Libraries/Utilities/useWindowDimensions', () => ({
   __esModule: true,
   default: () => mockDimensions,
 }));
-jest.mock('../../../screens/DailyPlannerScreen', () => ({ DailyPlannerScreen: () => null }));
 jest.mock('../../../screens/SessionFeedScreen', () => ({ SessionFeedScreen: () => null }));
 jest.mock('../../planner/FolderWorkspaceReadOverlay', () => ({ FolderWorkspaceReadOverlay: () => null }));
 jest.mock('../../planner/FolderWorkspace', () => ({
@@ -19,9 +17,6 @@ jest.mock('../../planner/FolderWorkspace', () => ({
     testID: `folder-workspace-${folderId}`,
     onPress: () => onOpenFolder('child', 'child-page', '하위 폴더'),
   }),
-}));
-jest.mock('../../../hooks/usePlannerReads', () => ({
-  usePlannerDailyHistory: () => ({ dates: [] }),
 }));
 jest.mock('../../../hooks/usePlannerStarred', () => ({
   usePlannerStarred: () => ({ data: { items: [], nextCursor: null }, loading: false, error: null, loadMore: jest.fn() }),

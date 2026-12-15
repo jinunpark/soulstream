@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { liveCardOutputSchema, type CallToolResult, type McpToolName } from "@soulstream/mcp-contract";
+import { cardRouteErrorResponse, listCardRouteBody } from "../src/cards/card_route_body.js";
 import { executeMcpTool } from "../src/mcp/tool_executor.js";
 import type { McpCallContext, McpHostOptions } from "../src/mcp/types.js";
 import { createLiveAtomHttpClient } from "../src/runtime/live_atom_route_provider.js";
-import { DEFAULT_DOMAIN_CATALOG_NODE_ID, parseSkillCatalogMarkdown } from "../src/skills/skill_catalog.js";
+import { parseSkillCatalogMarkdown } from "../src/skills/skill_catalog.js";
 
 // Same service-port fixture style as mcp-host-routes.test.ts. These cases replace
 // the worker's direct legacy callback tests; SDK/HTTP/PG snapshots live in the worker tests.
@@ -42,12 +43,6 @@ describe("page MCP execution", () => {
       actor: expect.objectContaining({ actorSessionId: "session-1" }), idempotencyKey: "create_page:session-1:req",
     }));
   });
-  it("falls back to the request header for lazy daily creation", async () => {
-    const { service, options } = pageHarness();
-    await call(options, "get_daily_page", { date: "2026-07-12" }, { ...context, callerSessionId: "header-session" });
-    expect(service.getDailyPage).toHaveBeenCalledWith({ date: "2026-07-12",
-      actor: { actorKind: "agent", actorSessionId: "header-session", actorUserId: null } });
-  });
   it("rejects invalid XOR and missing CAS before calling the host", async () => {
     const { service, options } = pageHarness();
     const result = await call(options, "batch_page_operations", { page_id: "page-1",
@@ -84,7 +79,7 @@ function cardHarness(
   access = { restricted: false, allowedFolderIds: [] as string[] },
 ) {
   const card = { id: "card-1", folder_id: "folder-1", title: "카드", status: "running", version: 3, attachments };
-  const detail = { card, reports: [{ title: "보고" }], questions: [], comments: [{ body: "지시 요점", kind: "spoken" }], sessions: [],notes:[],nowHistory:[] };
+  const detail = { card, reports: [{ title: "보고" }], questions: [], comments: [{ body: "지시 요점", kind: "spoken" }], sessions: [],descendantSessions:[],notes:[],nowHistory:[] };
   const readResult = { card: { id: "card-1", number: 1, title: "카드", status: "running", version: 3,
     items: [{ id: 1, title: "저장 결과", state: "done", result: "현재 결과", evidence: [{ type: "link", url: "https://example.test/evidence", label: "근거" }] }] },
     questions: { items: [{ id: "question-1", text: "미답 질문", answer: null }], nextCursor: null, truncated: false },
@@ -134,9 +129,9 @@ describe("card MCP execution", () => {
     const h = cardHarness();
     for (const [name, input, method, expected] of [
       ["create_card", { folder_id: "folder-1", title: "제목", request: "원문", attachments, queue: true,
-        assignee: { kind: "agent", agent_id: "roselin" }, node_id: "node", model_preset: "sol" }, "createCard",
+        assignee: { kind: "agent", agent_id: "agent-q" }, node_id: "node", model_preset: "sol" }, "createCard",
         { folderId: "folder-1", title: "제목", request: "원문", attachments, queue: true,
-          assignee: { kind: "agent", agentId: "roselin" }, nodeId: "node", modelPreset: "sol" }],
+          assignee: { kind: "agent", agentId: "agent-q" }, nodeId: "node", modelPreset: "sol" }],
       ["list_cards", { folder_id: "folder-1", status: "running" }, "listCards", { folder_id: "folder-1", status: "running" }],
       ["get_card", { card_id: "card-1" }, "getCard", "card-1"],
       ["update_card_brief", { card_id: "card-1", brief: "경과" }, "updateCardBrief", { brief: "경과", expectedVersion: 3 }],
@@ -153,7 +148,7 @@ describe("card MCP execution", () => {
       ["set_card_items",{card_id:"card-1",items:[{title:"화면 결과"}]},"setCardItems",{items:["화면 결과"]}],
       ["add_card_item",{card_id:"card-1",title:"후속 결과",from_comment_id:"comment-1"},"addCardItem",{title:"후속 결과",fromCommentId:"comment-1"}],
       ["report_card_item",{card_id:"card-1",item_id:1,state:"done",result:"완료",evidence:[{type:"link",url:"https://example.test",label:"화면"}]},"reportCardItem",{itemId:1,state:"done",result:"완료",evidence:[{type:"link",url:"https://example.test",label:"화면"}]}],
-      ["update_card_now",{card_id:"card-1",now:"결과 반영 중",turn:"agent"},"updateCardNow",{now:"결과 반영 중",turn:"agent"}],
+      ["update_card_now",{card_id:"card-1",now:"결과 반영 중",turn:"agent",system:{code:"merged"}},"updateCardNow",{now:"결과 반영 중",turn:"agent"}],
       ["add_card_note",{card_id:"card-1",text:"상세 기록"},"addCardNote",{text:"상세 기록"}],
       ["ask_card_question", { card_id: "card-1", text: "질문", options: ["하나", "둘"] }, "askQuestion", { text: "질문", options: ["하나", "둘"] }],
       ["withdraw_card_question", { card_id: "card-1", question_id: "question-1", reason: "대화에서 결정됨" }, "withdrawQuestion",
@@ -169,6 +164,7 @@ describe("card MCP execution", () => {
         expect(h.mcpRead.getCard).toHaveBeenLastCalledWith(expected, {}, null);
       } else {
         const spy = h.service[method];
+        if (name === "update_card_now") expect(spy.mock.lastCall?.[0]).not.toHaveProperty("system");
         if (typeof expected === "string") expect(spy).toHaveBeenLastCalledWith(expected);
         else expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ ...expected,
           actorKind: "agent", actorSessionId: "session-1", idempotencyKey: expect.any(String) }));
@@ -216,6 +212,14 @@ describe("card MCP execution", () => {
     await call(h.options, "list_cards", { query: "키워드", cursor: "ignored", all: true });
     expect(h.mcpRead.listCards).toHaveBeenLastCalledWith({ query: "키워드", cursor: "ignored", all: true },
       ["folder-1", "child-1"]);
+  });
+  it("passes the caller's accessible folders into predecessor writes", async () => {
+    const h = cardHarness([{ id:"folder-1" },{ id:"child-1",parentFolderId:"folder-1" },{ id:"folder-2" }],
+      { restricted:true,allowedFolderIds:["folder-1"] });
+    await call(h.options,"create_card",{folder_id:"folder-1",title:"뒤",request:"",depends_on:["predecessor"],caller_session_id:"session-1"});
+    expect(h.service.createCard).toHaveBeenCalledWith(expect.objectContaining({dependsOn:["predecessor"],allowedFolderIds:["folder-1","child-1"]}));
+    await call(h.options,"update_unstarted_card",{card_id:"card-1",depends_on:["predecessor"],idempotency_key:"update",caller_session_id:"session-1"});
+    expect(h.service.updateUnstartedCard).toHaveBeenCalledWith(expect.objectContaining({dependsOn:["predecessor"],allowedFolderIds:["folder-1","child-1"]}),expect.any(Function));
   });
   it("returns compact card mutation and item results without echoing saved content", async () => {
     const h = cardHarness();
@@ -280,7 +284,7 @@ describe("card MCP execution", () => {
       ["set_card_status", { card_id: "card-1", status: "done", expected_version: 3, idempotency_key: "status" }, { card }],
       ["transfer_card_assignee", { card_id: "card-1", target_session_id: "session-2", expected_version: 3, idempotency_key: "transfer" }, { card }],
       ["start_card_work", { card_id: "card-1", expected_version: 3, idempotency_key: "start" }, { card }],
-      ["request_card_review", { card_id: "card-1", ask: "확인해 주세요" }, { card }],
+      ["request_card_review", { card_id: "card-1", ask: "확인해 주세요", report: "결과 보고" }, { card }],
       ["update_card_now", { card_id: "card-1", now: "진행 중", turn: "agent" }, { card }],
       ["ask_card_question", { card_id: "card-1", text: "질문", options: ["진행"] }, { card, guidance: "질문이 등록되었다. 이 턴을 끝내고 답을 기다린다." }],
       ["move_card", { card_id: "card-1", folder_id: "folder-2" }, { card, folderId: "folder-2" }],
@@ -340,7 +344,7 @@ describe("card MCP execution", () => {
       idempotent: false,
     } as typeof h.createdMutation;
     h.service.createCard.mockResolvedValue(mutation);
-    h.service.getCard.mockResolvedValue({ card: { ...cardRow, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...cardRow, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     const executionCard = { ...cardRow, status: "running" };
     h.executor.execute.mockResolvedValueOnce({
       card: executionCard,
@@ -400,7 +404,7 @@ describe("card MCP execution", () => {
   });
   it("runs a card through the execution service and waits for registration evidence", async () => {
     const h = cardHarness();
-    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     const result = await call(h.options, "run_card", { card_id: "card-1", caller_session_id: "session-1" });
     expect(result.isError).not.toBe(true);
     expect(h.executor.execute).toHaveBeenCalledWith(expect.objectContaining({ actorKind: "agent", actorSessionId: "session-1", cardId: "card-1", expectedVersion: 3 }));
@@ -409,7 +413,7 @@ describe("card MCP execution", () => {
   });
   it("runs a card for an external principal as a sessionless LLM actor", async () => {
     const h = cardHarness();
-    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     const result = await call(h.options, "run_card", { card_id: "card-1" }, { ...context, principal: "external", callerSessionId: null });
     expect(result.isError).not.toBe(true);
     expect(h.executor.execute).toHaveBeenCalledWith(expect.objectContaining({ actorKind: "llm", actorSessionId: null, cardId: "card-1", expectedVersion: 3 }));
@@ -418,7 +422,7 @@ describe("card MCP execution", () => {
   });
   it("runs a new card from create_card in the same call and excludes run from the mutation body", async () => {
     const h = cardHarness();
-    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     const result = await call(h.options, "create_card", { folder_id: "folder-1", title: "제목", request: "원문", run: true, caller_session_id: "session-1" });
     expect(result.isError).not.toBe(true);
     expect(h.service.createCard).toHaveBeenCalledWith(expect.objectContaining({ folderId: "folder-1", title: "제목", actorKind: "agent", actorSessionId: "session-1" }));
@@ -446,7 +450,7 @@ describe("card MCP execution", () => {
   it("uses the serialized operation target when create_card replay has no card snapshot", async () => {
     const h = cardHarness();
     h.service.createCard.mockResolvedValueOnce({ ...h.createdMutation, snapshot: { ...h.createdMutation.snapshot, card: null }, idempotent: true });
-    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     const result = await call(h.options, "create_card", { folder_id: "folder-1", title: "제목", request: "원문", run: true,
       idempotency_key: "create-replay", caller_session_id: "session-1" });
     expect(result.isError).not.toBe(true);
@@ -459,18 +463,46 @@ describe("card MCP execution", () => {
     expect(result.content).toContainEqual(expect.objectContaining({ text: "run과 queue는 함께 쓸 수 없습니다" }));
     expect(h.service.createCard).not.toHaveBeenCalled();
   });
+  it("rejects run with dependencies before creating a card", async () => {
+    const h = cardHarness();
+    const result = await call(h.options, "create_card", { folder_id: "folder-1", title: "제목", request: "원문", run: true,
+      depends_on: ["card-2"], caller_session_id: "session-1" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("run과 depends_on은 함께 쓸 수 없습니다");
+    expect(h.service.createCard).not.toHaveBeenCalled();
+  });
   it("includes the created card ID when create_card execution fails", async () => {
     const h = cardHarness();
-    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     h.executor.execute.mockRejectedValue(new Error("실행 설정이 없습니다."));
     const result = await call(h.options, "create_card", { folder_id: "folder-1", title: "제목", request: "원문", run: true, caller_session_id: "session-1" });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("카드 card-1는 드래프트로 만들어졌지만 실행하지 못했습니다: 실행 설정이 없습니다.");
     expect(result.content[0]?.text).toContain("run_card로 실행하세요.");
   });
+  it("keeps card tool failure text unchanged when the route body carries a screen reason", async () => {
+    const h = cardHarness();
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
+    const message = "Model preset 'm' is unavailable on node n: 키 미설정";
+    const refused = Object.assign(new Error(message), {
+      statusCode: 422, code: "CARD_EXECUTION_SETTINGS_REQUIRED", reason: "model_preset_unavailable",
+      params: { preset_id: "m", node_id: "n", availability_reason: "env_unresolved", reason_window: null, quota_label: null, resets_at: null },
+    });
+    expect(cardRouteErrorResponse(refused).body.detail.error).toEqual({
+      code: "CARD_EXECUTION_SETTINGS_REQUIRED", message, reason: "model_preset_unavailable", params: refused.params });
+    h.executor.execute.mockRejectedValue(refused);
+
+    const run = await call(h.options, "run_card", { card_id: "card-1", caller_session_id: "session-1" });
+    expect(run).toEqual({ isError: true, content: [{ type: "text", text: message }],
+      structuredContent: { error: message, code: "CARD_EXECUTION_SETTINGS_REQUIRED" } });
+    const created = await call(h.options, "create_card", { folder_id: "folder-1", title: "제목", request: "원문", run: true, caller_session_id: "session-1" });
+    const text = `카드 card-1는 드래프트로 만들어졌지만 실행하지 못했습니다: ${message}. 설정을 확인한 뒤 run_card로 실행하세요.`;
+    expect(created).toEqual({ isError: true, content: [{ type: "text", text }],
+      structuredContent: { error: text, code: "CARD_EXECUTION_SETTINGS_REQUIRED" } });
+  });
   it("creates and executes a card for an external principal as a sessionless LLM actor", async () => {
     const h = cardHarness();
-    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], notes: [], nowHistory: [] });
+    h.service.getCard.mockResolvedValue({ card: { ...h.card, status: "todo" }, reports: [], questions: [], comments: [], sessions: [], descendantSessions: [], notes: [], nowHistory: [] });
     const result = await call(h.options, "create_card", { folder_id: "folder-1", title: "제목", request: "원문", run: true },
       { ...context, principal: "external", callerSessionId: null });
     expect(result.isError).not.toBe(true);
@@ -480,9 +512,23 @@ describe("card MCP execution", () => {
     expect(h.service.createCard.mock.calls[0]![0]).not.toHaveProperty("run");
     expect(result.structuredContent).toMatchObject({ card: { id: "card-1" }, execution: { state: "started" } });
   });
-  it("exposes spoken/reply and forwards replies without rewriting their text", async () => {
+  it("allows an external caller to request review without a report", async () => {
     const h = cardHarness();
-    for (const mode of ["spoken", "reply"] as const) {
+    const result = await call(h.options, "request_card_review", { card_id: "card-1" },
+      { ...context, principal: "external", callerSessionId: null });
+    expect(result.isError).not.toBe(true);
+    expect(h.service.requestCardReview).toHaveBeenCalledWith(expect.objectContaining({ actorKind: "llm" }));
+  });
+  it("rejects review without report and spoken comment at the input boundary", async () => {
+    const h = cardHarness();
+    expect((await call(h.options, "request_card_review", { card_id: "card-1" })).isError).toBe(true);
+    expect((await call(h.options, "add_card_comment", { card_id: "card-1", text: "내용", mode: "spoken" })).isError).toBe(true);
+    expect(h.service.requestCardReview).not.toHaveBeenCalled();
+    expect(h.service.addComment).not.toHaveBeenCalled();
+  });
+  it("forwards replies without rewriting their text", async () => {
+    const h = cardHarness();
+    for (const mode of ["reply"] as const) {
       expect((await call(h.options, "add_card_comment", { card_id: "card-1", text: "그대로 보존", mode })).isError).not.toBe(true);
       expect(h.service.addComment).toHaveBeenLastCalledWith(expect.objectContaining({ body: "그대로 보존", mode }));
     }
@@ -493,7 +539,7 @@ describe("card MCP execution", () => {
       body: "글타래 답", mode: "reply", questionId: "question-1",
     }));
     expect((await call(h.options, "add_card_comment", { card_id: "card-1", text: "답변", mode: "invalid" })).isError).toBe(true);
-    expect(h.service.addComment).toHaveBeenCalledTimes(3);
+    expect(h.service.addComment).toHaveBeenCalledTimes(2);
   });
   it("reads notes through the assigned-session service and returns the cursor envelope",async()=>{
     const h=cardHarness();
@@ -520,7 +566,7 @@ describe("card MCP execution", () => {
   it("returns a server conflict without hiding it", async () => {
     const h = cardHarness();
     h.service.requestCardReview.mockRejectedValue(Object.assign(new Error("낡은 카드 버전"), { statusCode: 409 }));
-    const result = await call(h.options, "request_card_review", { card_id: "card-1" });
+    const result = await call(h.options, "request_card_review", { card_id: "card-1", report: "결과 보고" });
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result)).toContain("낡은 카드 버전");
   });
@@ -557,6 +603,30 @@ describe("card MCP execution", () => {
   });
 });
 
+describe("card list route access", () => {
+  const restricted = { restricted: true, allowedFolderIds: ["folder-1"] };
+  const folders = [{ id: "folder-1" }, { id: "child-1", parentFolderId: "folder-1" }, { id: "folder-2" }];
+  it("answers 403 FOLDER_ACCESS_DENIED for a folder the viewer cannot see, like a single card read", async () => {
+    const h = cardHarness(folders, restricted);
+    const options = (h.options as unknown as { cards: Parameters<typeof listCardRouteBody>[0] }).cards;
+    const failure = await listCardRouteBody(options, { folderId: "folder-2" }, () => restricted).then(() => null, error => cardRouteErrorResponse(error));
+    expect(failure).toMatchObject({ status: 403, body: { detail: { error: { code: "FOLDER_ACCESS_DENIED" } } } });
+    expect(h.service.listCards).not.toHaveBeenCalled();
+  });
+  it("keeps allowed folders, descendants and unscoped reads at 200", async () => {
+    const h = cardHarness(folders, restricted);
+    const options = (h.options as unknown as { cards: Parameters<typeof listCardRouteBody>[0] }).cards;
+    for (const query of [{ folderId: "folder-1" }, { folderId: "child-1" }, {}]) {
+      await expect(listCardRouteBody(options, query, () => restricted)).resolves.toMatchObject({ cards: [expect.objectContaining({ id: "card-1" })] });
+    }
+    await expect(listCardRouteBody(options, { folderId: "folder-2" }, () => ({ restricted: false, allowedFolderIds: [] }))).resolves.toMatchObject({ cards: [expect.any(Object)] });
+  });
+  it("reports the denial to the external live card tools as an authorization sync error", async () => {
+    const h = cardHarness(folders, restricted);
+    const result = await call(h.options, "list_live_cards", { folder_id: "folder-2" });
+    expect(result.structuredContent).toEqual({ syncError: { authorization: true } });
+  });
+});
 describe("live card MCP execution", () => {
   it("fetches on open and each refresh, scopes folder and projects fields", async () => {
     const h = cardHarness();
@@ -704,8 +774,8 @@ applies_to:
 provides_input: [member_name]
 `;
 
-const bindingCatalogMarkdown = `## seosoyoung-canon <!-- node:55555555-5555-4555-8555-555555555555 -->
-description: Seosoyoung character reference catalog.
+const bindingCatalogMarkdown = `## agent-s-canon <!-- node:55555555-5555-4555-8555-555555555555 -->
+description: Sam character reference catalog.
 body_node_id: eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee
 axis: [subject.identity]
 composition: bundle
@@ -746,7 +816,7 @@ composition: bundle
 function skillsHarness(
   nodeId: string,
   apiKey = "typesafe-test-key",
-  catalogsNodeId = DEFAULT_DOMAIN_CATALOG_NODE_ID,
+  catalogsNodeId = "22222222-2222-4222-8222-222222222222",
   scoreByName: Record<string, number> = {},
   domainMarkdown = domainCatalogMarkdown,
   skillMarkdown = atomMarkdown,
@@ -806,7 +876,7 @@ describe("search_skills MCP execution", () => {
     const h = skillsHarness(
       "99999999-2222-4333-8444-555555555555",
       "typesafe-test-key",
-      DEFAULT_DOMAIN_CATALOG_NODE_ID,
+      "22222222-2222-4222-8222-222222222222",
       {},
       domainCatalogMarkdown,
       `${atomMarkdown}\n<!-- truncated: 200 chars omitted -->`,
@@ -817,6 +887,17 @@ describe("search_skills MCP execution", () => {
     expect(result.isError).toBe(true);
     expect(result.content).toContainEqual({ type: "text", text: "Skill catalog response was truncated" });
   });
+  it("reports the HTTP status when the skill catalog cannot be fetched", async () => {
+    const h = skillsHarness("99999999-4444-4333-8444-555555555555");
+    h.fetchMock.mockImplementation(async () => new Response("unavailable", { status: 503 }));
+
+    const result = await call(h.options, "search_skills", { query: "slack-member-recall" });
+
+    expect(result.isError).toBe(true);
+    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    expect(text.startsWith("Failed to load skill catalog")).toBe(true);
+    expect(text).toContain("503");
+  });
   it("ranks candidates and respects the requested limit", async () => {
     const h = skillsHarness("99999999-aaaa-4bbb-8ccc-dddddddddddd");
     const result = await call(h.options, "search_skills", { query: "help with a Slack member request", limit: 2 });
@@ -824,6 +905,26 @@ describe("search_skills MCP execution", () => {
       matches: [{ name: "slack-member-recall", score: 1 }, { name: "work-plan-execute", score: 2 / 3 }] });
     expect((result.structuredContent as any).matches).toHaveLength(2);
     expect(h.fetchMock.mock.calls.filter(([input]) => input.toString() === "https://api.typesafe.ai/v1/systemone")).toHaveLength(1);
+  });
+  it("falls back to lexical ranking and logs the reason when Typesafe scoring fails", async () => {
+    const h = skillsHarness("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    const catalogFetch = h.fetchMock.getMockImplementation()!;
+    h.fetchMock.mockImplementation(async (input, init) => {
+      if (input.toString() === "https://api.typesafe.ai/v1/systemone") {
+        return new Response('{"detail":{"error_type":"max_tokens_exceeded"}}', { status: 400 });
+      }
+      return catalogFetch(input, init);
+    });
+
+    const result = await call(h.options, "search_skills", { query: "work plan" });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ mode: "lexical" });
+    expect(h.logger.warn).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(h.logger.warn.mock.calls[0]![0], (_key, value) =>
+      value instanceof Error ? { message: value.message } : value);
+    expect(logged).toContain("400");
+    expect(logged).toContain("max_tokens_exceeded");
   });
   it("falls back to lexical ranking when Typesafe key is missing", async () => {
     const h = skillsHarness("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "");
@@ -837,6 +938,48 @@ describe("search_skills MCP execution", () => {
 });
 
 describe("load_skill MCP execution", () => {
+  it("loads a domain catalog by name when it is not a skill", async () => {
+    const h = skillsHarness("11111111-aaaa-4333-8444-555555555555", "typesafe-test-key",
+      "11111111-bbbb-4333-8444-555555555555", {}, bindingCatalogMarkdown);
+
+    const result = await call(h.options, "load_skill", { name: " Character-Acting " });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      kind: "catalog",
+      name: "character-acting",
+      description: "Generic character acting catalog.",
+      body_node_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      compiled_markdown: expect.stringContaining("Body for ffffffff-ffff-4fff-8fff-ffffffffffff"),
+      shards: [{ name: "expression-cues", node_id: "99999999-aaaa-4bbb-8ccc-dddddddddddd" }],
+      note: "character-acting은 스킬이 아니라 도메인 카탈로그입니다. 본문을 참고하고, 샤드가 필요하면 node_id를 compile_subtree로 읽으세요.",
+    });
+  });
+
+  it("loads the same domain catalog by alias", async () => {
+    const h = skillsHarness("22222222-aaaa-4333-8444-555555555555", "typesafe-test-key",
+      "22222222-bbbb-4333-8444-555555555555", {}, bindingCatalogMarkdown);
+
+    const result = await call(h.options, "load_skill", { name: " Acting-Cues " });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      kind: "catalog",
+      name: "character-acting",
+      compiled_markdown: expect.stringContaining("Body for ffffffff-ffff-4fff-8fff-ffffffffffff"),
+    });
+  });
+
+  it("returns the existing error when neither catalog contains the name", async () => {
+    const h = skillsHarness("33333333-aaaa-4333-8444-555555555555", "typesafe-test-key",
+      "33333333-bbbb-4333-8444-555555555555", {}, bindingCatalogMarkdown);
+
+    const result = await call(h.options, "load_skill", { name: "not-found" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toContainEqual({ type: "text", text: expect.stringMatching(/^Skill not found: not-found\n/) });
+  });
+
   it("reads the selected skill body without reading the domain catalog or calling Jev when it has no pick", async () => {
     const h = skillsHarness("11111111-2222-4333-8444-555555555555");
     const result = await call(h.options, "load_skill", { name: "slack-member-recall" });
@@ -850,7 +993,7 @@ describe("load_skill MCP execution", () => {
       active_bindings: [],
       pins: [],
     });
-    expect(h.fetchMock.mock.calls.some(([input]) => new URL(input.toString()).pathname.endsWith(`/tree/${DEFAULT_DOMAIN_CATALOG_NODE_ID}/compile`))).toBe(false);
+    expect(h.fetchMock.mock.calls.some(([input]) => new URL(input.toString()).pathname.endsWith(`/tree/${"22222222-2222-4222-8222-222222222222"}/compile`))).toBe(false);
     expect(h.fetchMock.mock.calls.filter(([input]) => input.toString() === "https://api.typesafe.ai/v1/systemone")).toHaveLength(0);
     const bodyCompile = h.fetchMock.mock.calls.find(([input]) => new URL(input.toString()).pathname.endsWith(`/tree/${SLACK_BODY_NODE_ID}/compile`));
     expect(new URL(bodyCompile![0].toString()).searchParams.get("depth")).toBe("0");
@@ -860,7 +1003,7 @@ describe("load_skill MCP execution", () => {
     const h = skillsHarness(
       "99999999-3333-4333-8444-555555555555",
       "typesafe-test-key",
-      DEFAULT_DOMAIN_CATALOG_NODE_ID,
+      "22222222-2222-4222-8222-222222222222",
       {},
       domainCatalogMarkdown,
       `${atomMarkdown}\n<!-- truncated: 200 chars omitted -->`,
@@ -943,12 +1086,12 @@ describe("match_skill_catalogs MCP execution", () => {
       "bbbbbbbb-1111-4111-8111-111111111111",
       "typesafe-test-key",
       catalogsNodeId,
-      { "seosoyoung-canon": 3, "character-acting": 3, "psychedelic-maid-canon": 2 },
+      { "agent-s-canon": 3, "character-acting": 3, "psychedelic-maid-canon": 2 },
       bindingCatalogMarkdown,
     );
 
     const result = await call(h.options, "match_skill_catalogs", {
-      intent: "Create an expressive portrait of Seosoyoung",
+      intent: "Create an expressive portrait of Sam",
       skill_name: "unknown-skill",
       limit: 5,
     });
@@ -956,7 +1099,7 @@ describe("match_skill_catalogs MCP execution", () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
       matches: [
-        { name: "seosoyoung-canon", composition: "bundle", axis: ["subject.identity"] },
+        { name: "agent-s-canon", composition: "bundle", axis: ["subject.identity"] },
         {
           name: "character-acting",
           composition: "orthogonal",
@@ -974,7 +1117,7 @@ describe("match_skill_catalogs MCP execution", () => {
         },
       ],
       active_bindings: [{
-        source_catalog: "seosoyoung-canon",
+        source_catalog: "agent-s-canon",
         target_catalog: "character-acting",
         target_axis: "subject.expression",
         sheet_template: "references/facs/{style}-facs-12.png",

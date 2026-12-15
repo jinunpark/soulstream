@@ -1,3 +1,4 @@
+import {readFolderPolicy} from "../board/folder_policy.js";
 import { type LiveSearchDbConnectionFactory, type LiveSearchQueryRunner, withLiveSearchDbConnection } from "../runtime/live_db_sql.js";
 import type { SessionStoryReadRepository } from "../control_plane/repositories/session_story_read_repository.js";
 import type { PersistentContextRawCandidates } from "./persistent_context_types.js";
@@ -32,9 +33,13 @@ export function createPersistentContextCandidateRepositories(options: {
       return run(signal, deadlineAt, async (query) => {
         const sessionRows = await query((sql) => sql<Array<{
           persistent: boolean;
+          owner_id:string;
+          admin:boolean;
+          disabled:boolean;
           input_event_id: number | string | null;
         }>>`
           SELECT
+            owner.id AS owner_id, owner.is_admin AS admin,owner.disabled,
             COALESCE(latest_marker.value->'value'->>'enabled' = 'true', false) AS persistent,
             (
               SELECT input_event.id
@@ -45,7 +50,7 @@ export function createPersistentContextCandidateRepositories(options: {
               ORDER BY input_event.id DESC
               LIMIT 1
             ) AS input_event_id
-          FROM sessions session
+          FROM sessions session JOIN users owner ON owner.id=session.created_by_user_id
           LEFT JOIN LATERAL (
             SELECT marker.value
             FROM jsonb_array_elements(
@@ -71,7 +76,7 @@ export function createPersistentContextCandidateRepositories(options: {
             recentCompletedSessions: [],
           };
         }
-        if (session.persistent !== true) {
+        if (session.persistent !== true || session.disabled) {
           return {
             sessionIsPersistent: false,
             inputEventId,
@@ -88,7 +93,10 @@ export function createPersistentContextCandidateRepositories(options: {
           WHERE NOT archived
             AND COALESCE(settings->>'excludeFromFeed', 'false') <> 'true'
         `);
-        const allowedFolderIds = folderRows.map((row) => row.id);
+        const policy=session.admin || !session.owner_id ? null : await readFolderPolicy(
+          (strings,...values)=>query(sql=>sql(strings,...values)),session.owner_id);
+        const allowedFolderIds = folderRows.map((row) => row.id).filter(id=>!policy||policy.allows(id,"view"));
+        if(policy?.allows(null,"view")) allowedFolderIds.push("");
 
         const cardRows = await query((sql) => sql<Array<{
           id: string;
@@ -104,10 +112,10 @@ export function createPersistentContextCandidateRepositories(options: {
             AND NOT f.archived
             AND COALESCE(f.settings->>'excludeFromFeed', 'false') <> 'true'
             AND f.id = ANY(${allowedFolderIds}::text[])
-            AND c.status = ANY(ARRAY['todo', 'queued', 'blocked', 'running', 'review']::text[])
+            AND c.status = ANY(ARRAY['todo', 'queued', 'blocked', 'running', 'supervisor_review', 'review']::text[])
           ORDER BY
             CASE WHEN c.assignee_kind = 'session' AND c.assignee_session_id = ${sessionId} THEN 0 ELSE 1 END ASC,
-            array_position(ARRAY['running', 'blocked', 'review', 'queued', 'todo']::text[], c.status),
+            array_position(ARRAY['running', 'blocked', 'supervisor_review', 'review', 'queued', 'todo']::text[], c.status),
             c.updated_at DESC,
             c.id COLLATE "C"
           LIMIT 20
@@ -126,7 +134,7 @@ export function createPersistentContextCandidateRepositories(options: {
             WHERE completed.status = 'completed'
               AND completed.session_id <> ${sessionId}
               AND COALESCE(completed.session_type, 'claude') <> 'llm'
-              AND completed.folder_id = ANY(${allowedFolderIds}::text[])
+              AND COALESCE(completed.folder_id,'') = ANY(${allowedFolderIds}::text[])
             ORDER BY completed.updated_at DESC, completed.session_id COLLATE "C"
             LIMIT 50
           ), ordered_recent AS (

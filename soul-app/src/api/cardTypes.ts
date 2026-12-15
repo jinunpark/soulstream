@@ -4,7 +4,9 @@ import type { AttachmentDescriptor } from '../../../packages/wire-schema/src/att
 import type { CardQuestionAttachment, CardQuestionKind, CardQuestionOption } from '../../../packages/wire-schema/src/card_questions';
 import type { CardStatus } from '../../../packages/wire-schema/generated/typescript/index';
 import type { CardAttachment } from '../../../packages/wire-schema/src/card_attachments';
+import type { CardDependency } from '../../../packages/wire-schema/src/card_dependency_display';
 import type { CardItemDisplay } from '../../../packages/wire-schema/src/card_item_display';
+import type { CardCheck, CardCloseWhen, CardVerdict } from '../../../packages/wire-schema/src/card_item_check';
 
 export type CardAttachmentAssetEvidence =
   | {
@@ -16,6 +18,8 @@ export type CardAttachmentAssetEvidence =
     read_context: { type: 'card'; id: string };
     previewUrl: string | null;
     originalUrl: string;
+    posterUrl?: string | null;
+    durationMs?: number | null;
   }
   | {
     type: 'image' | 'link';
@@ -47,6 +51,10 @@ export interface CardCheckItem {
   createdAt: string;
   reportedAt: string | null;
   display: CardItemDisplay;
+  check?: CardCheck | null;
+  verdict?: CardVerdict;
+  machinePassed?: boolean;
+  effectiveCheck?: CardCheck | null;
 }
 export interface CardNow {
   text: string;
@@ -56,6 +64,7 @@ export interface CardNow {
   sessionId: string;
 }
 export interface CardNowHistoryEntry {
+  id: string;
   text: string;
   turn: CardNow['turn'];
   ask: string | null;
@@ -63,6 +72,7 @@ export interface CardNowHistoryEntry {
 }
 export interface CardDto {
   id: string;
+  summaryOnly?: true;
   /** Older server responses omit this field. */
   number?: number | null;
   color?: CardColor;
@@ -79,6 +89,8 @@ export interface CardDto {
   blockedDetail: string | null;
   assigneeKind: 'agent' | 'human' | 'session' | null;
   assigneeAgentId: string | null;
+  /** Assignee display info the server attaches to list and detail rows. */
+  assigneeAgent?: { agentId: string; nodeId: string | null; agentName: string | null; portraitUrl?: string | null; modelPreset?: string | null; modelLabel?: string | null } | null;
   assigneeSessionId: string | null;
   assigneeUserId: string | null;
   nodeId: string | null;
@@ -87,6 +99,7 @@ export interface CardDto {
   version: number;
   createdAt: string;
   updatedAt: string;
+  statusChangedAt?: string;
   completedAt?: string | null;
   /** 검증 대기 카드가 스스로 다시 확인하는 시각. Older responses omit it. */
   wakeAt?: string | null;
@@ -97,6 +110,11 @@ export interface CardDto {
   items?: CardCheckItem[];
   /** Omitted by older server responses. */
   now?: CardNow | null;
+  /** 사용자가 답변을 미뤄 둔 시각(ISO). 없거나 null이면 미루지 않았다. Older responses omit it. */
+  snoozedUntil?: string | null;
+  /** 선행 카드가 있을 때만 실린다. Older server responses omit it. */
+  dependsOn?: CardDependency[];
+  closeWhen?: CardCloseWhen;
 }
 export interface CardReport {
   id: string;
@@ -145,19 +163,31 @@ export interface CardComment {
   body: string;
   createdAt: string;
 }
+/** 카드 상태가 바뀐 기록. 서버가 오래된 순으로 준다. */
+export interface CardStatusHistoryEntry {
+  status: CardStatus;
+  at: string;
+  actorKind: string;
+  sessionId: string | null;
+}
 export interface CardDetail {
+  progress?: import('../../../packages/soul-ui/src/lib/pas-report-thread-core').CardProgress;
+  progressError?: boolean;
   card: CardDto;
   reports: CardReport[];
   comments?: CardComment[];
   questions: CardQuestion[];
   sessions: Session[];
+  descendantSessions?: Session[];
   notes?: CardComment[];
   nowHistory?: CardNowHistoryEntry[];
+  /** Omitted by older server responses. */
+  statusHistory?: CardStatusHistoryEntry[];
 }
-export interface CardDetailWire extends Omit<CardDetail, 'sessions'> {
-  sessions: Array<{ sessionId: string; cardId: string | null; displayName: string | null;
-    nodeId: string | null; agentId: string | null; status: string; createdAt: string;
-    updatedAt?: string; callerSessionId?: string | null }>;
+type CardSessionWire = Omit<Session, 'agentSessionId' | 'nodeId' | 'updatedAt'> & { sessionId: string; nodeId: string | null; updatedAt?: string };
+export interface CardDetailWire extends Omit<CardDetail, 'sessions' | 'descendantSessions'> {
+  sessions: CardSessionWire[];
+  descendantSessions?: CardSessionWire[];
 }
 export interface FolderSnapshot { folder: CatalogFolder; cards: CardDto[] }
 export interface CardMutationResult { folderId: string; card: CardDto | null }
@@ -173,6 +203,8 @@ export interface CardPatch {
   assignee?: { kind: 'agent' | 'human' | 'session' | null; agentId?: string | null; userId?: string | null; sessionId?: string | null } | null;
   nodeId?: string | null;
   modelPreset?: string | null;
+  /** 답변 미루기 시각(ISO). null이면 미루기를 해제한다. */
+  snoozedUntil?: string | null;
 }
 
 export interface CardExecutionResult extends CardMutationResult {card:CardDto;execution:{requestId:string;sessionId:string;state:'started'|'already_running'|'pending'}}

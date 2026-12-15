@@ -1,4 +1,11 @@
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
+const mockOpenSessionMenu = jest.fn();
+jest.mock('../../../hooks/usePlannerContextMenus', () => ({
+  usePlannerContextMenus: () => ({
+    openSessionMenu: mockOpenSessionMenu,
+    sessionSuccession: null,
+    closeSessionSuccession: jest.fn(),
+  }),
+}));
 let mockSafeAreaInsets = { top: 24, bottom: 20, left: 0, right: 0 };
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => mockSafeAreaInsets,
@@ -23,6 +30,22 @@ import { useSessionStore } from '../../../store/sessionStore';
 import { useUIStore } from '../../../store/uiStore';
 import { TABLET_SHELL_LAYOUT } from '../../../theme';
 import { ChatPane, ChatPaneMinimumBottomPaddingContext } from '../ChatPane';
+
+test.each([
+  [0, '아직 시작된 세션이 없습니다.'],
+  [2, '세션을 선택하세요.'],
+])('카드 세션 %i개일 때 알맞은 빈 상태를 표시한다', (cardSessionCount, message) => {
+  const screen = render(<ChatPane sessionId={null} presentation="manuscript" cardSessionCount={cardSessionCount} />);
+  expect(screen.getByText(message)).toBeTruthy();
+});
+
+test('카드 대화는 원고형이고 작업 세부 단추로 전환한다', () => {
+  const screen = render(<ChatPane sessionId="assigned-1" presentation="manuscript" />);
+  expect(StyleSheet.flatten(screen.getByTestId('card-manuscript-frame').props.style).paddingHorizontal).toBeGreaterThan(0);
+  expect(screen.getByTestId('chat-body').props).toMatchObject({ presentation: 'manuscript', showWorkDetails: false });
+  fireEvent.press(screen.getByLabelText('작업 세부'));
+  expect(screen.getByTestId('chat-body').props.showWorkDetails).toBe(true);
+});
 
 test.each([
   [1, 0],
@@ -64,7 +87,7 @@ test.each([
   expect(screen.getByTestId('chat-body').props.active).toBe(false);
 
   const title = screen.getByText('채팅 제목');
-  expect(title.props.numberOfLines).toBe(1);
+  expect(title.props.numberOfLines).toBe(3);
   expect(title.props.ellipsizeMode).toBe('tail');
   expect(title.props.allowFontScaling).not.toBe(false);
   expect(StyleSheet.flatten(title.props.style)).toEqual(expect.objectContaining({
@@ -117,4 +140,25 @@ test('패널이 전달한 하단 안전 영역 여백을 ChatBody에 그대로 �
   );
 
   expect(screen.getByTestId('chat-body').props.minimumBottomPadding).toBe(20);
+});
+
+test('iPad 채팅 머리의 세션 메뉴 단추는 그 칸의 세션으로 길게 누르기와 같은 세션 메뉴를 연다', () => {
+  mockOpenSessionMenu.mockClear();
+  useSessionStore.setState({ sessions: {
+    'pas-1': { agentSessionId: 'pas-1', displayName: 'PAS', status: 'running', createdAt: '', updatedAt: '' } as Session,
+    'assigned-1': { agentSessionId: 'assigned-1', displayName: '담당 세션', status: 'idle', createdAt: '', updatedAt: '' } as Session,
+  } });
+  useUIStore.setState({ activeSessionId: 'pas-1', focusEventId: null });
+
+  const nodeHandle = jest.spyOn(require('react-native/Libraries/ReactNative/RendererProxy'), 'findNodeHandle')
+    .mockImplementation((node) => node ? 42 : null);
+  const screen = render(<ChatPane sessionId="assigned-1" active />);
+  const menu = screen.getByLabelText('세션 메뉴');
+  const files = screen.getByLabelText('세션 파일');
+
+  expect(menu.type).toBe(files.type);
+  fireEvent.press(menu);
+  expect(mockOpenSessionMenu).toHaveBeenCalledTimes(1);
+  expect(mockOpenSessionMenu).toHaveBeenCalledWith({ sessionId: 'assigned-1', anchor: 42 });
+  nodeHandle.mockRestore();
 });

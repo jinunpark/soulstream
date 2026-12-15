@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,14 +18,13 @@ import { TaskDeliveryLedgerGate } from "../../src/task/task_delivery_ledger_gate
 import { TaskInterventionRoute } from "../../src/task/task_intervention_route.js";
 import { isDeliveryLayerCombinationAllowed } from
   "./delivery_contract_oracle.js";
+import { decidePostgresTests } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import {
   createFullSchemaPostgresHarness,
-  hasFullSchemaPostgresBackend,
   type FullSchemaPostgresHarness,
 } from "./full_schema_postgres_harness.js";
 
-const describePostgres =
-  hasFullSchemaPostgresBackend || hasDockerBinary() ? describe : describe.skip;
+const describePostgres = decidePostgresTests().backendAvailable ? describe : describe.skip;
 
 describePostgres("session delivery atomicity PostgreSQL integration", () => {
   let harness: FullSchemaPostgresHarness;
@@ -47,12 +45,12 @@ describePostgres("session delivery atomicity PostgreSQL integration", () => {
     await harness.sql`DELETE FROM session_deliveries`;
     await harness.sql`DELETE FROM sessions`;
     await harness.sql`
-      INSERT INTO sessions (session_id, session_type, status, agent_id)
+      INSERT INTO sessions (created_by_user_id, session_id, session_type, status, agent_id)
       VALUES
-        ('caller-old', 'claude', 'completed', 'ariella'),
-        ('caller-mid', 'claude', 'completed', 'ariella'),
-        ('caller-new', 'claude', 'completed', 'ariella'),
-        ('child-session', 'claude', 'completed', 'worker')
+        (creation_owner(NULL, NULL), 'caller-old', 'claude', 'completed', 'agent-k'),
+        (creation_owner(NULL, NULL), 'caller-mid', 'claude', 'completed', 'agent-k'),
+        (creation_owner(NULL, NULL), 'caller-new', 'claude', 'completed', 'agent-k'),
+        (creation_owner(NULL, NULL), 'child-session', 'claude', 'completed', 'worker')
     `;
     await harness.sql`
       UPDATE sessions
@@ -1790,31 +1788,10 @@ describePostgres("session delivery atomicity PostgreSQL integration", () => {
          'published', NULL, NULL)
     `;
 
-    await harness.sql.unsafe(`
-      DROP TRIGGER IF EXISTS trg_session_discard_notification_projection
-        ON session_deliveries;
-      DROP FUNCTION IF EXISTS session_discard_notification_projection_on_consumed();
-      ALTER TABLE session_deliveries
-        RENAME COLUMN attempt_token TO lease_owner;
-      ALTER TABLE session_deliveries
-        RENAME COLUMN attempt_expires_at TO lease_expires_at;
-      ALTER TABLE session_delivery_notification_outbox
-        RENAME COLUMN attempt_token TO lease_owner;
-      ALTER TABLE session_delivery_notification_outbox
-        RENAME COLUMN attempt_expires_at TO lease_expires_at;
-      ALTER TABLE session_delivery_attempts
-        RENAME COLUMN attempt_token TO lease_owner;
-    `);
-    const migration = readFileSync(new URL(
-      "../../../packages/db-schema/sql/migrations/067_execution_ownership_delivery_convergence.sql",
+    await harness.sql.unsafe(readFileSync(new URL(
+      "../../../packages/db-schema/sql/schema.sql",
       import.meta.url,
-    ), "utf8");
-    await harness.sql.unsafe(migration);
-    const terminologyMigration = readFileSync(new URL(
-      "../../../packages/db-schema/sql/migrations/086_delivery_attempt_terminology.sql",
-      import.meta.url,
-    ), "utf8");
-    await harness.sql.unsafe(terminologyMigration);
+    ), "utf8"));
 
     await expect(harness.sql<Array<{
       delivery_id: string;
@@ -2140,8 +2117,4 @@ async function waitForApplicationLock(
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error(`timed out waiting for ${applicationName} to block on a lock`);
-}
-
-function hasDockerBinary(): boolean {
-  return spawnSync("docker", ["--version"], { stdio: "ignore" }).status === 0;
 }

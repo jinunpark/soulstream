@@ -2,7 +2,9 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z, ZodError } from "zod";
 import type { FolderActorParams } from "../cards/control_plane/card_types.js";
 import { CardVersionConflict } from "../cards/control_plane/card_models.js";
+import type { CardErrorParams } from "../cards/card_execution_refusal.js";
 import type { FolderRouteOptions } from "./folder_routes.js";
+import { filterFolders, type FolderRecord } from "./folder_route_access.js";
 import { isBoardFolderAllowed, normalizeBoardAccess } from "../board/board_access.js";
 import { executeFolderOperation, readFolderSnapshot, type FolderOperation } from "./folder_operations.js";
 import { serializeCardRow, serializeFolder } from "./folder_contracts.js";
@@ -29,7 +31,7 @@ export function registerFolderWorkspaceRoutes(app: FastifyInstance, options: Fol
       try {
         const body = request.body as Record<string, unknown> | undefined;
         const folderId = request.params.folder_id;
-        if (!await allowed(request, options, folderId ?? (body?.parentFolderId as string | null) ?? null)) {
+        if (!await allowed(request, options, folderId ?? (body?.parentFolderId as string | null) ?? null, operation==="archive_folder" || (folderId && body && Object.hasOwn(body,"parentFolderId")) ? "manage":"edit")) {
           return failure(reply, 403, "FOLDER_ACCESS_DENIED", "Folder access denied");
         }
         if (body && Object.hasOwn(body, "parentFolderId") &&
@@ -62,7 +64,8 @@ export function registerFolderWorkspaceRoutes(app: FastifyInstance, options: Fol
         if (kind === "snapshot") {
           const body = await readFolderSnapshot(
             service, folderId, request.query.cardId, request.query.view, request.query.includeCompleted !== "false",
-            { includeArchived: request.query.includeArchived, limit: request.query.limit, cursor: request.query.cursor },
+            { includeArchived: request.query.includeArchived, limit: request.query.limit, cursor: request.query.cursor,
+              allowedFolderIds: await requesterFolderIds(request, options, folders) },
           );
           const record = folders.find((folder) => folder.id === folderId) ?? null;
           const pageStates = await loadProjectPageStates(
@@ -80,7 +83,7 @@ export function registerFolderWorkspaceRoutes(app: FastifyInstance, options: Fol
         const offset = z.coerce.number().int().nonnegative().parse(request.query.cursor ?? 0);
         const includeArchived = z.enum(["true", "false"]).parse(request.query.includeArchived ?? "false") === "true";
         if (kind === "children") {
-          const rows = await service.listFolders({ folderId, limit: limit + 1, offset, includeArchived });
+          const rows = await service.listFolders({ folderId, visibleIds:await requesterFolderIds(request,options,folders), limit: limit + 1, offset, includeArchived });
           return reply.send({ items: rows.slice(0, limit).map(serializeFolder), nextCursor: rows.length > limit ? String(offset + limit) : null });
         }
         const rows = await service.listOperations(folderId, limit + 1, offset);
@@ -90,8 +93,13 @@ export function registerFolderWorkspaceRoutes(app: FastifyInstance, options: Fol
   }
 }
 
-async function allowed(request: FastifyRequest, options: FolderRouteOptions, folderId: string | null) {
-  return isBoardFolderAllowed(normalizeBoardAccess(await options.accessProvider.resolveAccess(request)), await options.provider.listFolders(), folderId);
+async function requesterFolderIds(request: FastifyRequest, options: FolderRouteOptions, folders: readonly FolderRecord[]) {
+  const access = normalizeBoardAccess(await options.accessProvider.resolveAccess(request));
+  return access.restricted ? filterFolders(access, folders).map((folder) => folder.id) : null;
+}
+
+async function allowed(request: FastifyRequest, options: FolderRouteOptions, folderId: string | null, action:"edit"|"manage"="edit") {
+  return isBoardFolderAllowed(normalizeBoardAccess(await options.accessProvider.resolveAccess(request)), await options.provider.listFolders(), folderId,action);
 }
 
 export async function dashboardFolderActor(request: FastifyRequest, options: Pick<FolderRouteOptions, "resolveDashboardUserId">): Promise<FolderActorParams> {
@@ -105,16 +113,27 @@ export function folderOperationError(reply: FastifyReply, error: unknown) {
   return reply.code(failure.status).send({ detail: { error: { code: failure.code, message: failure.message } } });
 }
 
-export function describeFolderOperationError(error: unknown): { status: number; code: string; message: string } {
+export function describeFolderOperationError(error: unknown): { status: number; code: string; message: string; reason?: string; params?: CardErrorParams; currentCard?: unknown } {
   if (error instanceof ZodError) return { status: 422, code: "INVALID_FOLDER_REQUEST", message: error.message };
   if (error instanceof CardVersionConflict) {
-    return { status: 409, code: error.targetKind === "folder" ? "FOLDER_VERSION_CONFLICT" : "CARD_VERSION_CONFLICT", message: error.message };
+    return { status: 409, code: error.targetKind === "folder" ? "FOLDER_VERSION_CONFLICT" : "CARD_VERSION_CONFLICT", message: error.message,
+      ...(error.currentCard === undefined ? {} : { currentCard: error.currentCard }) };
   }
+  const code = (error as { code?: string })?.code ?? "FOLDER_OPERATION_FAILED";
   return {
     status: (error as { statusCode?: number })?.statusCode ?? 500,
-    code: (error as { code?: string })?.code ?? "FOLDER_OPERATION_FAILED",
+    code,
     message: error instanceof Error ? error.message : "Folder operation failed",
+    ...cardRefusalDetail(code, error),
   };
+}
+
+const CARD_REASON_CODES = new Set(["INVALID_CARD_REQUEST", "CARD_EXECUTION_ERROR", "CARD_EXECUTION_SETTINGS_REQUIRED"]);
+
+function cardRefusalDetail(code: string, error: unknown): { reason?: string; params?: CardErrorParams } {
+  if (!CARD_REASON_CODES.has(code)) return {};
+  const { reason, params } = error as { reason?: string; params?: CardErrorParams };
+  return { ...(reason === undefined ? {} : { reason }), ...(params === undefined ? {} : { params }) };
 }
 
 function failure(reply: FastifyReply, status: number, code: string, message: string) {

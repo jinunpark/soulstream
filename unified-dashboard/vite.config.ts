@@ -1,6 +1,6 @@
 import { defineConfig, loadEnv, type ConfigEnv, type Plugin } from "vite";
 import { resolve } from "path";
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
@@ -9,6 +9,18 @@ import { DASHBOARD_PWA_OPTIONS } from "./pwa-config";
 import { version as dashboardVersion } from "./package.json";
 import {dashboardBuildIdentity,dashboardBuildManifest} from "./build-identity";
 import { handleRollupWarning } from "./rollup-warning";
+
+// Node 22의 fs 재귀 복사는 Windows에서 경로에 한글 같은 비ASCII 글자가 있으면
+// 네이티브 경로 검사에서 프로세스째 죽는다(0xC0000409, nodejs/node #54476). 그래서 손으로 복사한다.
+function copyTree(source: string, target: string): void {
+  mkdirSync(target, { recursive: true });
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    const from = resolve(source, entry.name);
+    const to = resolve(target, entry.name);
+    if (entry.isDirectory()) copyTree(from, to);
+    else copyFileSync(from, to);
+  }
+}
 
 /** 로고는 JS 그래프와 서비스 워커 밖의 정적 자산으로만 제공한다. */
 function brandIcons(): Plugin {
@@ -27,7 +39,7 @@ function brandIcons(): Plugin {
     writeBundle(options) {
       const destination = resolve(options.dir ?? resolve(__dirname, "dist"), "brand-icons");
       mkdirSync(destination, { recursive: true });
-      cpSync(resolve(root, "icons"), resolve(destination, "icons"), { recursive: true });
+      copyTree(resolve(root, "icons"), resolve(destination, "icons"));
       writeFileSync(resolve(destination, "index.json"), index());
     },
   };
@@ -88,7 +100,7 @@ export default defineConfig(({ command, mode, isPreview }: ConfigEnv) => {
         "@dnd-kit/core": resolve(__dirname, "../packages/soul-ui/node_modules/@dnd-kit/core"),
         "@dnd-kit/sortable": resolve(__dirname, "../packages/soul-ui/node_modules/@dnd-kit/sortable"),
         "@dnd-kit/utilities": resolve(__dirname, "../packages/soul-ui/node_modules/@dnd-kit/utilities"),
-        // zod: soul-ui FolderDialog/FolderSettingsDialog에서 사용 (@hookform/resolvers 포함)
+        // zod: soul-ui FolderDialog에서 사용 (@hookform/resolvers 포함)
         // pnpm 모듈 해석 경로 불일치로 zod/v4/core를 못 찾는 문제 해결
         "zod": resolve(__dirname, "../packages/soul-ui/node_modules/zod"),
       },
@@ -101,24 +113,11 @@ export default defineConfig(({ command, mode, isPreview }: ConfigEnv) => {
         onwarn: handleRollupWarning,
         output: {
           manualChunks(id) {
-            if (id.includes("/packages/soul-ui/src/components/MarkdownCodeMirrorEditor.tsx")) {
-              return "markdown-editor";
-            }
             if (id.includes("/packages/soul-ui/src/")) {
               return "soul-ui";
             }
             if (!id.includes("/node_modules/")) {
               return undefined;
-            }
-            if (
-              id.includes("/@codemirror/") ||
-              id.includes("/@lezer/") ||
-              id.includes("/y-codemirror.next/") ||
-              id.includes("/crelt/") ||
-              id.includes("/style-mod/") ||
-              id.includes("/w3c-keyname/")
-            ) {
-              return "vendor-markdown-editor";
             }
             if (id.includes("/@tanstack/")) {
               return "vendor-tanstack";
@@ -128,7 +127,6 @@ export default defineConfig(({ command, mode, isPreview }: ConfigEnv) => {
             }
             if (
               id.includes("/@base-ui/") ||
-              id.includes("/radix-ui/") ||
               id.includes("/@floating-ui/")
             ) {
               return "vendor-ui";
@@ -150,6 +148,13 @@ export default defineConfig(({ command, mode, isPreview }: ConfigEnv) => {
             // 실리지 않게 한다(카드 #1808).
             if (id.includes("/@pierre/words/")) {
               return "vendor-words";
+            }
+            // 마크다운 계열 가운데 한 방향 의존만 있는 큰 라이브러리를 뗀다. 전부 떼면 vendor와 순환한다.
+            if (id.includes("/node_modules/highlight.js/") || id.includes("/node_modules/parse5/") || id.includes("/node_modules/entities/")) {
+              return "vendor-markdown";
+            }
+            if (id.includes("/node_modules/i18next/") || id.includes("/node_modules/react-i18next/")) {
+              return "vendor-i18n";
             }
             return "vendor";
           },

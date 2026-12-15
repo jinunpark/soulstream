@@ -1,40 +1,35 @@
+import { useTranslation } from 'react-i18next';
 import React, { useMemo, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { createApiClient } from '../api/client';
+import { FolderCreateSheetHost, useFolderCreateRequest } from '../components/planner/FolderCreateSheetHost';
 import type { Folder } from '../api/types';
 import { useSessionStore } from '../store/sessionStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { createPlannerVisualRoles, useTokens, type DesignTokens } from '../theme';
 import { AppGlassCard } from '../components/AppGlassCard';
-import { ProjectTreeSheet } from '../components/planner/ProjectTreeSheet';
+import { ProjectTreeRow, renderProjectTreeScroll } from '../components/planner/ProjectTreeSheet';
 import { usePlannerActions } from '../hooks/usePlannerActions';
 import { usePlannerContextMenus } from '../hooks/usePlannerContextMenus';
-import { useUIStore } from '../store/uiStore';
-import {
-  promptText,
-  reportPlannerError,
-  showProjectManagement,
-} from '../components/planner/projectManagement';
+import { showProjectManagement } from '../components/planner/projectManagement';
 import { buildPlannerProjectTreeRows } from '../lib/planner-project-tree';
 
+/** Opens the new folder sheet for a top-level folder; ProjectListScreen hosts the sheet. */
 export function useCreateProject() {
-  const serverUrl = useSettingsStore((state) => state.serverUrl);
-  const api = useMemo(() => serverUrl ? createApiClient(serverUrl) : null, [serverUrl]);
-  const actions = usePlannerActions(api);
-  return React.useCallback(() => promptText('새 프로젝트', '프로젝트 이름', (name) => {
-    void actions.createRootFolder(name).catch(reportPlannerError('프로젝트를 만들지 못했습니다.'));
-  }), [actions]);
+  const open = useFolderCreateRequest((state) => state.open);
+  return React.useCallback(() => open(null), [open]);
 }
 
 export function ProjectHeaderAddButton() {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t), [t]);
   const createProject = useCreateProject();
   return (
     <TouchableOpacity
       testID="project-header-add"
-      accessibilityLabel="새 프로젝트"
+      accessibilityLabel={translate('app-shell:projectListScreen.newProject')}
       style={styles.headerAction}
       onPress={createProject}
     >
@@ -50,6 +45,7 @@ export function ProjectListScreen({
   embedded?: boolean;
   onOpenProject?: (folder: Folder, projectPageId: string) => void;
 }) {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t, embedded), [t, embedded]);
   const folders = useSessionStore((state) => state.catalog.folders);
@@ -57,7 +53,6 @@ export function ProjectListScreen({
   const api = useMemo(() => serverUrl ? createApiClient(serverUrl) : null, [serverUrl]);
   const actions = usePlannerActions(api);
   const menus = usePlannerContextMenus(api);
-  const today = useUIStore((state) => state.todayDate);
   const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(new Set());
   const rows = useMemo(
     () => buildPlannerProjectTreeRows(folders, expandedFolderIds),
@@ -76,22 +71,14 @@ export function ProjectListScreen({
     verticalInset: t.uiSpacing.lg,
   });
 
-  const createFolder = (folder: Folder, projectPageId: string) =>
-    promptText('새 폴더', '폴더 이름', (title) => {
-      void actions.createFolder({
-        title,
-        folderId: folder.id,
-        projectPageId,
-        dailyDate: today,
-      }).catch(reportPlannerError('폴더를 만들지 못했습니다.'));
-    });
+  const openNewFolder = useFolderCreateRequest((state) => state.open);
   return (
     <View
       testID="project-list-root"
       style={styles.container}
       onLayout={(event) => setViewportHeight(event.nativeEvent.layout.height)}
     >
-      {/* Native GlassView는 ScrollView 안에서 이동·clip하지 않도록 고정 sibling으로 둔다. */}
+      {/* Native GlassView는 스크롤 목록 안에서 이동·clip하지 않도록 고정 sibling으로 둔다. */}
       {rows.length > 0 && panelHeight > 0 ? (
         <AppGlassCard
           role="glassCard"
@@ -99,7 +86,7 @@ export function ProjectListScreen({
           style={[styles.panelFrame, { height: panelHeight }]}
         />
       ) : null}
-      <ScrollView
+      <FlatList
         testID="project-list-scroll"
         style={rows.length > 0
           ? [styles.panelFrame, { height: panelHeight }]
@@ -113,26 +100,32 @@ export function ProjectListScreen({
               : { rowCount: rows.length, height }
           ));
         }}
-      >
-        <ProjectTreeSheet
-          rows={rows}
-          onToggle={(folderId) => setExpandedFolderIds((current) => {
-            const next = new Set(current);
-            if (next.has(folderId)) next.delete(folderId);
-            else next.add(folderId);
-            return next;
-          })}
-          onOpen={(folder, projectPageId) => onOpenProject?.(folder, projectPageId)}
-          onLongPress={(folder, projectPageId) => menus.openProjectMenu({
-            folder,
-            projectPageId,
-            onOpen: () => onOpenProject?.(folder, projectPageId),
-            onCreateFolder: () => createFolder(folder, projectPageId),
-          })}
-          onManage={(folder) => showProjectManagement(folder, actions)}
-        />
-        {rows.length === 0 ? <Text style={styles.empty}>프로젝트가 없습니다.</Text> : null}
-      </ScrollView>
+        data={rows}
+        keyExtractor={(treeRow) => treeRow.folder.id}
+        initialNumToRender={20}
+        renderScrollComponent={renderProjectTreeScroll}
+        renderItem={({ item }) => (
+          <ProjectTreeRow
+            treeRow={item}
+            onToggle={(folderId) => setExpandedFolderIds((current) => {
+              const next = new Set(current);
+              if (next.has(folderId)) next.delete(folderId);
+              else next.add(folderId);
+              return next;
+            })}
+            onOpen={(folder, projectPageId) => onOpenProject?.(folder, projectPageId)}
+            onLongPress={(folder, projectPageId) => menus.openProjectMenu({
+              folder,
+              projectPageId,
+              onOpen: () => onOpenProject?.(folder, projectPageId),
+              onCreateFolder: () => openNewFolder(projectPageId),
+            })}
+            onManage={(folder) => showProjectManagement(folder, actions)}
+          />
+        )}
+        ListEmptyComponent={<Text style={styles.empty}>{translate('app-shell:projectListScreen.noProjects')}</Text>}
+      />
+      <FolderCreateSheetHost />
     </View>
   );
 }

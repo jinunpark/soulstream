@@ -6,6 +6,8 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { resolveLanguage } from "@soulstream/i18n";
 import { useStore } from "zustand";
 import { useDashboardStore } from "../stores/dashboard-store";
 import type { DashboardActions, DashboardState } from "../stores/dashboard-store-types";
@@ -18,6 +20,49 @@ import { BATCH_SIZE, BATCH_FLUSH_MS } from "../lib/event-batch";
 const PROCESSING_RETRY_BASE_MS = 1_000;
 const PROCESSING_RETRY_MAX_MS = 30_000;
 const PROCESSING_RECOVERY_STABLE_MS = 30_000;
+const TREE_CACHE_LIMIT = 15;
+
+type ChatStore = StoreApi<DashboardState & DashboardActions>;
+type TreeSnapshot = Pick<
+  DashboardState,
+  "tree" | "processingCtx" | "claudeRuntime" | "treeVersion" | "chatPrependedCount" | "lastEventId" | "historyCursor"
+>;
+
+const treeCache = new Map<string, TreeSnapshot>();
+const treeOwners = new WeakMap<DashboardState["processingCtx"], string>();
+const treeKey = (cursorScope: string, sessionKey: string) => `${cursorScope}\0${sessionKey}`;
+
+function rememberTree(state: DashboardState): void {
+  // 앵커 창은 그 세션의 최신 위치가 아니다. 캐시하지 않아 돌아오면 최신부터 다시 읽는다.
+  if (state.chatAnchorMode !== null) return;
+  const owner = treeOwners.get(state.processingCtx);
+  if (!owner || !state.tree) return;
+  const { tree, processingCtx, claudeRuntime, treeVersion, chatPrependedCount, lastEventId, historyCursor } = state;
+  treeCache.delete(owner);
+  treeCache.set(owner, { tree, processingCtx, claudeRuntime, treeVersion, chatPrependedCount, lastEventId, historyCursor });
+  if (treeCache.size > TREE_CACHE_LIMIT) treeCache.delete(treeCache.keys().next().value!);
+}
+
+/** Takes the entry out first so saving the departing tree cannot evict it. */
+function takeTree(cursorScope: string, sessionKey: string, cursors?: DetailCursorStore): TreeSnapshot | null {
+  const key = treeKey(cursorScope, sessionKey);
+  const snapshot = treeCache.get(key);
+  treeCache.delete(key);
+  if (!snapshot || (snapshot.lastEventId > 0 && cursors?.get(cursorScope, sessionKey) === 0)) return null;
+  return snapshot;
+}
+
+function restoreTree(chatStore: ChatStore, snapshot: TreeSnapshot): void {
+  chatStore.setState((state) => {
+    const historyResetVersion = state.historyResetVersion + 1;
+    return {
+      ...snapshot,
+      historyResetVersion,
+      treeVersion: snapshot.treeVersion + 1,
+      historyCursor: snapshot.historyCursor && { ...snapshot.historyCursor, historyResetVersion },
+    };
+  });
+}
 
 export interface UseSessionProviderOptions {
   sessionKey: string | null;
@@ -68,12 +113,16 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
   clearTreeRef.current = clearTree;
   const processEventsRef = useRef(processEvents);
   processEventsRef.current = processEvents;
+  const { t, i18n } = useTranslation();
+  const noticeTextRef = useRef({ t, language: resolveLanguage(i18n.resolvedLanguage, []) });
+  noticeTextRef.current = { t, language: resolveLanguage(i18n.resolvedLanguage, []) };
 
   const [status, setStatus] = useState<SessionProviderConnectionStatus>("disconnected");
   const [synchronizedSessionKey, setSynchronizedSessionKey] = useState<string | null>(null);
   const [reconnectVersion, setReconnectVersion] = useState(0);
 
   const generationRef = useRef(0);
+  const effectRanRef = useRef(false);
   const sourceRef = useRef<DetailSource>({
     sessionKey: null,
     cursorScope,
@@ -149,6 +198,36 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
     const source = sourceRef.current;
     const key = source.sessionKey;
     if (!key) return;
+    const shownSessionKey = chatStore.getState().activeSessionKey;
+    if (shownSessionKey && shownSessionKey !== key) return;
+
+    // 앵커 모드 동안 라이브 이벤트는 대화에 붙이지 않고, history_sync 마커만 동기화
+    // 신호로 통과시킨다. 커서와 lastEventId도 진행시키지 않는다.
+    const anchorMode = chatStore.getState().chatAnchorMode;
+    if (anchorMode !== null && anchorMode.sessionId === key) {
+      const markers = chunk
+        .filter(({ event }) => event.type === "history_sync")
+        .map(({ event, eventId }) => ({ event, eventId }));
+      if (markers.length > 0) {
+        try {
+          processEventsRef.current(markers, noticeTextRef.current);
+          treeOwners.set(chatStore.getState().processingCtx, treeKey(source.cursorScope, key));
+        } catch (error) {
+          console.error("[useSessionProvider] Failed to process anchor sync marker:", error);
+        }
+      }
+      if (markers.length > 0 && generationRef.current === generation) {
+        preSyncTextSnapshotRef.current = null;
+        setSynchronizedSessionKey(key);
+      }
+      if (queue[0]?.generation === generation) {
+        drainTimerRef.current = setTimeout(() => {
+          drainTimerRef.current = null;
+          drainQueue();
+        }, 0);
+      }
+      return;
+    }
 
     const resetMarkerIndex = chunk.findIndex(
       (item) => item.event.type === "history_sync" && item.event.reset_required === true,
@@ -175,7 +254,9 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
     try {
       processEventsRef.current(
         eventsToProcess,
+        noticeTextRef.current,
       );
+      treeOwners.set(chatStore.getState().processingCtx, treeKey(source.cursorScope, key));
     } catch (error) {
       console.error("[useSessionProvider] Failed to process detail events:", error);
       // processEvents mutates its tree/context before committing the Zustand
@@ -183,6 +264,7 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
       // or its physical stream with later events. Fence the callback now (the
       // effect cleanup may run later), reset the durable history buffer, and
       // reconnect from the unchanged provider-owned committed cursor.
+      treeCache.delete(treeKey(source.cursorScope, key));
       const failedBoundary = chunk.reduce((boundary, item) => {
         const historyBoundary = item.event.type === "history_sync"
           ? item.event.last_event_id ?? 0
@@ -269,6 +351,14 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
     generation: number,
   ) => {
     if (generation !== generationRef.current) return;
+    const anchorMode = chatStore.getState().chatAnchorMode;
+    if (
+      anchorMode !== null
+      && anchorMode.sessionId === sourceRef.current.sessionKey
+      && event.type !== "history_sync"
+    ) {
+      return;
+    }
     const queued = { event, eventId, generation };
     if (event.type === "text_snapshot") preSyncTextSnapshotRef.current = queued;
     eventQueueRef.current.push(queued);
@@ -282,7 +372,23 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
         drainQueue();
       }, BATCH_FLUSH_MS);
     }
-  }, [drainQueue]);
+  }, [chatStore, drainQueue]);
+
+  useEffect(() => chatStore.subscribe((state, previousState) => {
+    const anchorMode = state.chatAnchorMode;
+    if (anchorMode !== null && anchorMode !== previousState.chatAnchorMode) {
+      // 앵커 진입 순간의 옛 최신 위치 캐시는 이 대화의 위치가 아니다.
+      treeCache.delete(treeKey(sourceRef.current.cursorScope, anchorMode.sessionId));
+    }
+    const { activeSessionKey } = state;
+    if (activeSessionKey === previousState.activeSessionKey) return;
+    const { cursorScope: scope, provider } = sourceRef.current;
+    const snapshot = activeSessionKey && !treeOwners.has(chatStore.getState().processingCtx)
+      ? takeTree(scope, activeSessionKey, provider?.detailCursorStore)
+      : null;
+    rememberTree(previousState);
+    if (snapshot) restoreTree(chatStore, snapshot);
+  }), [chatStore]);
 
   useEffect(() => {
     const previous = sourceRef.current;
@@ -292,6 +398,9 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
     generationRef.current += 1;
     const generation = generationRef.current;
     clearTimersAndQueue();
+    const provider = sessionKey && active ? getSessionProvider() : previous.provider;
+    const reopened = !effectRanRef.current;
+    effectRanRef.current = true;
 
     if (sourceChanged) {
       processingFailureAttemptRef.current = 0;
@@ -299,20 +408,39 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
       if (previous.cursorScope !== cursorScope) {
         previous.provider?.detailCursorStore?.clearScope(previous.cursorScope);
       }
-      const hadHistoryCursor = chatStore.getState().historyCursor !== null;
-      clearTree();
-      if (hadHistoryCursor) {
-        // clearTree also removes the cursor snapshot. Invalidate the buffer
-        // generation so a remount that already read that snapshot refetches.
-        chatStore.setState((state) => ({
-          historyResetVersion: state.historyResetVersion + 1,
-        }));
+      const shown = chatStore.getState();
+      const targetKey = sessionKey ?? shown.activeSessionKey;
+      // 앵커 창은 treeCache에 남기지 않는다(진입 때 지운다). 그 탓에 같은 세션을 다른
+      // 화면(원고형 PAS)에서 다시 열면 캐시 스냅숏이 없어 대화가 최신으로 되돌아간다.
+      // 그때는 스토어에 그대로 남아 있는 앵커 창을 이어 쓴다. 다른 세션으로 갔다 돌아오는
+      // 길은 아래 세션 전환 구독이 캐시 없음을 보고 최신부터 다시 읽는다.
+      const anchorWindowHeld = targetKey !== null
+        && shown.activeSessionKey === targetKey
+        && shown.chatAnchorMode?.sessionId === targetKey
+        && shown.historyCursor?.sessionId === targetKey;
+      if (!targetKey || reopened || treeOwners.get(shown.processingCtx) !== treeKey(cursorScope, targetKey)) {
+        const snapshot = targetKey && !anchorWindowHeld
+          ? takeTree(cursorScope, targetKey, provider?.detailCursorStore)
+          : null;
+        rememberTree(shown);
+        if (snapshot) {
+          restoreTree(chatStore, snapshot);
+        } else if (!anchorWindowHeld) {
+          clearTree();
+          if (shown.historyCursor !== null) {
+            // clearTree also removes the cursor snapshot. Invalidate the buffer
+            // generation so a remount that already read that snapshot refetches.
+            chatStore.setState((state) => ({
+              historyResetVersion: state.historyResetVersion + 1,
+            }));
+          }
+        }
       }
       localCommittedCursorRef.current = 0;
       setSynchronizedSessionKey(null);
     }
 
-    if (!sessionKey || !active) {
+    if (!sessionKey || !active || !provider) {
       processingFailureAttemptRef.current = 0;
       processingFailureBoundaryRef.current = null;
       sourceRef.current = { sessionKey, cursorScope, provider: previous.provider };
@@ -321,10 +449,19 @@ export function useSessionProvider(options: UseSessionProviderOptions) {
       return;
     }
 
-    const provider = getSessionProvider();
     sourceRef.current = { sessionKey, cursorScope, provider };
     const store = provider.detailCursorStore;
-    const initialLastEventId = committedCursor(store, cursorScope, sessionKey);
+    const owned = treeKey(cursorScope, sessionKey);
+    const held = chatStore.getState();
+    if (!held.activeSessionKey || held.activeSessionKey === sessionKey) {
+      treeOwners.set(held.processingCtx, owned);
+      treeCache.delete(owned);
+    }
+    const treeCursor = treeOwners.get(held.processingCtx) === owned ? held.lastEventId : 0;
+    const committed = committedCursor(store, cursorScope, sessionKey);
+    const initialLastEventId = treeCursor > 0 && committed > 0
+      ? Math.min(treeCursor, committed)
+      : treeCursor || committed;
     setStatus("connecting");
     setSynchronizedSessionKey(null);
 

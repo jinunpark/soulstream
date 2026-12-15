@@ -66,17 +66,17 @@ it("keeps authorized list results and detail/store refresh contracts additive", 
   });
   try {
     const result = (await app.inject('/api/cards')).json();
-    expect(result.cards.map((c: {id:string}) => c.id)).toEqual(['a','b','c']);
-    expect(result.cards[0]).toMatchObject({ request: '최초 원문', latestActivity: {body:'최초 원문'} });
+    expect(result.cards.map((c: {id:string}) => c.id)).toEqual(['c','b','a']);
+    const first = result.cards.find((c: {id:string}) => c.id === 'a');
+    expect(first).toMatchObject({ request: '최초 원문', latestActivity: {body:'최초 원문'} });
     expect((await app.inject('/api/cards/secret')).statusCode).toBe(403);
-    expect((await app.inject('/api/cards/a')).json().card.latestActivity).toEqual(result.cards[0].latestActivity);
+    expect((await app.inject('/api/cards/a')).json().card.latestActivity).toEqual(first.latestActivity);
     await h.sql`INSERT INTO card_reports(id,card_id,title,format,body,created_at) VALUES ('later','a','새 보고','markdown','새 원문','2026-09-15')`;
     expect((await app.inject('/api/cards/a')).json().card.latestActivity.body).toBe('새 원문');
     const snapshot = await service.getFolder('activity-a');
     expect(snapshot!.cards.find(c=>c.id==='a')!.latest_activity).toMatchObject({body:'새 원문'});
     const planner = new PlannerRepository({resolveSql:async()=>h.liveSql,close:async()=>{}});
-    await h.sql`INSERT INTO pages(id,title,daily_date,version) VALUES ('activity-day','데일리','2026-10-01',1)`;
-    expect((await planner.getToday('2026-10-01'))!.running.find(c=>c.id==='a')!.latestActivity).toMatchObject({body:'새 원문'});
+    expect((await planner.getToday())!.running.find(c=>c.id==='a')!.latestActivity).toMatchObject({body:'새 원문'});
     await h.sql`INSERT INTO pages(id,title,version) VALUES ('activity-project','폴더',1)`;
     await h.sql`UPDATE folders SET project_page_id='activity-project' WHERE id='activity-a'`;
     expect((await planner.getFolder('activity-a',{limit:20}))!.cards.find(c=>c.id==='a')!.latestActivity).toMatchObject({body:'새 원문'});

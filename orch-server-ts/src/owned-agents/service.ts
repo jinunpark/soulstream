@@ -9,7 +9,7 @@ export class OwnedAgentService {
     private readonly findUser: DashboardUserRepository["findUserByEmail"], private readonly existingToken?: string) {}
   async user(email: string) {
     const user = await this.findUser(email);
-    if (!user) throw new OwnedAgentError(403, "User access required");
+    if (!user || user.disabled) throw new OwnedAgentError(403, "User access required");
     return user;
   }
   findAgent = (id: string) => this.repository.find(id);
@@ -42,8 +42,8 @@ export class OwnedAgentService {
     await this.requireOwned(email, id);
     if (!await this.repository.revoke(id, keyId)) throw new OwnedAgentError(404, "Credential not found");
   }
-  async registerExisting(email: string, name = "Existing MCP connection") {
-    if (!(await this.user(email)).isAdmin) throw new OwnedAgentError(403, "Admin access required");
+  async registerExisting(email: string, name = "Existing MCP connection", agentCall = false) {
+    if (!(await this.user(email)).isAdmin && !agentCall) throw new OwnedAgentError(403, "Admin access required");
     if (!this.existingToken) throw new OwnedAgentError(409, "Existing connection is not configured");
     const record = await this.repository.registerExisting(email, name, agentTokenHash(this.existingToken));
     return { agent: record.agent, credential: this.publicKey(record, record.id) };
@@ -57,7 +57,7 @@ export class OwnedAgentService {
       let user;
       try { user = await this.findUser(record.agent.ownerEmail); }
       catch { throw new OwnedAgentError(503, "Credential verification temporarily unavailable"); }
-      if (record.revokedAt || !record.agent.enabled || !user)
+      if (record.revokedAt || !record.agent.enabled || !user || user.disabled)
         throw new OwnedAgentError(401, "Unauthorized");
       try { await this.repository.touch(record.id); }
       catch { throw new OwnedAgentError(503, "Credential verification temporarily unavailable"); }

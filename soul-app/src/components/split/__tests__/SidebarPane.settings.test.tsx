@@ -2,14 +2,10 @@ import { act, fireEvent, render } from '@testing-library/react-native';
 import { useSessionStore } from '../../../store/sessionStore';
 import { useSettingsStore } from '../../../store/settingsStore';
 
-jest.mock('@expo/vector-icons/Ionicons', () => 'Ionicons');
 jest.mock('../../settings/SettingsModal', () => ({
   SettingsModal: ({ visible }: { visible: boolean }) => visible
     ? require('react').createElement(require('react-native').View, { testID: 'settings-modal' })
     : null,
-}));
-jest.mock('../../../hooks/usePlannerReads', () => ({
-  usePlannerDailyHistory: () => ({ dates: [], loading: false, error: null }),
 }));
 jest.mock('../../../hooks/usePlannerStarred', () => ({
   usePlannerStarred: () => ({ data: { items: [], nextCursor: null }, loading: false, error: null }),

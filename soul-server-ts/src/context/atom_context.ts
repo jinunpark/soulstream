@@ -8,6 +8,8 @@
 
 import type { Logger } from "pino";
 
+import { keepAliveFetch } from "../control_plane/keep_alive_fetch.js";
+
 type AtomContextLogger = Pick<Logger, "warn">;
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -97,67 +99,9 @@ export interface AtomFetchResult {
   markdown: string | null;
 }
 
-/**
- * atom API에서 subtree를 compile하여 마크다운을 반환 (Python `fetch_atom_context` 정본).
- *
- * 실패 시 기존 null 반환 계약을 유지한다. 단일 요청 deadline은 30초이며,
- * 첫 turn 입력 guard가 compiler manifest의 error 상태를 종료로 처리한다.
- */
-export async function fetchAtomContext(
-  config: AtomFetchConfig,
-  nodeId: string,
-  depth: number,
-  titlesOnly: boolean,
-  logger: AtomContextLogger,
-  limit?: number,
-  includeIds?: boolean,
-): Promise<string | null> {
-  const markdown = await fetchAtomMarkdown(
-    config,
-    {
-      nodeId,
-      depth,
-      titlesOnly,
-      ...(limit !== undefined ? { limit } : {}),
-      ...(includeIds !== undefined ? { includeIds } : {}),
-    },
-    logger,
-  );
-  return markdown === null ? null : formatAtomContext(markdown);
-}
+const inFlightCompiles = new Map<string, Promise<AtomFetchResult>>();
 
-export async function fetchAtomContexts(
-  config: AtomFetchConfig,
-  specs: AtomContextSpec[],
-  logger: AtomContextLogger,
-): Promise<string | null> {
-  if (specs.length === 0) return null;
-  const sections: string[] = [];
-  for (const spec of specs) {
-    const markdown = await fetchAtomMarkdown(config, spec, logger);
-    if (!markdown) continue;
-    sections.push(
-      [
-        `## atom node: ${spec.nodeId}`,
-        `depth=${spec.depth}, titles_only=${spec.titlesOnly}`,
-        "",
-        formatAtomMarkdown(markdown),
-      ].join("\n"),
-    );
-  }
-  if (sections.length === 0) return null;
-  return `${ATOM_CONTEXT_HEADER}\n${sections.join("\n\n")}`;
-}
-
-export async function fetchAtomMarkdown(
-  config: AtomFetchConfig,
-  spec: AtomContextSpec,
-  logger: AtomContextLogger,
-): Promise<string | null> {
-  return (await fetchAtomMarkdownResult(config, spec, logger)).markdown;
-}
-
-/** Detailed observation for the context compiler; legacy callers keep the null-only API above. */
+/** atom API에서 subtree를 compile한 결과와 관찰 상태. 실패해도 던지지 않고 error 상태로 돌려준다. */
 export async function fetchAtomMarkdownResult(
   config: AtomFetchConfig,
   spec: AtomContextSpec,
@@ -173,16 +117,32 @@ export async function fetchAtomMarkdownResult(
   if (spec.titlesOnly) url.searchParams.set("titles_only", "true");
   if (spec.limit !== undefined) url.searchParams.set("limit", String(spec.limit));
 
+  const key = JSON.stringify([url.toString(), config.apiKey]);
+  let pending = inFlightCompiles.get(key);
+  if (!pending) {
+    pending = requestAtomCompile(url, config.apiKey, spec.nodeId, logger)
+      .finally(() => inFlightCompiles.delete(key));
+    inFlightCompiles.set(key, pending);
+  }
+  return { ...await pending };
+}
+
+async function requestAtomCompile(
+  url: URL,
+  apiKey: string,
+  nodeId: string,
+  logger: AtomContextLogger,
+): Promise<AtomFetchResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
-    const resp = await fetch(url.toString(), {
-      headers: { "x-api-key": config.apiKey },
+    const resp = await keepAliveFetch(url.toString(), {
+      headers: { "x-api-key": apiKey },
       signal: controller.signal,
     });
     if (resp.status !== 200) {
       logger.warn(
-        { status: resp.status, nodeId: spec.nodeId },
+        { status: resp.status, nodeId },
         "[atom] compile failed",
       );
       return { status: "error", markdown: null };
@@ -191,7 +151,7 @@ export async function fetchAtomMarkdownResult(
     if (!data.markdown) return { status: "empty", markdown: null };
     return { status: "ok", markdown: data.markdown };
   } catch (err) {
-    logger.warn({ err, nodeId: spec.nodeId }, "[atom] compile error");
+    logger.warn({ err, nodeId }, "[atom] compile error");
     return { status: "error", markdown: null };
   } finally {
     clearTimeout(timer);

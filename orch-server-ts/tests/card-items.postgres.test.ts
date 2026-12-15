@@ -5,6 +5,7 @@ import { CardControlPlaneService } from "../src/cards/card_control_plane_service
 import { registerCardRoutes } from "../src/cards/card_routes.js";
 import { createPagePostgresHarness, type PagePostgresHarness } from "./page/page_postgres_harness.js";
 import { appendCardEventTx } from "./card-work-postgres-fixture.js";
+import { prepareCardDeliverySchema } from "./card-reminder-postgres-fixture.js";
 
 describe("card check-item locked mutations", () => {
   let h: PagePostgresHarness;
@@ -19,7 +20,7 @@ describe("card check-item locked mutations", () => {
   const assignee = { actorKind: "agent" as const, actorSessionId: "owner" };
 
   beforeAll(async () => {
-    h = await createPagePostgresHarness();
+    h = await createPagePostgresHarness(); await prepareCardDeliverySchema(h);
     await h.sql`INSERT INTO folders(id,name) VALUES ('items','확인 항목')`;
     await h.sql`INSERT INTO sessions(session_id,status) VALUES ('owner','running'),('other','running')`;
     const broadcaster = { emitCardUpdated: cardUpdated, emitFolderUpdated: async () => {} };
@@ -171,12 +172,12 @@ describe("card check-item locked mutations", () => {
     expect((await cards.getCard(newCardId))!.card.version).toBe(before);
     expect(await h.sql`SELECT id FROM card_reports WHERE card_id=${newCardId}`).toHaveLength(0);
 
-    await expect(cards.requestCardReview({ ...assignee, cardId: newCardId }))
+    await expect(cards.requestCardReview({ ...assignee, cardId: newCardId, report: "결과 보고" }))
       .rejects.toMatchObject({ statusCode: 422, message: "사용자가 볼 것을 ask에 한 줄로 적으세요" });
-    const review = await cards.requestCardReview({ ...assignee, cardId: newCardId, ask: "로그인 화면에서 확인해 주세요" });
+    const review = await cards.requestCardReview({ ...assignee, cardId: newCardId, ask: "로그인 화면에서 확인해 주세요", report: "결과 보고" });
     expect(review.operation.operation_type).toBe("set_card_status");
     let current = (await cards.getCard(newCardId))!.card;
-    expect(current).toMatchObject({ status: "review", now: { text: "로그인 화면에서 확인해 주세요", turn: "user", ask: "로그인 화면에서 확인해 주세요", sessionId: "owner" } });
+    expect(current).toMatchObject({ status: "review", now: { text: "", turn: "user", ask: "로그인 화면에서 확인해 주세요", sessionId: "owner" } });
 
     const question = "가".repeat(61);
     await cards.askQuestion({ ...assignee, cardId: newCardId, text: question, options: ['진행'] });
@@ -196,11 +197,11 @@ describe("card check-item locked mutations", () => {
     await cards.setCardItems({ ...assignee, cardId, items: ["확인할 결과"] });
     await cards.addComment({ ...user, cardId, body: "확인 요청", idempotencyKey: key() });
 
-    const maxLengthReply = "가".repeat(300);
+    const maxLengthReply = "가".repeat(1200);
     await expect(cards.addComment({ ...assignee, cardId, body: maxLengthReply, mode: "reply", idempotencyKey: key() }))
       .resolves.toMatchObject({ body: maxLengthReply });
-    await expect(cards.addComment({ ...assignee, cardId, body: "가".repeat(301), mode: "reply", idempotencyKey: key() }))
-      .rejects.toMatchObject({ statusCode: 422, message: "reply은 300자까지입니다. 지금 301자입니다" });
+    await expect(cards.addComment({ ...assignee, cardId, body: "가".repeat(1201), mode: "reply", idempotencyKey: key() }))
+      .rejects.toMatchObject({ statusCode: 422, message: "reply은 1200자까지입니다. 지금 1201자입니다" });
     await expect(cards.addComment({ ...assignee, cardId, body: "두 번째 답", mode: "reply", idempotencyKey: key() }))
       .rejects.toMatchObject({ statusCode: 422, message: "이미 답했습니다. 진행은 노트에 적으세요(add_card_note)" });
 
@@ -209,10 +210,71 @@ describe("card check-item locked mutations", () => {
       .resolves.toMatchObject({ body: "다시 답합니다" });
 
     const oldCardId = await makeCard("확인 항목 없는 카드", "other");
-    const longReply = "가".repeat(301);
+    const longReply = "가".repeat(1201);
     const addOldCardReply = () => cards.addComment({ actorKind: "agent", actorSessionId: "other", cardId: oldCardId, body: longReply, mode: "reply", idempotencyKey: key() });
     await expect(addOldCardReply()).resolves.toMatchObject({ body: longReply });
     await expect(addOldCardReply()).resolves.toMatchObject({ body: longReply });
+  });
+
+  it("keeps only the changed ask on a review card and avoids duplicate now records",async()=>{
+    const cardId=await makeCard();
+    await cards.requestCardReview({...assignee,cardId,ask:"기존 검수"});
+    const updateKey=key();
+    await cards.updateCardNow({...assignee,cardId,now:"중복 결과",turn:"user",ask:"새 검수",idempotencyKey:updateKey});
+    const first=(await cards.getCard(cardId))!;
+    expect(first.card.now).toMatchObject({text:"",turn:"user",ask:"새 검수"});
+    expect(first.nowHistory).toHaveLength(1);
+    await expect(cards.updateCardNow({...assignee,cardId,now:"중복 결과",turn:"user",ask:"새 검수",idempotencyKey:updateKey}))
+      .resolves.toMatchObject({idempotent:true});
+    const [rowBefore]=await h.sql`SELECT * FROM cards WHERE id=${cardId}`;
+    const eventsBefore=await h.sql`SELECT id FROM events WHERE session_id='owner'`;
+    onMutation.mockClear();
+    cardUpdated.mockClear();
+    const unchanged=await cards.updateCardNow({...assignee,cardId,now:"또 다른 중복 결과",turn:"user",ask:"새 검수",idempotencyKey:key()});
+    const second=(await cards.getCard(cardId))!;
+    expect(unchanged.snapshot.card).toMatchObject({id:cardId,version:first.card.version});
+    expect(second.card.version).toBe(first.card.version);
+    expect(second.card.now).toEqual(first.card.now);
+    expect(second.nowHistory).toHaveLength(1);
+    expect((await h.sql`SELECT * FROM cards WHERE id=${cardId}`)[0]).toEqual(rowBefore);
+    expect(await h.sql`SELECT id FROM events WHERE session_id='owner'`).toHaveLength(eventsBefore.length);
+    expect(onMutation).not.toHaveBeenCalled();
+    expect(cardUpdated).not.toHaveBeenCalled();
+    const response=await (await import("../src/cards/card_operations.js")).executeCardOperation(
+      cards,"update_card_now",{now:"반복",turn:"user",ask:"새 검수",idempotencyKey:key()},cardId,assignee);
+    expect(response).toMatchObject({card:{id:cardId,version:first.card.version,now:{text:"",ask:"새 검수"}},operation:null});
+    await expect(cards.updateCardNow({...assignee,cardId,now:"무시할 글",turn:"user",idempotencyKey:key()}))
+      .rejects.toMatchObject({statusCode:422});
+    await expect(cards.updateCardNow({...assignee,cardId,now:"가".repeat(61),turn:"user",ask:"새 검수",idempotencyKey:key()}))
+      .rejects.toMatchObject({statusCode:422});
+    for(const turn of ["agent","outside"] as const){
+      await expect(cards.updateCardNow({...assignee,cardId,now:"작업 중",turn,idempotencyKey:key()}))
+        .rejects.toMatchObject({statusCode:422,code:"INVALID_CARD_REQUEST",message:"검수 대기 카드는 상황판을 고치지 않습니다. 검수를 기다리는 중이면 그대로 턴을 끝내고, 다시 일하려면 먼저 진행 중으로 여세요."});
+      expect((await cards.getCard(cardId))!.card.now).toEqual(first.card.now);
+    }
+    await h.sql`UPDATE cards SET status='done',now=NULL WHERE id=${cardId}`;
+    await expect(cards.updateCardNow({...assignee,cardId,now:"중복 결과",turn:"user",ask:"새 검수",idempotencyKey:updateKey}))
+      .rejects.toMatchObject({statusCode:422,code:"INVALID_CARD_REQUEST",message:"완료·취소·보류 카드는 상황판을 비워 둡니다. 일을 마쳤으면 그대로 턴을 끝내고, 다시 일하려면 먼저 진행 중으로 여세요."});
+  });
+
+  it("rejects now updates on completed, cancelled and held cards",async()=>{
+    const cardId=await makeCard();
+    for(const status of ["done","cancelled","on_hold"] as const){
+      await h.sql`UPDATE cards SET status=${status},now=NULL WHERE id=${cardId}`;
+      await expect(cards.updateCardNow({...assignee,cardId,now:"작업 중",turn:"agent",idempotencyKey:key()}))
+        .rejects.toMatchObject({statusCode:422,code:"INVALID_CARD_REQUEST",message:"완료·취소·보류 카드는 상황판을 비워 둡니다. 일을 마쳤으면 그대로 턴을 끝내고, 다시 일하려면 먼저 진행 중으로 여세요."});
+      expect((await cards.getCard(cardId))!.card.now).toBeNull();
+    }
+  });
+
+  it("preserves running assignee and blocked system now writes",async()=>{
+    const cardId=await makeCard();
+    await cards.setCardStatus({...assignee,cardId,status:"running"});
+    await cards.updateCardNow({...assignee,cardId,now:"작업 중",turn:"agent",idempotencyKey:key()});
+    expect((await cards.getCard(cardId))!).toMatchObject({card:{now:{text:"작업 중",turn:"agent"}},nowHistory:[{text:"작업 중"}]});
+    await h.sql`UPDATE cards SET status='blocked' WHERE id=${cardId}`;
+    await cards.updateCardNow({actorKind:"system",actorSessionId:null,cardId,now:"시스템 막힘",turn:"outside",idempotencyKey:key()});
+    expect((await cards.getCard(cardId))!).toMatchObject({card:{now:{text:"시스템 막힘",turn:"outside"}},nowHistory:[{}, {text:"시스템 막힘"}]});
   });
 
   it("paginates notes newest-first and exposes only explicit situation-board updates in history",async()=>{

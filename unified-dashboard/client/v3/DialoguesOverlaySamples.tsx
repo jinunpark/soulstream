@@ -1,27 +1,19 @@
-import {createPortal} from "react-dom";
 import { useLayoutEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useIsMobile, FileAttachmentPreview, SessionContextMenu, useDashboardStore, type SessionSummary } from "@seosoyoung/soul-ui";
-import { FolderContextMenu } from "@seosoyoung/soul-ui/components/FolderContextMenu";
-import { MarkdownDocumentPanel } from "@seosoyoung/soul-ui/components/MarkdownDocumentPanel";
-import {
-  fetchMarkdownDocument,
-  updateMarkdownDocument,
-  deleteMarkdownDocument,
-} from "@seosoyoung/soul-ui/lib/markdown-document-operations";
 import { createPageApiClient } from "@seosoyoung/soul-ui/page";
-import { ProjectContextEditor } from "./ProjectContextEditor";
+import { ProjectDialog } from "./ProjectDialog";
+import { saveProjectFormContext } from "./project-form-actions";
 import { CardTimeline } from "./CardTimeline";
 import { CardWorkspace } from "./CardWorkspace";
 import { CardBoardWorkspace } from "./CardBoardWorkspace";
 import { PostItCardView } from "./PostItCard";
-import { FolderDocumentOverlay } from "./FolderDocumentOverlay";
 import { DocumentReaderDialog } from "./DocumentReaderDialog";
 import { CardAttachmentReviewSamples } from "./CardAttachmentReviewSamples";
 import { ChatAttachmentReviewSamples } from "./ChatAttachmentReviewSamples";
 import { V3ContextMenu } from "./V3ContextMenu";
 import { dialoguesFolders, dialoguesAssignment, createDialoguesApi } from "./dialogues-api";
-import { reviewCard, reviewDetail, reviewFolder, reviewSession } from "./components-review-fixtures";
+import { reviewCard, reviewDetail, reviewSession } from "./components-review-fixtures";
 import type { DialogueId } from "./dialogues-inventory";
 import { activateRunSession } from "./folder-workspace-run-model";
 import "./v3-card-board.css";
@@ -40,12 +32,11 @@ export function DialoguesOverlaySamples({
   onClose(): void;
   onChanged(): void;
 }) {
-  const [expanded, setExpanded] = useState(true);
   const [selectedSession,setSelectedSession]=useState<SessionSummary>();
   const [mobileTab,setMobileTab]=useState("projects");
   const queryClient=useQueryClient();
   useLayoutEffect(()=>{
-    if(id==="card-detail")queryClient.setQueryData(["sessions","ids",null,[reviewSession.agentSessionId]],{
+    if(id==="card-detail")queryClient.setQueryData(["sessions","ids",null,[reviewSession.agentSessionId],"card-history"],{
       pages:[{sessions:[reviewSession],total:1}],pageParams:[0],
     });
   },[id,queryClient]);
@@ -70,46 +61,19 @@ export function DialoguesOverlaySamples({
   );
   if (id === "card-attachments") return <CardAttachmentReviewSamples />;
   if (id === "chat-attachments") return <ChatAttachmentReviewSamples />;
-  if (["atom-add", "atom-edit", "defaults-add", "defaults-edit"].includes(id))
+  if (id === "reference-add" || id === "reference-edit")
     return (
-      <ProjectContextEditor
-        initialEditor={id as "atom-add" | "atom-edit" | "defaults-add" | "defaults-edit"}
-        pageId={folder.id}
-        api={pageApi}
+      <ProjectDialog
+        target={{ mode: "edit", folder }}
+        folders={dialoguesFolders}
+        initialEditor={id}
         request={api.request}
         assignment={dialoguesAssignment}
-        snapshot={{
-          page: reviewFolder(folder.name, folder.id).page,
-          blocks: [],
-          stateVector: "",
-          guidance: [],
-          atomReferences:
-            id === "atom-edit"
-              ? [
-                  {
-                    blockId: "sample-atom-block",
-                    instance: "atom",
-                    nodeId: "sample-atom",
-                    nodeTitle: "검수 지식",
-                    depth: 3,
-                    titlesOnly: false,
-                  },
-                ]
-              : [],
-          sessionDefaults:
-            id === "defaults-edit"
-              ? [
-                  {
-                    blockId: "sample-default-block",
-                    scope: "project",
-                    nodeId: "sample-node",
-                    agentId: "roselin",
-                    modelPreset: "sample-sol",
-                  },
-                ]
-              : [],
-        }}
-        onChanged={async () => done("프로젝트 컨텍스트 저장")}
+        onClose={onClose}
+        onCreateIdentity={async () => folder}
+        onRename={async () => undefined}
+        onSaveContext={(pageId, previous, value, attempt) => saveProjectFormContext(pageApi, pageId, previous, value, attempt)}
+        onSaved={() => done("참고 자료 저장")}
       />
     );
   if (id === "card-image" || id === "card-image-screen")
@@ -131,6 +95,7 @@ export function DialoguesOverlaySamples({
     return (
       <CardWorkspace
         cardId={reviewCard.id}
+        cardList={{cards:[reviewCard],unreadIds:new Set(),selectedCardId:reviewCard.id,onOpenCard:()=>{},onMarkSeen:()=>{},onMarkAllSeen:()=>{}}}
         sampleDetail={reviewDetail}
         folders={dialoguesFolders}
         onClose={onClose}
@@ -164,49 +129,12 @@ export function DialoguesOverlaySamples({
       ? globalThis.fetch.bind(globalThis)
       : readSampleDocument}
     onClose={onClose}/>;
-  if (id === "document-overlay")
-    return createPortal(
-      <div className="v3-workspace-scrim is-chat-open is-document-overlay">
-        <div className="v3-workspace is-board-open">
-          <FolderDocumentOverlay
-            expanded={expanded}
-            projectTitle="검수 프로젝트"
-            folderTitle={folder.name}
-            onToggleExpanded={() => setExpanded((value) => !value)}
-            onClose={onClose}
-          >
-            <MarkdownDocumentPanel
-              documentId="sample-document"
-              container={null}
-              onPendingEditConsumed={() => {}}
-              onClose={onClose}
-              onDeleted={() => done("보드 문서 삭제")}
-              actions={{
-                read: (id) => fetchMarkdownDocument(id, api.request),
-                update: (value) => updateMarkdownDocument(value, api.request),
-                remove: (id) => deleteMarkdownDocument(id, api.request),
-              }}
-            />
-          </FolderDocumentOverlay>
-        </div>
-      </div>, document.querySelector(".v3-shell")!
-    );
   if (id === "v3-sheet")
     return (
       <V3ContextMenu
         target={{ x: 0, y: 0 }}
         actions={[{ label: "새 카드", onSelect: () => done("작업 액션") }]}
         onClose={onClose}
-      />
-    );
-  if (id === "folder-sheet")
-    return (
-      <FolderContextMenu
-        target={{ x: 0, y: 0, folder }}
-        onClose={onClose}
-        onRename={() => done("폴더 이름 변경")}
-        onOpenSettings={() => done("폴더 설정")}
-        onDelete={() => done("폴더 보관")}
       />
     );
   if (id === "session-sheet")

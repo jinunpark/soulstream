@@ -1,5 +1,5 @@
-import type { CardMutationResult, FolderRow, FolderSnapshot } from "../cards/control_plane/card_types.js";
-import { getCardItemDisplay, type CardItem } from "../cards/card_item_rules.js";
+import type { CardMutationResult, CardMutationSnapshot, FolderRow, FolderSnapshot } from "../cards/control_plane/card_types.js";
+import { effectiveCheck, getCardItemDisplay, machinePassed, type CardItem } from "../cards/card_item_rules.js";
 
 /** Row keys change at the boundary. Opaque JSON content is preserved. */
 export function serializeCardRow(row: Record<string, unknown>): Record<string, unknown> {
@@ -10,6 +10,8 @@ export function serializeCardRow(row: Record<string, unknown>): Record<string, u
     serialized.items=row.items.map(item=>({
       ...(item as Record<string,unknown>),
       display:getCardItemDisplay(item as CardItem),
+      machinePassed:machinePassed(item as CardItem),
+      effectiveCheck:effectiveCheck(item as CardItem),
     }));
   }
   return serialized;
@@ -66,9 +68,9 @@ function serializeFolderOutlineCard(card: FolderSnapshot["cards"][number]) {
       : null,
   };
 }
-export function serializeCardMutation(result:CardMutationResult) {
-  const operation=serializeCardRow(result.operation);
-  if (result.operation.target_kind === "folder") return { folder:serializeFolder(result.snapshot.folder),operation,idempotent:result.idempotent ?? false };
+export function serializeCardMutation(result:CardMutationResult | {snapshot:CardMutationSnapshot;operation:null;idempotent:boolean}) {
+  const operation=result.operation ? serializeCardRow(result.operation) : null;
+  if (result.operation?.target_kind === "folder") return { folder:serializeFolder(result.snapshot.folder),operation,idempotent:result.idempotent ?? false };
   const card=result.snapshot.card;
   return { folderId:result.snapshot.folder.id,card:card ? serializeCardRow(card) : null,operation,idempotent:result.idempotent ?? false };
 }

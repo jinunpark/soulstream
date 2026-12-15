@@ -1,6 +1,7 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect, type ReactNode } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, Platform } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { useTranslation } from 'react-i18next';
 import type { SessionEvent } from '../../api/types';
 import type { EventTruncation } from '../../../../packages/wire-schema/generated/typescript/index';
 import type { ToolTraceResponse } from '../../api/client';
@@ -26,6 +27,12 @@ interface Props {
     ) => Promise<ToolTraceResponse>;
   } | null;
   presentation?: 'default' | 'manuscript';
+  /** 검색 도착으로 이 도구 행이 포커스되면 펼친 채 시작한다. */
+  defaultExpanded?: boolean;
+  /** 검색 도착으로 포커스된 도구 카드에 호박색 고리를 두른다. */
+  highlighted?: boolean;
+  /** 포커스된 결과 글을 일치 단어 강조로 그릴 때 쓴다. */
+  renderResult?: (text: string) => ReactNode;
 }
 
 /**
@@ -40,12 +47,25 @@ interface Props {
  * - 헤더는 도구명 + input preview + 결과 상태 아이콘.
  * - 펼침 시 input과 result를 위아래로 보여준다.
  */
-export function ToolEvent({ start, result, sessionId, api, presentation = 'default' }: Props) {
+export function ToolEvent({
+  start,
+  result,
+  sessionId,
+  api,
+  presentation = 'default',
+  defaultExpanded = false,
+  highlighted = false,
+  renderResult,
+}: Props) {
   const t = useTokens();
+  const { t: translate } = useTranslation();
   const styles = useMemo(() => makeStyles(t, presentation), [t, presentation]);
   const toolRole = createSessionVisualRoles(t).chat.tool;
 
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  useEffect(() => {
+    if (defaultExpanded) setExpanded(true);
+  }, [defaultExpanded]);
   const [headerPressed, setHeaderPressed] = useState(false);
   const [trace, setTrace] = useState<ToolTraceResponse | null>(null);
   const [traceLoading, setTraceLoading] = useState(false);
@@ -63,7 +83,7 @@ export function ToolEvent({ start, result, sessionId, api, presentation = 'defau
   //                                          (soulstream Phase 2-A atom 260507.01)
   //   tool_result: { type, result, is_error, timestamp, tool_name, tool_use_id }
   // 빌드 14까지는 클라이언트가 name/input/content 키를 읽어 모두 빈 값으로 보였음.
-  const toolName: string = startData?.tool_name ?? startData?.name ?? '도구';
+  const toolName: string = startData?.tool_name ?? startData?.name ?? translate('app-chat:tool.unnamed');
   const displayToolName = presentation === 'manuscript'
     ? stripMcpToolPrefix(toolName)
     : toolName;
@@ -105,7 +125,7 @@ export function ToolEvent({ start, result, sessionId, api, presentation = 'defau
     const size = formatAttachmentByteSize(truncation.original_bytes)!;
     return (
       <Text testID={testID} numberOfLines={1} style={styles.truncationMetadata}>
-        {`잘림 · 전체 ${size}`}
+        {translate('app-chat:truncation.size', { size })}
         {attachment ? (
           <>
             {' · '}
@@ -118,10 +138,10 @@ export function ToolEvent({ start, result, sessionId, api, presentation = 'defau
                 openTruncatedAttachmentPreview(truncation, sessionId!, setPreviewAttachment);
               }}
             >
-              전문 열기
+              {translate('app-chat:truncation.openFull')}
             </Text>
           </>
-        ) : ' · 전문 보관 실패'}
+        ) : ` · ${translate('app-chat:truncation.archiveFailed')}`}
       </Text>
     );
   };
@@ -130,7 +150,8 @@ export function ToolEvent({ start, result, sessionId, api, presentation = 'defau
   const statusIcon = presentation === 'manuscript'
     ? !result ? 'time-outline' : isError ? 'close' : 'checkmark'
     : !result ? 'time-outline' : isError ? 'close-circle' : 'checkmark-circle';
-  const statusLabel = !result ? '실행 중' : isError ? presentation === 'manuscript' ? '실패' : '오류' : '완료';
+  const statusLabel = translate(!result ? 'ui:chat.running'
+    : isError ? presentation === 'manuscript' ? 'ui:chat.failed' : 'ui:common.error' : 'ui:chat.done');
   const statusColor = presentation === 'manuscript'
     ? isError ? t.colors.errorText : t.colors.textSecondary
     : !result ? t.colors.warning : isError ? t.colors.error : t.colors.success;
@@ -184,49 +205,58 @@ export function ToolEvent({ start, result, sessionId, api, presentation = 'defau
         </View>
         {expanded && (
           <View testID="tool-event-body" style={styles.body}>
-            <Text style={styles.sectionLabel}>입력</Text>
+            <Text style={styles.sectionLabel}>{translate('app-chat:tool.input')}</Text>
             {inputText ? (
               <Text style={styles.code}>{inputText}</Text>
             ) : (
-              <Text style={styles.empty}>없음</Text>
+              <Text style={styles.empty}>{translate('jobs:common.none')}</Text>
             )}
             {renderTruncationMetadata(startData?.truncation, 'tool-event-input-truncation-metadata')}
             <Text style={[styles.sectionLabel, { marginTop: t.spacing.sm }]}>
-              결과{!result ? ' (대기 중)' : isError ? ' (오류)' : ''}
+              {translate(!result ? 'app-chat:tool.resultPending' : isError ? 'app-chat:tool.resultError' : 'app-chat:tool.result')}
             </Text>
             {resultText ? (
-              <Text style={styles.code}>{resultText}</Text>
+              renderResult
+                ? renderResult(resultText)
+                : <Text style={styles.code}>{resultText}</Text>
             ) : (
               <Text style={styles.empty}>
-                {result ? '없음' : '아직 도착하지 않음'}
+                {translate(result ? 'jobs:common.none' : 'app-chat:tool.notArrived')}
               </Text>
             )}
             {renderTruncationMetadata(resultData?.truncation, 'tool-event-result-truncation-metadata')}
             {traceLoading ? (
-              <Text style={[styles.empty, { marginTop: t.spacing.sm }]}>상세 불러오는 중...</Text>
+              <Text style={[styles.empty, { marginTop: t.spacing.sm }]}>{translate('app-chat:tool.detailsLoading')}</Text>
             ) : null}
             {traceError ? (
               <CompactTouchTarget
                 testID="tool-event-retry-touch"
                 accessibilityRole="button"
-                accessibilityLabel="도구 상세 다시 불러오기"
+                accessibilityLabel={translate('app-chat:tool.reloadDetails')}
                 frameStyle={styles.retryTouchFrame}
                 onPress={loadTrace}
                 activeOpacity={0.7}
               >
                 <Text style={[styles.retry, { marginTop: t.spacing.sm }]}>
-                  상세 로드 실패. 다시 시도
+                  {translate('app-chat:tool.detailsFailedRetry')}
                 </Text>
               </CompactTouchTarget>
             ) : null}
             {progressText ? (
               <>
-                <Text style={[styles.sectionLabel, { marginTop: t.spacing.sm }]}>진행 로그</Text>
+                <Text style={[styles.sectionLabel, { marginTop: t.spacing.sm }]}>{translate('app-chat:tool.progressLog')}</Text>
                 <Text style={styles.code}>{progressText}</Text>
               </>
             ) : null}
           </View>
         )}
+        {highlighted ? (
+          <View
+            testID="search-focus-ring"
+            pointerEvents="none"
+            style={styles.highlightRing}
+          />
+        ) : null}
       </View>
       <TouchableOpacity
         testID="tool-event-header-touch"
@@ -318,6 +348,16 @@ function makeStyles(t: DesignTokens, presentation: 'default' | 'manuscript') {
       backgroundColor: c.surfaceMuted,
     },
     manuscriptWrapper: { overflow: 'hidden' },
+    highlightRing: {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      borderWidth: 2,
+      borderColor: c.warning,
+      borderRadius: t.radius.root,
+    },
     wrapperCollapsed: { height: toolVisualHeight },
     wrapperError: { backgroundColor: c.errorBg },
     wrapperPressed: { opacity: 0.7 },

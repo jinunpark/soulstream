@@ -13,6 +13,8 @@ interface UseChatBottomFollowArgs {
   bottomItemKey: string | null;
   presentation?: 'default' | 'manuscript';
   ready?: boolean;
+  /** 앵커 창(표적 앞뒤)을 읽는 동안에는 새 바닥 항목을 따라가지 않는다. */
+  followEnabled?: boolean;
 }
 
 /**
@@ -28,6 +30,7 @@ export function useChatBottomFollow({
   bottomItemKey,
   presentation = 'default',
   ready = true,
+  followEnabled = true,
 }: UseChatBottomFollowArgs) {
   const continuity = useOptionalLayoutContinuity();
   const memoryKey = JSON.stringify(['chat', sessionId]);
@@ -80,6 +83,18 @@ export function useChatBottomFollow({
     cancelScheduledScroll();
   }, [cancelScheduledScroll, continuity, memoryKey]);
 
+  const holdReadingPosition = useCallback(() => {
+    const contentBefore = geometry.current.content;
+    suspendBottomFollow();
+    return (shift: number) => {
+      const end = Math.max(0, contentBefore + shift - geometry.current.height);
+      const offset = Math.max(0, Math.min(offsetRef.current + shift, end));
+      if (offset === 0) isAtBottomRef.current = true;
+      offsetRef.current = offset;
+      flatListRef.current?.scrollToOffset({ offset, animated: false });
+    };
+  }, [flatListRef, suspendBottomFollow]);
+
   const onScrollOffsetChange = useCallback((offsetY: number) => {
     if (restorePending.current) return;
     offsetRef.current = offsetY;
@@ -100,10 +115,10 @@ export function useChatBottomFollow({
     }
     geometry.current.content = height;
     if (restorePending.current) { restoreReadingPosition(); return; }
-    if (isAtBottomRef.current || pendingBottomRef.current) {
+    if (followEnabled && (isAtBottomRef.current || pendingBottomRef.current)) {
       scheduleBottomScroll();
     }
-  }, [flatListRef, restoreReadingPosition, scheduleBottomScroll]);
+  }, [flatListRef, followEnabled, restoreReadingPosition, scheduleBottomScroll]);
 
   useLayoutEffect(() => { restoreReadingPosition(); }, [restoreReadingPosition]);
 
@@ -121,8 +136,13 @@ export function useChatBottomFollow({
   }, [cancelScheduledScroll, continuity, memoryKey, sessionId]);
 
   useEffect(() => {
+    if (!followEnabled) setShowNewMessage(false);
+  }, [followEnabled]);
+
+  useEffect(() => {
     const previousKey = previousBottomItemKeyRef.current;
     previousBottomItemKeyRef.current = bottomItemKey;
+    if (!followEnabled) return;
     if (shouldFollowNewBottomItem({
       wasAtBottom: isAtBottomRef.current || pendingBottomRef.current,
       previousKey,
@@ -135,12 +155,13 @@ export function useChatBottomFollow({
     if (presentation === 'manuscript' && previousKey && bottomItemKey && previousKey !== bottomItemKey && !isAtBottomRef.current && !pendingBottomRef.current) {
       setShowNewMessage(true);
     }
-  }, [bottomItemKey, presentation, scheduleBottomScroll, sessionId]);
+  }, [bottomItemKey, followEnabled, presentation, scheduleBottomScroll, sessionId]);
 
   return {
     requestBottomFollow,
     showNewMessage,
     suspendBottomFollow,
+    holdReadingPosition,
     onScrollBeginDrag: suspendBottomFollow,
     onScrollOffsetChange,
     onContentSizeChange,

@@ -6,7 +6,7 @@ import {
 } from "@soulstream/page-model";
 import { isRecord } from "@soulstream/wire-schema/json-record";
 import {
-  isBoardFolderAllowed,
+  isBoardFolderAllowed, folderPolicy,
   normalizeBoardAccess,
   visibleBoardFolderIds,
   type BoardAccess,
@@ -61,7 +61,7 @@ import {
 import { createLiveUserPreferencesRepository } from "./live_user_preferences_repository.js";
 import type { UserBackgroundRepository } from "../user/user_background_routes.js";
 import {
-  createLiveAdminUsersRepository,
+  createIdentityAwareAdminUsersRepository,
   type LiveAdminUsersRepository,
 } from "./live_admin_users_route_provider.js";
 import { createLiveSessionReviewRepository } from "./live_session_review_repository.js";
@@ -82,6 +82,13 @@ import {
   loadSessionFeedStates,
   sessionFeedStateOrEmpty,
 } from "../session/session_feed_state_repository.js";
+import {
+  loadSessionLinkedCards,
+  type SessionLinkedCard,
+} from "./live_session_linked_cards.js";
+import { coercedNumberOrUndefined, nonEmptyStringOrNull } from "../http/input_helpers.js";
+
+const SESSION_CARD_EVENT_LIMIT = 500;
 
 export type LiveDbCatalogRepository = {
   readonly agentProfileRepository: AgentProfileRepository;
@@ -141,6 +148,7 @@ export type ListSessionSnapshotsInput = LoadSessionSnapshotInput & {
 };
 
 export type CreateLiveDbCatalogRepositoryOptions = {
+  readonly systemTimezone?: () => string;
   readonly sql?: LivePostgresSql;
   readonly sqlResolver?: LiveDbSqlResolver;
   readonly searchDbConnectionFactory?: LiveSearchDbConnectionFactory;
@@ -157,6 +165,7 @@ export type CreateLiveDbCatalogRepositoryOptions = {
     moveSessionsToFolder(
       sessionIds: readonly string[],
       folderId: string | null,
+      policy?: import("../board/folder_policy.js").FolderPolicy,
     ): Promise<{ count: number; sessionIds: string[]; didCommit?: boolean }>;
   };
 };
@@ -187,13 +196,14 @@ export function createLiveDbCatalogRepository(
         throw new Error("searchDbConnectionFactory is required");
       },
     };
-  const adminUsersRepository = createLiveAdminUsersRepository({ sqlResolver });
+  const adminUsersRepository = createIdentityAwareAdminUsersRepository({ sqlResolver });
   const agentPortraitRepository = createLiveAgentPortraitRepository(sqlResolver, options.warn);
   const agentPortraitUrl: AgentPortraitUrlResolver = (agentId) =>
     agentPortraitUrlFor(agentPortraitRepository, agentId);
   const agentProfileRepository = createLiveAgentProfileRepository(sqlResolver, agentPortraitRepository);
   const contextBundleRepository = createLiveContextBundleRepository(sqlResolver);
   const cogitoSearchProvider = createLiveCogitoSearchProvider({
+    systemTimezone: options.systemTimezone,
     searchDbConnectionFactory,
     typesafeApiKey: options.typesafeApiKey,
     sessionBackendCatalog: () => buildSessionBackendCatalog(
@@ -229,9 +239,11 @@ export function createLiveDbCatalogRepository(
     sql: LivePostgresSql,
     rows: readonly Record<string, unknown>[],
     compact: boolean,
+    linkedCards?: Map<string, SessionLinkedCard>,
   ): Promise<Record<string, unknown>[]> {
     await agentPortraitRepository.ready();
     const bindingWarnings = await loadSessionBindingWarnings(sql, rows);
+    const historyArchived = await loadHistoryArchivedSessionIds(sql, rows);
     const feedStates = compact
       ? await loadSessionFeedStates(sql, rows)
       : new Map();
@@ -241,8 +253,16 @@ export function createLiveDbCatalogRepository(
     const agentProfiles = agentProfileRepository.snapshot();
     return rows.map((row) => {
       const sessionId = String(row.session_id ?? "");
+      const linkedCard = linkedCards?.get(sessionId);
       const serialized = serializeSessionRow({
         ...row,
+        ...(linkedCards === undefined
+          ? {}
+          : {
+              card_number: linkedCard?.cardNumber ?? null,
+              card_title: linkedCard?.cardTitle ?? null,
+            }),
+        history_archived: historyArchived.has(sessionId),
         binding_warnings: bindingWarnings.get(sessionId) ?? [],
       }, {
         registry: options.registry,
@@ -252,7 +272,7 @@ export function createLiveDbCatalogRepository(
       const state = sessionFeedStateOrEmpty(feedStates, sessionId);
       const filteredState = folderExcludesNotifications(
         folders,
-        stringOrNull(row.folder_id ?? row.folderId),
+        nonEmptyStringOrNull(row.folder_id ?? row.folderId),
       )
         ? {
             ...state,
@@ -261,7 +281,10 @@ export function createLiveDbCatalogRepository(
           }
         : state;
       return compact
-        ? projectSessionFeedSummary(withSessionFeedState(serialized, filteredState))
+        ? {
+            ...projectSessionFeedSummary(withSessionFeedState(serialized, filteredState)),
+            historyArchived: serialized.historyArchived === true,
+          }
         : serialized;
     });
   }
@@ -285,9 +308,9 @@ export function createLiveDbCatalogRepository(
         ? await sessionResourceAccessRepository.listFoldersForAccess()
         : [];
       const allowedFolderIds = access.restricted
-        ? accessFolders
+        ? (isBoardFolderAllowed(access,accessFolders,null)?[""]:[]).concat(accessFolders
             .filter((folder) => isBoardFolderAllowed(access, accessFolders, folder.id))
-            .map((folder) => folder.id)
+            .map((folder) => folder.id))
         : null;
       const countRows = await sql`
         SELECT COUNT(*)::int AS count
@@ -298,7 +321,7 @@ export function createLiveDbCatalogRepository(
           AND (s.status = 'running' OR s.review_state = 'needs_review')
           AND (
             ${allowedFolderIds}::text[] IS NULL
-            OR s.folder_id = ANY(${allowedFolderIds}::text[])
+            OR COALESCE(s.folder_id,'') = ANY(${allowedFolderIds}::text[])
           )
       `;
       const pageLimit = limit ?? 30;
@@ -312,7 +335,7 @@ export function createLiveDbCatalogRepository(
           AND (s.status = 'running' OR s.review_state = 'needs_review')
           AND (
             ${allowedFolderIds}::text[] IS NULL
-            OR s.folder_id = ANY(${allowedFolderIds}::text[])
+            OR COALESCE(s.folder_id,'') = ANY(${allowedFolderIds}::text[])
           )
         ORDER BY (s.status = 'running') DESC,
           COALESCE(
@@ -328,7 +351,7 @@ export function createLiveDbCatalogRepository(
         LIMIT ${pageLimit}
         OFFSET ${pageOffset}
       `;
-      const total = numberValue(countRows[0]?.count) ?? 0;
+      const total = coercedNumberOrUndefined(countRows[0]?.count) ?? 0;
       const pageHasMore = pageOffset + sessionRows.length < total;
       return {
         sessions: await serializeSessionRows(sql, sessionRows, true),
@@ -379,7 +402,7 @@ export function createLiveDbCatalogRepository(
         : [];
       const accessibleRows = access.restricted
         ? targetedRows.filter((row) =>
-            isBoardFolderAllowed(access, folders, stringOrNull(row.folder_id))
+            isBoardFolderAllowed(access, folders, nonEmptyStringOrNull(row.folder_id))
           )
         : [...targetedRows];
       if (feedOnly) {
@@ -395,11 +418,13 @@ export function createLiveDbCatalogRepository(
         start,
         limit === null ? undefined : start + limit,
       );
+      const linkedCards = await loadSessionLinkedCards(sql, sessionRows);
       return {
         sessions: await serializeSessionRows(
           sql,
           sessionRows,
           input.compact === true || feedOnly,
+          linkedCards,
         ),
         total: accessibleRows.length,
       };
@@ -411,19 +436,25 @@ export function createLiveDbCatalogRepository(
     );
     if (filters === null) return { sessions: [], total: 0 };
     const filtersJson = sql.json(filters);
-    const countRows = await sql`
-      SELECT session_count(${filtersJson}::jsonb) AS count
-    `;
-    const sessionRows = await sql`
-      SELECT * FROM session_get_all(${filtersJson}::jsonb, ${limit}, ${offset})
-    `;
+    const [countRows, sessionRows] = await Promise.all([
+      sql`
+        SELECT session_count(${filtersJson}::jsonb) AS count
+      `,
+      sql`
+        SELECT * FROM session_get_all(${filtersJson}::jsonb, ${limit}, ${offset})
+      `,
+    ]);
+    const linkedCards = input.search === undefined
+      ? undefined
+      : await loadSessionLinkedCards(sql, sessionRows);
     return {
       sessions: await serializeSessionRows(
         sql,
         sessionRows,
         input.compact === true || input.feedOnly === true,
+        linkedCards,
       ),
-      total: numberValue(countRows[0]?.count) ?? sessionRows.length,
+      total: coercedNumberOrUndefined(countRows[0]?.count) ?? sessionRows.length,
     };
   }
   return {
@@ -500,7 +531,7 @@ export function createLiveDbCatalogRepository(
       const row = rows[0];
       if (row === undefined) return undefined;
       return {
-        sessionType: stringOrNull(row.session_type),
+        sessionType: nonEmptyStringOrNull(row.session_type),
         reviewRequired: row.review_required === true,
       };
     },
@@ -511,7 +542,7 @@ export function createLiveDbCatalogRepository(
         WHERE session_id = ${sessionId}
         LIMIT 1
       `;
-      return stringOrNull(rows[0]?.node_id);
+      return nonEmptyStringOrNull(rows[0]?.node_id);
     },
     async findRescuableSessionOwnerNodeId(sessionId) {
       const rows = await (await sqlResolver.resolveSql())`
@@ -524,12 +555,31 @@ export function createLiveDbCatalogRepository(
           )
         LIMIT 1
       `;
-      return stringOrNull(rows[0]?.node_id);
+      return nonEmptyStringOrNull(rows[0]?.node_id);
     },
     async close() {
       await sqlResolver.close();
     },
   };
+}
+
+async function loadHistoryArchivedSessionIds(
+  sql: LivePostgresSql,
+  sessionRows: readonly Record<string, unknown>[],
+): Promise<Set<string>> {
+  const sessionIds = sessionRows.flatMap((row) =>
+    typeof row.session_id === "string" && row.session_id.length > 0
+      ? [row.session_id]
+      : [],
+  );
+  if (sessionIds.length === 0) return new Set();
+  const rows = await sql`
+    SELECT DISTINCT session_id
+    FROM session_event_archives
+    WHERE session_id = ANY(${sessionIds}::text[])
+      AND state IN ('committed', 'thawed')
+  `;
+  return new Set(rows.map((row) => String(row.session_id)));
 }
 
 async function loadSessionBindingWarnings(
@@ -560,16 +610,30 @@ function createSessionResourceAccessRepository(
   sqlResolver: LiveDbSqlResolver,
 ): SessionResourceAccessRepository {
   return {
+    async boardTargetFolders(targets) {
+      const sql = await sqlResolver.resolveSql();
+      const rows = await sql`
+        SELECT t.key, CASE t.kind
+          WHEN 'session' THEN (SELECT folder_id FROM sessions WHERE session_id=t.id)
+          WHEN 'markdown' THEN (SELECT folder_id FROM markdown_documents WHERE id=t.id)
+          WHEN 'card' THEN (SELECT folder_id FROM cards WHERE id=t.id)
+          ELSE (SELECT folder_id FROM board_items WHERE item_type=t.kind AND item_id=t.id AND membership_kind='primary' LIMIT 1)
+        END AS folder_id
+        FROM jsonb_to_recordset(${JSON.stringify(targets)}::text::jsonb) AS t(key text, kind text, id text)
+      `;
+      return new Map(rows.map(row => [String(row.key), nonEmptyStringOrNull(row.folder_id)]));
+    },
     async getSessionAccessRecord(sessionId) {
       const rows = await (await sqlResolver.resolveSql())`
-        SELECT session_id, folder_id, session_type FROM session_get(${sessionId}) LIMIT 1
+        SELECT session_id, folder_id, session_type,created_by_user_id FROM session_get(${sessionId}) LIMIT 1
       `;
       const row = rows[0];
       if (row === undefined) return null;
       return {
+        creator:String(row.created_by_user_id),
         sessionId: String(row.session_id ?? sessionId),
-        folderId: stringOrNull(row.folder_id),
-        sessionType: stringOrNull(row.session_type),
+        folderId: nonEmptyStringOrNull(row.folder_id),
+        sessionType: nonEmptyStringOrNull(row.session_type),
       };
     },
     async listFoldersForAccess() {
@@ -623,6 +687,8 @@ async function sessionSnapshotFilters(
   const access = normalizeBoardAccess(input.access);
   if (!access.restricted) return filters;
 
+  const policy=folderPolicy(access);
+  if(policy) return {...filters,visible_folder_ids:policy.visible};
   const folders = await repository.listFoldersForAccess();
   const folderId = firstAllowedSessionFolderId(access, folders);
   if (folderId === null) return null;
@@ -635,6 +701,13 @@ function createSessionCatalogProvider(
   sessionDeletion: SessionDeletionPort | undefined,
   sessionMoves: CreateLiveDbCatalogRepositoryOptions["sessionMoves"],
 ): SessionCatalogProvider {
+  const move: NonNullable<typeof sessionMoves>["moveSessionsToFolder"] = async (sessionIds, folderId, policy) => {
+    if (!sessionMoves) throw new Error("session board move service is required");
+    return policy === undefined
+      ? sessionMoves.moveSessionsToFolder(sessionIds, folderId)
+      : sessionMoves.moveSessionsToFolder(sessionIds, folderId, policy);
+  };
+
   return {
     async renameSession(sessionId, displayName) {
       const sql = await sqlResolver.resolveSql();
@@ -642,15 +715,13 @@ function createSessionCatalogProvider(
         SELECT session_rename(${sessionId}, ${displayName})
       `;
     },
-    async moveSessionsToFolder(sessionIds, folderId) {
-      if (!sessionMoves) throw new Error("session board move service is required");
-      return await sessionMoves.moveSessionsToFolder(sessionIds, folderId);
+    moveSessionsToFolder(sessionIds, folderId, _caller, policy) {
+      return move(sessionIds, folderId, policy);
     },
-    async updateSessionCatalog(sessionId, update) {
+    async updateSessionCatalog(sessionId, update, _caller, policy) {
       let moved: MoveSessionsResult | undefined;
       if (hasOwn(update, "folderId")) {
-        if (!sessionMoves) throw new Error("session board move service is required");
-        moved = await sessionMoves.moveSessionsToFolder([sessionId], update.folderId ?? null);
+        moved = await move([sessionId], update.folderId ?? null, policy);
       }
       if (hasOwn(update, "displayName")) {
         const sql = await sqlResolver.resolveSql();
@@ -671,8 +742,8 @@ function createSessionCatalogProvider(
       `;
       if (!rows[0]) return null;
       return {
-        nodeId: stringOrNull(rows[0].node_id),
-        status: stringOrNull(rows[0].status),
+        nodeId: nonEmptyStringOrNull(rows[0].node_id),
+        status: nonEmptyStringOrNull(rows[0].status),
       };
     },
     async deleteSession(sessionId) {
@@ -683,7 +754,12 @@ function createSessionCatalogProvider(
     async getSessionCards(sessionId) {
       const sql = await sqlResolver.resolveSql();
       const rows = await sql`
-        SELECT * FROM event_read(${sessionId}, ${0}, ${null}, ${null})
+        SELECT * FROM (
+          SELECT id, event_type, payload, created_at FROM events
+          WHERE session_id = ${sessionId}
+          ORDER BY id DESC LIMIT ${SESSION_CARD_EVENT_LIMIT}
+        ) recent
+        ORDER BY id
       `;
       return [...rows];
     },
@@ -697,22 +773,13 @@ function createSessionCatalogProvider(
 }
 
 function folderAccessRecord(row: Record<string, unknown>): BoardAccessFolderRecord[] {
-  const id = stringOrNull(row.id);
+  const id = nonEmptyStringOrNull(row.id);
   if (id === null) return [];
   return [{
     id,
-    parentFolderId: stringOrNull(row.parent_folder_id ?? row.parentFolderId),
+    parentFolderId: nonEmptyStringOrNull(row.parent_folder_id ?? row.parentFolderId),
     settings: row.settings,
   }];
-}
-
-function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function numberValue(value: unknown): number | undefined {
-  const parsed = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function folderExcludesNotifications(

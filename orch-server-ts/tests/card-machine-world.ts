@@ -1,12 +1,11 @@
 import { PersistentReportService } from "../src/session/persistent_report_service.js";
-import { readFile } from "node:fs/promises";
 import { expect } from "vitest";
 import { createPagePostgresHarness } from "./page/page_postgres_harness.js";
+import { currentFunctionDdl } from "./helpers/schema_test_setup.js";
 import { prepareCardWorkSchema, appendCardEventTx, recordWorkReceipt } from "./card-work-postgres-fixture.js";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
 import { CardControlPlaneService } from "../src/cards/card_control_plane_service.js";
 import { CardExecutionService } from "../src/cards/card_execution_service.js";
-import { CardOrchestrationRepository } from "../src/cards/card_orchestration_repository.js";
 import { CardDispatchRepository } from "../src/cards/card_dispatch_repository.js";
 import { CardDispatcher } from "../src/cards/card_dispatcher.js";
 import type { CardStatus } from "@soulstream/wire-schema";
@@ -14,33 +13,31 @@ import type { CardStatus } from "@soulstream/wire-schema";
 const human={actorKind:"user" as const,actorSessionId:null,actorUserId:"director"};
 const execution={registrationId:"machine-registration",executionCommandId:"machine-command"};
 const metadata=(enabled:boolean)=>[{type:"persistent_session",value:{enabled}}];
+export const directorId = "00000000-0000-4000-8000-000000000916";
 export async function createCardMachineWorld() {
   const h=await createPagePostgresHarness();
+  await h.sql`UPDATE users SET id=${directorId},email='director@example.test' WHERE email='fixture@example.test'`;
   expect(Number((await h.sql`SELECT COUNT(*) AS n FROM sessions`)[0]!.n)).toBe(0);
   await prepareCardWorkSchema(h);
-  const schema=await readFile(new URL("../../packages/db-schema/sql/schema.sql",import.meta.url),"utf8");
-  const start=schema.indexOf("CREATE OR REPLACE FUNCTION session_apply_metadata_entry(");
-  await h.sql.unsafe(schema.slice(start,schema.indexOf("$$;",start)+3));
+  await h.sql.unsafe(currentFunctionDdl("session_apply_metadata_entry"));
   await h.sql`INSERT INTO folders(id,name) VALUES('machine','기계 대조')`;
-  await h.sql`CREATE TABLE system_settings(setting_key TEXT PRIMARY KEY,value JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_by TEXT NOT NULL)`;
-  await h.sql`INSERT INTO system_settings(setting_key,value,updated_by) VALUES('card_dispatch','{"nodeConcurrency":{"default":2}}','test'),('card_orchestration','{"enabled":false}','test')`;
-  await h.sql.unsafe(await readFile(new URL("../../packages/db-schema/sql/migrations/113_card_orchestration.sql",import.meta.url),"utf8"));
+  await h.sql`ALTER TABLE system_settings ALTER COLUMN version TYPE INTEGER`;
+  await h.sql`INSERT INTO system_settings(setting_key,value,updated_by) VALUES('card_dispatch','{"nodeConcurrency":{"default":2}}','test')`;
   const sql=createFolderContentSqlAdapter(h.liveSql);
   const reports=new PersistentReportService(sql,()=>{});
   const cards=new CardControlPlaneService(sql,{appendEventTx:appendCardEventTx},undefined,undefined,()=>{},()=>{},[],
-    async({cardId,questionId})=>{await reports.placeQuestion(cardId,questionId);},undefined,undefined,
-    {defaultExecutionNodeId:"eiaserinnys"});
+    async({cardId,questionId})=>{await reports.placeQuestion(cardId,questionId);});
   const executions=new CardExecutionService({sql,cards,validate:async()=>({nodeId:"node",agentId:"worker",modelPreset:"model"}),launch:async()=>{},ensure:async()=>({state:"already_running",execution})});
   const repo=new CardDispatchRepository(async()=>sql);
   let now=Date.now(),available=false,failSend=false;
-  const dispatcher=new CardDispatcher({ defaultNodeId:"eiaserinnys",repository:repo,cards:async()=>cards,
+  const dispatcher=new CardDispatcher({ defaultNodeId:()=>"node-a",repository:repo,cards:async()=>cards,
     resolveTarget:()=>({nodeId:"node",agentId:"worker",modelPreset:"model",available,reason:null}),
     launch:async()=>{},sendMessage:async()=>{if(failSend)throw new Error("test transport failure");},notify:async()=>{},
     deliveryExists:async()=>false,abandonDelivery:async()=>{},warn:()=>{},now:()=>now});
   let cardId="",limitedOwner:string|null=null,short=false;
   async function reset() {
     await dispatcher.drain();
-    await h.sql`DELETE FROM card_orchestration_dispatches`;await h.sql`DELETE FROM card_orchestration_runs`;await h.sql`DELETE FROM folder_operations`;await h.sql`DELETE FROM cards`;await h.sql`DELETE FROM sessions`;
+    await h.sql`DELETE FROM folder_operations`;await h.sql`DELETE FROM cards`;await h.sql`DELETE FROM sessions`;
     for(const id of ["pas","owner","replacement","other"]) await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,model_preset,status,metadata)
       VALUES(${id},'node','worker','model','running',${h.sql.json(metadata(false))})`;
     cardId="";limitedOwner=null;short=false;available=false;failSend=false;now=Date.now();
@@ -64,23 +61,10 @@ export async function createCardMachineWorld() {
     }
     switch(type) {
       case "PAS_APPEARS":await h.sql`UPDATE sessions SET metadata=${h.sql.json(metadata(true))} WHERE session_id='pas'`;await reports.syncBoard("pas");return;
-      case "ACK_CARD":expect((await reports.remove("pas",`card_${cardId}`)).ok).toBe(true);return;
-      case "BOARD_ONE":case "BOARD_FULL":case "BOARD_ROOM":case "BOARD_OTHER_REMOVED":{
-        const target=type==="BOARD_FULL"?12:type==="BOARD_ROOM"?0:11;
-        const isOwn=(e:{card_id?:string})=>e.card_id===cardId;
-        let entries=await reports.get("pas");
-        const others=entries.filter(e=>!isOwn(e));
-        for(const e of others.slice(target))await reports.remove("pas",e.key);
-        entries=await reports.get("pas");
-        let count=entries.filter(e=>!isOwn(e)).length;
-        while(count<target) {
-          expect((await reports.put("pas",{key:`fill${count++}`,kind:"ask",title:"별도 질문",context:"맥락",action:"결정",options:["진행"],card_numbers:[]})).ok).toBe(true);
-        }
-        return;
-      }
+      case "BOARD_ONE":case "BOARD_FULL":case "BOARD_ROOM":case "BOARD_OTHER_REMOVED":await reports.syncBoard("pas");return;
       case "ASSIGN_SESSION":await h.sql`UPDATE sessions SET card_id=${cardId} WHERE session_id='owner'`;await cards.patchCard({...human,cardId,assignee:{kind:"session",sessionId:"owner"}});return;
       case "ASSIGN_AGENT":await cards.updateUnstartedCard({actorKind:"agent",actorSessionId:"other",cardId,agentId:"worker",nodeId:"node",idempotencyKey:`settings-${Date.now()}`},async()=>{});return;
-      case "ASSIGN_HUMAN":await cards.patchCard({...human,cardId,assignee:{kind:"human",userId:"director"}});return;
+      case "ASSIGN_HUMAN":await cards.patchCard({...human,cardId,assignee:{kind:"human",userId:directorId}});return;
       case "REPLACE_LIVE":case "REPLACE_LIMITED":{
         const replacement=`replacement-${Date.now()}-${Math.random()}`;
         await h.sql`INSERT INTO sessions(session_id,node_id,agent_id,model_preset,status,metadata,card_id) VALUES(${replacement},'node','worker','model','running','[]',${cardId})`;
@@ -108,19 +92,7 @@ export async function createCardMachineWorld() {
       case "HUMAN_MESSAGE":await cards.resumeBlockedCardOnHumanInput({cardId,expectedVersion:(await row()).version});return;
       case "HUMAN_COMMENT":await cards.addComment({...human,cardId,body:"이어갑니다"});return;
       case "AGENT_COMMENT":await cards.addComment({...await agent(),cardId,body:"확인했습니다"});return;
-      case "REQUEST_REVIEW":await cards.requestCardReview({...await agent(),cardId,ask:"결과를 확인해 주세요"});return;
-      case "START_ADMITTED_WORK":{
-        const d=(await h.sql`SELECT * FROM card_orchestration_dispatches WHERE card_id=${cardId} AND state='admitted'`)[0]!;
-        await h.sql`UPDATE system_settings SET value='{"enabled":true}' WHERE setting_key='card_orchestration'`;
-        await h.sql`UPDATE card_orchestration_dispatches SET state='launching' WHERE card_id=${cardId}`;
-        const orchestration=new CardOrchestrationRepository(async()=>sql);
-        expect(await orchestration.authorizeWorker({runId:d.run_id,sessionId:d.session_id,executionToken:d.launch_token,nodeId:d.node_id,cardId})).toBe(true);
-        await h.sql`UPDATE sessions SET card_id=${cardId} WHERE session_id=${d.session_id}`;
-        await recordWorkReceipt(h,d.session_id,"running",execution);
-        await cards.startCardWork({actorKind:"agent",actorSessionId:d.session_id,cardId,execution});
-        await h.sql`UPDATE system_settings SET value='{"enabled":false}' WHERE setting_key='card_orchestration'`;
-        return;
-      }
+      case "REQUEST_REVIEW":await cards.requestCardReview({...await agent(),cardId,ask:"결과를 확인해 주세요",report:"결과 보고"});return;
       case "START_WORK":await recordWorkReceipt(h,await ownerId(),"running",execution);await cards.startCardWork({...await agent(),cardId,execution});return;
       case "SERVER_SHORT_LIMIT":case "SERVER_LONG_LIMIT":{
         limitedOwner=await ownerId();short=type==="SERVER_SHORT_LIMIT";
@@ -145,18 +117,6 @@ export async function createCardMachineWorld() {
           VALUES(${requestId},${requestId},'{}',${cardId},${sessionId},'resume','{}','todo',0,
             ${type==="RECORD_EXECUTION_LATE"?new Date(Date.now()-3600000):new Date()})`;
         await executions.observe(cardId,requestId,human);return;
-      }
-      case "ADMIT_DISPATCH":case "ADMIT_LIMIT":{
-        const r=await row(),runId=`admit-${Date.now()}`,leaseToken="test-lease";
-        const sessionId=r.assignee_session_id??"owner";
-        await h.sql`UPDATE system_settings SET value='{"enabled":true}' WHERE setting_key='card_orchestration'`;
-        await h.sql`DELETE FROM card_orchestration_dispatches`;await h.sql`DELETE FROM card_orchestration_runs`;
-        await h.sql`INSERT INTO card_orchestration_runs(id,policy_version,input_hash,snapshot,target,session_id,execution_token,lease_token,lease_expires_at,state,decision)
-          VALUES(${runId},1,'test','[]','{}','judge','token',${leaseToken},NOW()+INTERVAL '1 hour','decided',${h.sql.json({decisions:[{cardId,cardVersion:r.version,action:"run"}]})})`;
-        const params={cardId,expectedVersion:r.version,sessionId,nodeId:"node",admission:{runId,leaseToken,workerInput:{agentId:"worker",modelPreset:"model",configuredModelPreset:null}}};
-        if(type==="ADMIT_DISPATCH")await cards.recordDispatch(params);else await cards.resumeDispatchedCard(params);
-        await h.sql`UPDATE system_settings SET value='{"enabled":false}' WHERE setting_key='card_orchestration'`;
-        return;
       }
       case "SERVER_LIMIT_REQUEUE":await dispatcher.checkLimits();return;
       case "DISPATCH":await cards.recordDispatch({cardId,expectedVersion:(await row()).version,sessionId:"owner",nodeId:"node"});return;

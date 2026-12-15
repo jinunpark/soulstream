@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from
@@ -18,17 +17,16 @@ import { CompletionDeliveryCoordinator } from
   "../../src/task/completion_delivery_coordinator.js";
 import type { TaskExecutor } from "../../src/task/task_executor.js";
 import type { TaskManager } from "../../src/task/task_manager.js";
+import { decidePostgresTests } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import {
   createFullSchemaPostgresHarness,
-  hasFullSchemaPostgresBackend,
   type FullSchemaPostgresHarness,
 } from "./full_schema_postgres_harness.js";
 import { configureTestSessionDataHost } from "../helpers/session_data_test_host.js";
 import { startSessionPostgresMcpHost } from "../helpers/session_postgres_mcp_host.js";
 import { appendTestEvent } from "../helpers/append_test_event.js";
 
-const describePostgres =
-  hasFullSchemaPostgresBackend || hasDockerBinary() ? describe : describe.skip;
+const describePostgres = decidePostgresTests().backendAvailable ? describe : describe.skip;
 const logger = pino({ level: "silent" });
 
 describePostgres("child completion observation PostgreSQL integration", () => {
@@ -47,9 +45,9 @@ describePostgres("child completion observation PostgreSQL integration", () => {
     );
     await harness.sql`
       INSERT INTO sessions (
-        session_id, node_id, session_type, status, agent_id, caller_session_id
+        created_by_user_id, session_id, node_id, session_type, status, agent_id, caller_session_id
       ) VALUES
-        ('caller-session', 'node-test', 'claude', 'completed', 'caller', NULL)
+        (creation_owner(NULL, NULL), 'caller-session', 'node-test', 'claude', 'completed', 'caller', NULL)
     `;
 
     const consumptionRecorder = new ChildCompletionConsumptionRecorder(
@@ -297,6 +295,7 @@ describePostgres("child completion observation PostgreSQL integration", () => {
     )).resolves.toBeNull();
 
     recordSpy.mockRestore();
+    await harness.sql`SELECT process_event_search_outbox_batch(500)`;
     const retried = await client.callTool({
       name: "search_session_history",
       arguments: {
@@ -326,9 +325,9 @@ describePostgres("child completion observation PostgreSQL integration", () => {
   ): Promise<number> {
     await harness.sql`
       INSERT INTO sessions (
-        session_id, node_id, session_type, status, agent_id, caller_session_id
+        created_by_user_id, session_id, node_id, session_type, status, agent_id, caller_session_id
       ) VALUES (
-        ${sessionId}, 'node-test', 'claude', 'running', 'child',
+        creation_owner(NULL, NULL), ${sessionId}, 'node-test', 'claude', 'running', 'child',
         'caller-session'
       )
     `;
@@ -339,6 +338,7 @@ describePostgres("child completion observation PostgreSQL integration", () => {
       searchableText: text,
       createdAt: new Date("2026-07-26T00:00:00Z"),
     });
+    await harness.sql`SELECT process_event_search_outbox_batch(500)`;
     await harness.sql`
       UPDATE sessions
       SET last_event_id = ${terminalEventId}, status = 'completed'
@@ -347,7 +347,3 @@ describePostgres("child completion observation PostgreSQL integration", () => {
     return terminalEventId;
   }
 });
-
-function hasDockerBinary(): boolean {
-  return spawnSync("docker", ["--version"], { stdio: "ignore" }).status === 0;
-}

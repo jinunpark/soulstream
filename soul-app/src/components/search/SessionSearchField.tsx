@@ -1,6 +1,8 @@
+import { useTranslation } from 'react-i18next';
 import { forwardRef, useMemo } from 'react';
 import {
   StyleSheet,
+  Text,
   TextInput,
   View,
   type TextInputProps,
@@ -14,9 +16,11 @@ export const SessionSearchField = forwardRef<TextInput, {
   onChangeText(value: string): void;
   onFilterPress?(): void;
   filterActive?: boolean;
+  filterCount?: number;
   autoFocus?: boolean;
   onSubmitEditing?: TextInputProps['onSubmitEditing'];
   onFocus?: TextInputProps['onFocus'];
+  onBlur?: TextInputProps['onBlur'];
   placeholder?: string;
   testID?: string;
   accessibilityLabel?: string;
@@ -26,14 +30,18 @@ export const SessionSearchField = forwardRef<TextInput, {
   onChangeText,
   onFilterPress,
   filterActive = false,
+  filterCount = 0,
   autoFocus = false,
   onSubmitEditing,
   onFocus,
-  placeholder = '세션 및 대화 검색',
+  onBlur,
+  placeholder,
   testID = 'session-search-input',
-  accessibilityLabel = '세션 및 대화 검색',
+  accessibilityLabel,
   compact = false,
 }, ref) {
+  const { t: translate } = useTranslation();
+  const searchLabel = translate('app-shell:tabNavigation.searchSessionsAndConversations');
   const t = useTokens();
   const styles = useMemo(() => makeStyles(t), [t]);
   return (
@@ -47,22 +55,23 @@ export const SessionSearchField = forwardRef<TextInput, {
         <TextInput
           ref={ref}
           testID={testID}
-          accessibilityLabel={accessibilityLabel}
+          accessibilityLabel={accessibilityLabel ?? searchLabel}
           value={value}
           autoFocus={autoFocus}
           autoCorrect={false}
           returnKeyType="search"
           clearButtonMode="while-editing"
-          placeholder={placeholder}
+          placeholder={placeholder ?? (compact ? translate('sessions:sessionSearch') : searchLabel)}
           placeholderTextColor={t.colors.textPlaceholder}
           style={[styles.input, compact && styles.compactHeight]}
           onChangeText={onChangeText}
           onSubmitEditing={onSubmitEditing}
           onFocus={onFocus}
+          onBlur={onBlur}
         />
         {value && !onFilterPress ? (
           <GlassButton
-            accessibilityLabel="검색어 지우기"
+            accessibilityLabel={translate('app-shell:searchScreen.clearSearchQuery')}
             onPress={() => onChangeText('')}
             style={styles.iconButton}
           >
@@ -75,15 +84,22 @@ export const SessionSearchField = forwardRef<TextInput, {
         ) : null}
         {onFilterPress ? (
           <GlassButton
-            accessibilityLabel={filterActive ? '검색 필터, 적용됨' : '검색 필터'}
+            accessibilityLabel={filterCount > 0
+              ? translate('app-sessions:search.filterCount', { count: filterCount })
+              : translate(filterActive ? 'app-shell:searchScreen.searchFiltersApplied' : 'app-shell:searchScreen.searchFilters')}
             onPress={onFilterPress}
             style={[styles.iconButton, filterActive && styles.activeFilter]}
           >
-            <Ionicons
-              name="options-outline"
-              color={filterActive ? t.colors.accent : t.colors.textMuted}
-              size={t.iconSize.standard}
-            />
+            <View style={styles.filterBadge}>
+              <Ionicons
+                name="options-outline"
+                color={filterActive ? t.colors.accent : t.colors.textMuted}
+                size={t.iconSize.standard}
+              />
+              {filterCount > 0 ? (
+                <Text style={styles.filterCount}>{filterCount}</Text>
+              ) : null}
+            </View>
           </GlassButton>
         ) : null}
       </View>
@@ -120,6 +136,15 @@ function makeStyles(t: DesignTokens) {
     },
     activeFilter: {
       borderColor: t.colors.accent,
+    },
+    filterBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: t.spacing.xxs,
+    },
+    filterCount: {
+      color: t.colors.accent,
+      ...t.foundation.typography.label,
     },
     compactHeight: {
       minHeight: t.hitTarget.min,

@@ -29,17 +29,6 @@ import {
 
 export type { FolderRecord } from "./folder_route_access.js";
 
-export type FolderCreateOptions = {
-  parentFolderId: string | null;
-};
-
-export type FolderUpdateInput = {
-  name?: string | null;
-  sortOrder?: number | null;
-  settings?: Record<string, unknown> | null;
-  parentFolderId?: string | null;
-};
-
 export type FolderReorderInput = {
   id: string;
   sortOrder: number;
@@ -77,6 +66,8 @@ export type CardCommentAttachmentUploader = (
 ) => Promise<CardCommentAttachmentUploadResult>;
 
 export type FolderRouteOptions = {
+  questionAccess?: (request: FastifyRequest, cardId: string, questionId: string) =>
+    Promise<{access: BoardAccess; email?: string} | null>;
   provider: FolderRouteProvider;
   accessProvider: FolderAccessProvider;
   resolveDashboardUserId?: (
@@ -171,12 +162,12 @@ export function registerFolderRoutes(
     const access = normalizeBoardAccess(await options.accessProvider.resolveAccess(request));
     const folders = [...(await options.provider.listFolders())];
     for (const item of items.value) {
-      if (!isBoardFolderAllowed(access, folders, item.id)) return folderAccessDenied(reply);
+      if (!isBoardFolderAllowed(access, folders, item.id,"manage")) return folderAccessDenied(reply);
       const systemGuard = rejectSystemFolderMutation(item.id, "moved or reordered");
       if (systemGuard !== null) return badRequest(reply, systemGuard);
       if (
         hasOwn(item, "parentFolderId") &&
-        !isBoardFolderAllowed(access, folders, item.parentFolderId ?? null)
+        !isBoardFolderAllowed(access, folders, item.parentFolderId ?? null,"edit")
       ) {
         return folderAccessDenied(reply);
       }

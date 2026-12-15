@@ -1,3 +1,4 @@
+import { intlLocale, resolveLanguage } from "@soulstream/i18n";
 /**
  * ChatView - SSE 이벤트를 시간순 채팅 로그로 표시
  * 500줄 초과: 기존 채팅 렌더·follow·검색·입력의 소유 경계를 유지하는 국소 이력 로드 수리입니다.
@@ -17,6 +18,9 @@
  * Tool grouping: 연속된 tool 메시지를 접기/펼치기 그룹으로 묶어 표시.
  */
 
+import { useTranslation } from "react-i18next";
+import { retainEqualValue } from "../../lib/structural-sharing";
+import type { ChatMessage } from "../../lib/flatten-tree";
 import { useMemo, useRef, useEffect, useState, useCallback, useLayoutEffect, type ReactNode, type RefObject } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { ArrowDown, ArrowDownToLine } from "lucide-react";
@@ -37,7 +41,7 @@ import {
 import { projectPersistentChatDisplayMessages } from "../../lib/persistent-jev-candidates";
 import { projectHiddenInputTurns } from "../../lib/persistent-cache-keepalive";
 import { ChatInput } from "../ChatInput";
-import { useLlmContext } from "./hooks";
+import { fetchSessionEventRecord, useLlmContext } from "./hooks";
 import { groupManuscriptMessages, groupMessages } from "../../lib/grouping";
 import { VirtualizedItem } from "./VirtualizedItem";
 import { ChatManuscriptList, ChatManuscriptFooter, isManuscriptNarration, manuscriptActivityNarrationIds, manuscriptItemSpacingClass } from "./ChatManuscriptList";
@@ -46,13 +50,15 @@ import { hasFilledHistoryViewport } from "./ChatView.viewport-geometry";
 import {
   areMessageGroupsRenderEqual,
   findFocusIndex,
+  findToolEventIdByUseId,
+  focusToolItemNodeId,
   getBottomScrollLocation,
   getInitialTopMostItemIndex,
   hasNewMessageTailChange,
-  MAX_SEARCH_FOCUS_HISTORY_PAGES,
   messageOrGroupKey,
   resolveFocusEventId,
   toolGroupExpansionKey,
+  toolResultToolUseId,
 } from "./ChatView.reverse-helpers";
 import { useChatLogicalInsertionCoordinate } from "./useChatLogicalInsertionCoordinate";
 import { useChatViewportRetention } from "./useChatViewportRetention";
@@ -61,9 +67,12 @@ import {
   shouldScrollToBottomOnTreeChange,
 } from "./ChatView.follow-helpers";
 import { ChatRuntimeCompactStrips } from "./ChatRuntimeCompactStrips";
+import { ChatScrollAnchorContext, type HoldChatRowPosition } from "./ChatScrollAnchor";
+import { useNoticeInputLines } from "./NoticeInputRow";
 import { useChatTypography } from "./useChatTypography";
 import { buildChatTimelineItems, type ChatTimelineItem } from "./ChatView.thinking-indicator";
 import { ChatHistoryStatus } from "./ChatHistoryStatus";
+import { SearchOriginalRecord } from "./SearchOriginalRecord";
 import type { PendingChatSend } from "../../stores/dashboard-store-types";
 import type { PendingChatSendActions } from "./pending-chat-send";
 import { ChatUiControllerProvider, ChatUiOperationsBridge } from "../chat-ui/ChatUiControllerProvider";
@@ -80,13 +89,24 @@ export interface ChatViewProps {
   /** Status text shares the list gutter; boxed content aligns with the composer. */
   transcriptFallbackLayout?: "status" | "content" | "fill";
   showRuntimeStrips?: boolean;
+  hideCardStatusTimelineRows?: boolean;
   presentation?: "default" | "manuscript";
+  showWorkDetails?: boolean;
   composerAnchorRef?: RefObject<HTMLDivElement | null>;
   /** Optional in-memory session scope for a second, independent transcript. */
   storeScope?: ChatSessionStoreScope;
   /** Receives only LLM continuation session changes from this transcript. */
   onSessionChange?: (sessionId: string) => void;
+  /** Rendered above the list, above the original-record row, in every list state. */
+  listHeader?: ReactNode;
+  /** Receives the element that carries the arrival ring, or null when the ring goes away. */
+  onFocusRingTarget?: (el: HTMLElement | null) => void;
 }
+
+// 맨 아래에 떠서 말풍선 위에 놓이는 「최신으로」·「새 메시지」 알약. 반투명 유리는 파란 말풍선이나
+// 흰 말풍선 위에서 글자 대비와 가장자리를 잃으므로 outline 단추와 같은 불투명 표면 토큰을 쓴다.
+const FLOATING_PILL_CLASS =
+  "pointer-events-auto col-start-2 justify-self-center rounded-full border border-input bg-popover shadow-xs px-3 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground";
 
 function isGenerationDivider(item: ChatTimelineItem): boolean {
   return item.type === "single" && item.msg.treeNodeType === "generation_started";
@@ -96,10 +116,18 @@ function isGenerationDivider(item: ChatTimelineItem): boolean {
 function findFocusRowElement(
   scroller: HTMLElement | null,
   targetKey: string,
+  toolItemNodeId: string | null,
 ): HTMLElement | null {
   const targetRow = Array.from(
     scroller?.querySelectorAll<HTMLElement>("[data-chat-item-key]") ?? [],
   ).find((row) => row.dataset.chatItemKey === targetKey);
+  if (targetRow && toolItemNodeId !== null) {
+    // 항목이 아직 그려지지 않았으면 묶음 컨테이너에 고리를 붙이지 않는다.
+    // 항목이 그려진 뒤의 렌더 신호에서 그 항목에 붙인다.
+    return Array.from(
+      targetRow.querySelectorAll<HTMLElement>("[data-chat-tool-item]"),
+    ).find((el) => el.dataset.chatToolItem === toolItemNodeId) ?? null;
+  }
   return targetRow?.querySelector<HTMLElement>("[data-tree-node-id]") ?? null;
 }
 
@@ -107,6 +135,19 @@ function isRowInScrollViewport(row: HTMLElement, scroller: HTMLElement): boolean
   const rowRect = row.getBoundingClientRect();
   const viewportRect = scroller.getBoundingClientRect();
   return rowRect.bottom > viewportRect.top && rowRect.top < viewportRect.bottom;
+}
+
+function focusScrollDelta(row: HTMLElement, scroller: HTMLElement): number {
+  const view = scroller.getBoundingClientRect();
+  let target = row.getBoundingClientRect();
+  if (target.height > view.height) {
+    const ranges = globalThis.CSS?.highlights?.get("search-result");
+    const match = ranges && Array.from(ranges).find(range => row.contains(range.startContainer));
+    if (!(match instanceof Range)) return target.top - view.top;
+    target = match.getBoundingClientRect();
+  }
+  if (target.top >= view.top - 1 && target.bottom <= view.bottom + 1) return 0;
+  return (target.top + target.bottom - view.top - view.bottom) / 2;
 }
 
 function canNestedScrollerConsumeVerticalInput(
@@ -153,22 +194,38 @@ function ChatViewContent({
   transcriptFallback,
   transcriptFallbackLayout = "status",
   showRuntimeStrips = true,
+  hideCardStatusTimelineRows = false,
   presentation = "default",
+  showWorkDetails: showWorkDetailsOverride,
   composerAnchorRef,
   onSessionChange,
+  listHeader,
+  onFocusRingTarget,
   registerGeneratedTextActions: registerExternalGeneratedActions,
   registerChatUiOperations,
 }: Omit<ChatViewProps, "storeScope"> = {}) {
+  const { t, i18n } = useTranslation();
+  const language = resolveLanguage(i18n.resolvedLanguage, []);
+  const locale = intlLocale(language);
   const tree = useChatStore((s) => s.tree);
   const treeVersion = useChatStore((s) => s.treeVersion);
   const activeSessionKey = useChatStore((s) => s.activeSessionKey);
+  const chatAnchorMode = useChatStore((s) => s.chatAnchorMode);
+  const anchorActive = chatAnchorMode !== null && chatAnchorMode.sessionId === activeSessionKey;
   const persistentSessionDisplaySettings = useChatStore((s) => s.persistentSessionDisplaySettings);
-  const pendingChatSend = useDashboardStore((s) => (
+  const pendingChatSends = useDashboardStore((s) => (
     activeSessionKey ? s.pendingChatSends[activeSessionKey] : undefined
   ));
-  const deliveryFailures = useDashboardStore((s) => (
+  const reportedDeliveryFailures = useDashboardStore((s) => (
     activeSessionKey ? s.deliveryFailuresBySession[activeSessionKey] : undefined
   ));
+  const [dismissedFailures, setDismissedFailures] = useState<ReadonlySet<string>>(() => new Set());
+  const deliveryFailures = useMemo(() => reportedDeliveryFailures && dismissedFailures.size > 0
+    ? Object.fromEntries(Object.entries(reportedDeliveryFailures).filter(([inputId]) => !dismissedFailures.has(inputId)))
+    : reportedDeliveryFailures, [dismissedFailures, reportedDeliveryFailures]);
+  const handleDismissDelivery = useCallback((inputId: string) => {
+    setDismissedFailures((current) => new Set(current).add(inputId));
+  }, []);
   const deliveryFailureRefresh = useDashboardStore((s) => (
     activeSessionKey ? s.deliveryFailureRefreshBySession[activeSessionKey] ?? 0 : 0
   ));
@@ -181,6 +238,16 @@ function ChatViewContent({
   ));
   const focusEventTarget = useChatStore((s) => s.focusEventTarget);
   const focusEventRequestId = useChatStore((s) => s.focusEventRequestId);
+  const requestedHighlightedEventId = useChatStore((s) => (
+    s.highlightedEventSessionId === null || s.highlightedEventSessionId === s.activeSessionKey
+      ? s.highlightedEventId
+      : null
+  ));
+  const highlightedEventTarget = useChatStore((s) => s.highlightedEventTarget);
+  const highlightedEventRequestId = useChatStore((s) => s.highlightedEventRequestId);
+  const settleFocusHighlight = useChatStore((s) => s.settleFocusHighlight);
+  const clearFocusHighlight = useChatStore((s) => s.clearFocusHighlight);
+  const focusClearRequestId = useChatStore((s) => s.focusClearRequestId);
   const chatStore = useChatStoreApi();
   const flattenMessages = useChatFlattenTree();
   const generatedTextActionsRef = useRef<ChatUiComposerHandle | null>(null);
@@ -197,21 +264,31 @@ function ChatViewContent({
   const handlePendingRetry = useCallback((pending: PendingChatSend) => {
     if (activeSessionKey) {
       pendingSendActionsRef.current?.retry(activeSessionKey, pending);
+      generatedTextActionsRef.current?.focusInput?.();
     }
   }, [activeSessionKey]);
   const handlePendingRestore = useCallback((pending: PendingChatSend) => {
     if (activeSessionKey) {
       pendingSendActionsRef.current?.restore(activeSessionKey, pending);
+      generatedTextActionsRef.current?.focusInput?.();
+    }
+  }, [activeSessionKey]);
+  const handlePendingDismiss = useCallback((pending: PendingChatSend) => {
+    if (activeSessionKey) {
+      useDashboardStore.getState().removePendingChatSend(activeSessionKey, pending.id);
+      generatedTextActionsRef.current?.focusInput?.();
     }
   }, [activeSessionKey]);
   const handleRetryDelivery = useCallback((message: { text: string; attachmentPaths: readonly string[] }) => {
     if (activeSessionKey) {
       pendingSendActionsRef.current?.retryDelivery(activeSessionKey, message);
+      generatedTextActionsRef.current?.focusInput?.();
     }
   }, [activeSessionKey]);
   const handleRestoreDelivery = useCallback((text: string) => {
     if (activeSessionKey) {
       pendingSendActionsRef.current?.restoreDelivery(activeSessionKey, text);
+      generatedTextActionsRef.current?.focusInput?.();
     }
   }, [activeSessionKey]);
   const setFocusEventId = useChatStore((s) => s.setFocusEventId);
@@ -231,14 +308,12 @@ function ChatViewContent({
   const turnUsageMode = persistentSessionDisplaySettings?.sessionId === activeSessionKey
     ? persistentSessionDisplaySettings.turnUsageMode ?? "collapsed"
     : "collapsed";
-  const showWorkDetails = persistentSessionDisplaySettings?.sessionId === activeSessionKey
+  const showWorkDetails = showWorkDetailsOverride ?? (persistentSessionDisplaySettings?.sessionId === activeSessionKey
     ? persistentSessionDisplaySettings.showWorkDetails
-    : true;
+    : true);
   const flattenedMessages = useMemo(
-    () => isManuscript
-      ? flattenMessages(tree, { includePersistentTurnUsage: true })
-      : flattenMessages(tree),
-    [flattenMessages, isManuscript, tree, treeVersion],
+    () => flattenMessages(tree, { includePersistentTurnUsage: isManuscript, hideCardStatusTimelineRows, text: { t, language } }),
+    [flattenMessages, hideCardStatusTimelineRows, isManuscript, language, t, tree, treeVersion],
   );
   const messages = useMemo(
     () => projectChatOutputAttachments(flattenedMessages),
@@ -257,10 +332,13 @@ function ChatViewContent({
       return projectPersistentTurnUsage(
         projectPersistentWorkDetails(silentResponsesFiltered, showWorkDetails),
         turnUsageMode,
+        locale,
+        t,
       );
     },
-    [isManuscript, hiddenInputProjection, showWorkDetails, turnUsageMode],
+    [isManuscript, hiddenInputProjection, locale, showWorkDetails, t, turnUsageMode],
   );
+  const previousVisibleMessages = useRef<ChatMessage[] | undefined>(undefined);
   const visibleMessages = useMemo(
     () => {
       const visible = projectPersistentChatDisplayMessages(
@@ -273,7 +351,7 @@ function ChatViewContent({
           : null,
       );
       const projected = isManuscript ? projectManuscriptMessages(visible) : visible;
-      return collapseReportTimeline(projected, {
+      const collapsed = collapseReportTimeline(projected, {
         lineOf: (message) => message.reportTimeline ?? null,
         closuresOf: (message) => message.reportTimelineClosures ?? null,
         isConversation: (message) => message.role === "user"
@@ -282,6 +360,9 @@ function ChatViewContent({
         withStatus: (message, status) => ({ ...message, reportTimeline: { ...message.reportTimeline!, status } }),
         withLine: (message, reportTimeline) => ({ ...message, reportTimeline }),
       });
+      const retained = retainEqualValue(previousVisibleMessages.current, collapsed);
+      previousVisibleMessages.current = retained;
+      return retained;
     },
     [isManuscript, transcriptMessages, persistentSessionDisplaySettings, activeSessionKey],
   );
@@ -304,14 +385,59 @@ function ChatViewContent({
   );
   const chatStatus = activeSessionSummary?.status ?? "unknown";
   const timelineItems = useMemo(
-    () => buildChatTimelineItems(grouped, visibleMessages, chatStatus, pendingChatSend, hiddenInputProjection.suppressStreaming),
-    [grouped, visibleMessages, chatStatus, pendingChatSend, hiddenInputProjection.suppressStreaming],
+    () => buildChatTimelineItems(
+      grouped,
+      visibleMessages,
+      chatStatus,
+      // 앵커 모드에서는 창 밖의 "생각 중"·"보내는 중" 말풍선을 끝에 그리지 않는다.
+      anchorActive ? [] : pendingChatSends,
+      hiddenInputProjection.suppressStreaming || anchorActive,
+    ),
+    [anchorActive, grouped, visibleMessages, chatStatus, pendingChatSends, hiddenInputProjection.suppressStreaming],
   );
-  const focusEventId = resolveFocusEventId(
+  const [toolLookup, setToolLookup] = useState<{
+    requestId: number;
+    toolUseId: string | null;
+  } | null>(null);
+  const lookup = toolLookup?.requestId === focusEventRequestId ? toolLookup : null;
+  const needsLookup = requestedFocusEventId !== null
+    && focusEventTarget !== "session"
+    && findFocusIndex(timelineItems, requestedFocusEventId) < 0;
+  useEffect(() => {
+    if (!needsLookup || activeSessionKey === null || requestedFocusEventId === null) return;
+    let cancelled = false;
+    void fetchSessionEventRecord(activeSessionKey, requestedFocusEventId)
+      .then((record) => toolResultToolUseId(record.event))
+      .catch(() => null)
+      .then((toolUseId) => {
+        if (!cancelled) setToolLookup({ requestId: focusEventRequestId, toolUseId });
+      });
+    return () => { cancelled = true; };
+  }, [activeSessionKey, focusEventRequestId, needsLookup, requestedFocusEventId]);
+
+  const requestedFocusId = needsLookup && lookup?.toolUseId
+    ? findToolEventIdByUseId(tree, lookup.toolUseId) ?? requestedFocusEventId
+    : requestedFocusEventId;
+  const focusEventId = resolveFocusEventId(timelineItems, requestedFocusId, focusEventTarget);
+  const highlightedFocusEventId = resolveFocusEventId(
     timelineItems,
-    requestedFocusEventId,
-    focusEventTarget,
+    requestedHighlightedEventId,
+    highlightedEventTarget,
   );
+  const activeFocusEventId = focusEventId ?? highlightedFocusEventId;
+  const activeFocusRequestId = focusEventId !== null
+    ? focusEventRequestId
+    : highlightedEventRequestId;
+  const focusGroupKey = activeSessionKey !== null && activeFocusEventId !== null
+    ? (() => {
+      const index = findFocusIndex(timelineItems, activeFocusEventId);
+      const item = index >= 0 ? timelineItems[index] : undefined;
+      return item !== undefined && (item.type === "tool-group" || item.type === "activity-group")
+        ? toolGroupExpansionKey(activeSessionKey, item)
+        : null;
+    })()
+    : null;
+
   const { firstItemIndex, recordFirstVisibleKey } =
     useChatLogicalInsertionCoordinate(
       timelineItems,
@@ -323,9 +449,17 @@ function ChatViewContent({
     () => getBottomScrollLocation(timelineItems.length),
     [timelineItems.length],
   );
+  const focusIndex = focusEventId === null ? -1 : findFocusIndex(timelineItems, focusEventId);
+  // 대화를 다시 그려도(원고형 PAS로 옮겨 가는 등) 도착한 자리는 지속 강조 대상이다.
+  // 그 행이 이 창에 있으면 그 자리에서 시작한다.
+  const entryFocusIndex = activeFocusEventId === null
+    ? -1
+    : findFocusIndex(timelineItems, activeFocusEventId);
   const initialTopMostItemIndex = useMemo(
-    () => getInitialTopMostItemIndex(timelineItems.length),
-    [timelineItems.length],
+    () => entryFocusIndex >= 0
+      ? { index: entryFocusIndex, align: "center" as const }
+      : getInitialTopMostItemIndex(timelineItems.length),
+    [entryFocusIndex, timelineItems.length],
   );
 
   const virtuosoRef = useRef<VirtuosoHandle>(null);
@@ -335,7 +469,17 @@ function ChatViewContent({
     sessionId: string | null;
     keys: ReadonlySet<string>;
   }>({ sessionId: activeSessionKey, keys: new Set() });
-  const [focusHistoryCappedRequestId, setFocusHistoryCappedRequestId] = useState<number | null>(null);
+  const [searchMiss, setSearchMiss] = useState<{
+    sessionId: string;
+    requestId: number;
+    eventId: number;
+    clearRequestId: number;
+  } | null>(null);
+  // 도착이 펼친 도구 묶음을 사용자가 다시 접은 요청을 기억한다. 새 도착은 다시 펼친다.
+  const [collapsedFocusGroups, setCollapsedFocusGroups] = useState<{
+    requestId: number | null;
+    keys: ReadonlySet<string>;
+  }>({ requestId: null, keys: new Set() });
   const handleToolGroupExpansionChange = useCallback((key: string, expanded: boolean) => {
     setExpandedToolGroups((current) => {
       const keys = current.sessionId === activeSessionKey
@@ -345,21 +489,37 @@ function ChatViewContent({
       else keys.delete(key);
       return { sessionId: activeSessionKey, keys };
     });
-  }, [activeSessionKey]);
+    setCollapsedFocusGroups((current) => {
+      if (expanded || key !== focusGroupKey || activeFocusRequestId === null) return current;
+      const keys = current.requestId === activeFocusRequestId
+        ? new Set(current.keys)
+        : new Set<string>();
+      keys.add(key);
+      return { requestId: activeFocusRequestId, keys };
+    });
+  }, [activeFocusRequestId, activeSessionKey, focusGroupKey]);
   const prevTreeVersion = useRef(treeVersion);
   const prevVisibleItemsRef = useRef(timelineItems);
   // ref로 effect 내부에서 최신 상태를 참조 (effect deps에서 제거하여 불필요한 재실행 방지)
   const isFollowingRef = useRef(true);
+  const noticeInputLines = useNoticeInputLines();
   const isAtBottomRef = useRef(false);
   const handledFocusRef = useRef<number | null>(null);
   const focusedScrollRequestRef = useRef<number | null>(null);
-  const focusRingOwnersRef = useRef(new WeakMap<HTMLElement, number>());
+  const focusRingElementsRef = useRef(new Set<HTMLElement>());
+  // 고리를 붙인 뒤 짧은 창 동안 높이 보정으로 밀린 대상을 다시 맞춘다. 고리는 창이 닫혀도 남는다.
+  const focusAlignWindowRef = useRef<{ requestId: number | null; until: number }>({
+    requestId: null,
+    until: 0,
+  });
   const focusScrollRetryRef = useRef<{
     key: string | null;
     attempts: number;
     frame: number | null;
   }>({ key: null, attempts: 0, frame: null });
-  const focusHistoryCrawlRef = useRef({ requestId: -1, pagesRequested: 0 });
+  // 앵커 모드 동안 follow/배너/하단 보정을 멈추기 위한 render 최신값 사본.
+  const anchorActiveRef = useRef(anchorActive);
+  anchorActiveRef.current = anchorActive;
   const bottomFocusedSessionRef = useRef<string | null>(null);
   const initialBottomFocusPendingSessionRef = useRef<string | null>(
     activeSessionKey,
@@ -400,13 +560,14 @@ function ChatViewContent({
     const scroller = event.currentTarget instanceof HTMLElement
       ? event.currentTarget
       : null;
-    // 고리를 붙인 초점 요청은 사용자가 직접 스크롤하면 끝낸다. 높이 보정 맞추기가 사용자 스크롤과 다투지 않는다.
+    // 사용자가 직접 스크롤하면 아직 도착하지 않은 요청의 과거 읽기만 멈춘다.
+    // 이미 붙은 고리는 지속 강조로 남아 스크롤을 따라가지 않는다.
     const endShownFocusOnUserScroll = () => {
+      focusAlignWindowRef.current = { requestId: null, until: 0 };
       const focus = chatStore.getState();
       if (
         focus.focusEventId !== null
         && focus.focusEventSessionId === activeSessionKey
-        && handledFocusRef.current === focus.focusEventRequestId
       ) setFocusEventId(null);
     };
     const markOlderExploration = () => {
@@ -524,45 +685,102 @@ function ChatViewContent({
     scrollItemToOffset,
     onUserViewportInput: handleUserViewportInput,
   });
-  // 보이는 영역에 들어온 대상 행에 고리를 붙이고 2초 뒤 지운다.
-  const attachFocusRing = useCallback((el: HTMLElement) => {
-    if (focusEventId == null) return;
-    const requestId = focusEventRequestId;
-    // Virtuoso가 행 DOM을 다시 만들면 붙였던 클래스가 새 행에 남지 않는다.
-    // 같은 요청의 고리가 살아 있는 행에 없으면 그 행에 다시 붙인다.
-    if (handledFocusRef.current === requestId && el.classList.contains("chat-focus-ring")) return;
+  const chatRootRef = useRef<HTMLDivElement>(null);
+  const headerSessionRef = useRef(activeSessionKey);
+  const headerHeightRef = useRef(0);
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (scroller === null) return;
+    const header = listHeader != null && transcriptFallback == null
+      ? chatRootRef.current?.firstElementChild
+      : null;
+    const height = header instanceof HTMLElement ? header.getBoundingClientRect().height : 0;
+    const previous = headerHeightRef.current;
+    headerHeightRef.current = height;
+    if (headerSessionRef.current !== activeSessionKey) {
+      headerSessionRef.current = activeSessionKey;
+      return;
+    }
+    if (Math.abs(height - previous) < 1) return;
+    if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 2) return;
+    scroller.scrollTop += height - previous;
+  }, [activeSessionKey, listHeader, scrollerRef, transcriptFallback]);
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || highlightedEventRequestId === null || typeof ResizeObserver === "undefined") return;
+    const keepLastMatchVisible = () => {
+      if (focusAlignWindowRef.current.requestId !== highlightedEventRequestId) return;
+      const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      if (gap <= 1) return;
+      const row = scroller.querySelector(".chat-focus-ring")?.getBoundingClientRect();
+      if (!row || row.height > scroller.clientHeight) return;
+      const bottom = scroller.getBoundingClientRect().bottom;
+      if (row.top < bottom && Math.abs(row.bottom - bottom - gap) <= 1) scroller.scrollTop += gap;
+    };
+    const observer = new ResizeObserver(keepLastMatchVisible);
+    observer.observe(scroller);
+    scroller.addEventListener("scroll", keepLastMatchVisible);
+    return () => {
+      observer.disconnect();
+      scroller.removeEventListener("scroll", keepLastMatchVisible);
+    };
+  }, [highlightedEventRequestId, scrollerRef]);
+  const clearFocusRingElements = useCallback(() => {
+    if (focusRingElementsRef.current.size > 0) onFocusRingTarget?.(null);
+    for (const el of focusRingElementsRef.current) el.classList.remove("chat-focus-ring");
+    focusRingElementsRef.current.clear();
+  }, [onFocusRingTarget]);
+  // 도착 고리는 타이머로 지우지 않는다. 새 포커스·세션 전환·clearFocusHighlight가 지울 때까지
+  // 남고, Virtuoso가 행 DOM을 다시 만들면 같은 대상 행에 다시 붙인다.
+  const attachFocusRing = useCallback((el: HTMLElement, eventId: number) => {
+    const requestId = activeFocusRequestId;
+    if (requestId === null) return;
     handledFocusRef.current = requestId;
-    focusRingOwnersRef.current.set(el, requestId);
+    for (const owner of focusRingElementsRef.current) {
+      if (owner === el) continue;
+      owner.classList.remove("chat-focus-ring");
+      focusRingElementsRef.current.delete(owner);
+    }
+    focusRingElementsRef.current.add(el);
     el.classList.add("chat-focus-ring");
-    window.setTimeout(() => {
-      if (focusRingOwnersRef.current.get(el) === requestId) {
-        el.classList.remove("chat-focus-ring");
-        focusRingOwnersRef.current.delete(el);
-      }
-      const currentFocus = chatStore.getState();
-      if (
-        currentFocus.focusEventId === focusEventId
-        && currentFocus.focusEventSessionId === activeSessionKey
-        && currentFocus.focusEventRequestId === requestId
-      ) {
-        setFocusEventId(null);
-      }
-    }, 2000);
-  }, [activeSessionKey, chatStore, focusEventId, focusEventRequestId, setFocusEventId]);
-  // 대상 행의 위치 판정과 다시 스크롤은 다음 프레임에 한다. Virtuoso는 itemsRendered와
-  // totalListHeightChanged를 DOM 반영보다 먼저 내므로 그 순간의 DOM은 이전 렌더일 수 있다.
-  // - 행이 보이는 영역 안이면 고리를 붙인다.
-  // - 행이 DOM에 있는데 영역 밖이면(추정 높이로 빗나감, 높이 보정으로 밀림) 횟수에 들지 않고 다시 맞춘다.
-  //   고리를 붙인 뒤에는 고리 수명(2초 뒤 focusEventId가 지워질 때까지)이 이 맞추기의 한도다.
-  // - 행이 DOM에 없으면 행 찾기 재스크롤이며 고리를 붙이기 전까지 요청마다 3회다. 목록이 아직 행을
-  //   하나도 그리지 않았으면 찾을 대상이 없으므로 세지 않고 다음 렌더 신호를 기다린다.
-  const scheduleFocusAlignment = useCallback(() => {
+    onFocusRingTarget?.(el);
+    // 도착을 마치면 요청만 정산한다. 정산은 고리를 지속 강조로 옮기고 요청을 끝낸다.
+    const currentFocus = chatStore.getState();
     if (
-      activeSessionKey === null
-      || requestedFocusEventId === null
-      || focusEventId === null
-    ) return;
-    const requestKey = `${activeSessionKey}:${requestedFocusEventId}:${focusEventRequestId}`;
+      currentFocus.focusEventId !== null
+      && currentFocus.focusEventSessionId === activeSessionKey
+      && currentFocus.focusEventRequestId === requestId
+    ) {
+      settleFocusHighlight(eventId);
+      focusAlignWindowRef.current = { requestId, until: Date.now() + 2000 };
+      // 정산 전에 잡아 둔 다음 프레임은 요청 기준이라 곧바로 돌아간다. 지속 강조 기준으로
+      // 다시 잡을 수 있게 걷어 낸다.
+      const pendingFrame = focusScrollRetryRef.current.frame;
+      if (pendingFrame !== null) {
+        window.cancelAnimationFrame(pendingFrame);
+        focusScrollRetryRef.current.frame = null;
+      }
+    }
+  }, [activeSessionKey, activeFocusRequestId, chatStore, onFocusRingTarget, settleFocusHighlight]);
+  // 새 포커스는 스토어에서 앞선 고리를 지운다. 지속 강조도 없으면 화면의 고리도 걷는다.
+  useEffect(() => {
+    if (requestedHighlightedEventId !== null) return;
+    clearFocusRingElements();
+    focusAlignWindowRef.current = { requestId: null, until: 0 };
+  }, [clearFocusRingElements, requestedHighlightedEventId]);
+  const scheduleFocusAlignment = useCallback(() => {
+    if (activeSessionKey === null) return;
+    const pendingFocus = requestedFocusEventId !== null && focusEventId !== null;
+    const alignWindow = focusAlignWindowRef.current;
+    const settledHighlight = !pendingFocus
+      && highlightedFocusEventId !== null
+      && alignWindow.requestId === highlightedEventRequestId
+      && Date.now() < alignWindow.until;
+    if (!pendingFocus && !settledHighlight) return;
+    const targetEventId = pendingFocus ? focusEventId : highlightedFocusEventId;
+    if (targetEventId === null) return;
+    const requestId = pendingFocus ? focusEventRequestId : highlightedEventRequestId;
+    const requestKey = `${activeSessionKey}:${pendingFocus ? "focus" : "highlight"}:${targetEventId}:${requestId}`;
     const retry = focusScrollRetryRef.current;
     if (retry.key !== requestKey) {
       retry.key = requestKey;
@@ -572,23 +790,40 @@ function ChatViewContent({
     retry.frame = window.requestAnimationFrame(() => {
       retry.frame = null;
       const state = chatStore.getState();
-      if (
-        state.activeSessionKey !== activeSessionKey
-        || state.focusEventId !== requestedFocusEventId
-        || state.focusEventSessionId !== activeSessionKey
-        || state.focusEventRequestId !== focusEventRequestId
+      if (state.activeSessionKey !== activeSessionKey) return;
+      if (pendingFocus) {
+        if (
+          state.focusEventId !== requestedFocusEventId
+          || state.focusEventSessionId !== activeSessionKey
+          || state.focusEventRequestId !== focusEventRequestId
+        ) return;
+      } else if (
+        state.highlightedEventId !== highlightedFocusEventId
+        || state.highlightedEventSessionId !== activeSessionKey
+        || state.highlightedEventRequestId !== highlightedEventRequestId
+        || focusAlignWindowRef.current.requestId !== highlightedEventRequestId
+        || Date.now() >= focusAlignWindowRef.current.until
       ) return;
-      const targetIndex = findFocusIndex(timelineItems, focusEventId);
+      const targetIndex = findFocusIndex(timelineItems, targetEventId);
       if (targetIndex < 0) return;
       const scroller = scrollerRef.current;
-      const row = findFocusRowElement(scroller, messageOrGroupKey(timelineItems[targetIndex]));
+      const row = findFocusRowElement(
+        scroller,
+        messageOrGroupKey(timelineItems[targetIndex]),
+        focusToolItemNodeId(timelineItems[targetIndex], targetEventId),
+      );
       if (row && scroller && isRowInScrollViewport(row, scroller)) {
-        attachFocusRing(row);
+        const delta = focusScrollDelta(row, scroller);
+        if (Math.abs(delta) > 1) {
+          cancelPendingRetention();
+          scroller.scrollTop += delta;
+        }
+        if (pendingFocus) attachFocusRing(row, targetEventId);
         return;
       }
       if (!row) {
         if (scroller?.querySelector("[data-chat-item-key]") == null) return;
-        if (handledFocusRef.current !== focusEventRequestId) {
+        if (pendingFocus && handledFocusRef.current !== focusEventRequestId) {
           if (retry.attempts >= 3) {
             setFocusEventId(null);
             return;
@@ -611,6 +846,8 @@ function ChatViewContent({
     chatStore,
     focusEventId,
     focusEventRequestId,
+    highlightedFocusEventId,
+    highlightedEventRequestId,
     scrollerRef,
     setFocusEventId,
     requestedFocusEventId,
@@ -624,14 +861,23 @@ function ChatViewContent({
   // 포커스 고리는 Virtuoso 렌더 콜백, 높이 변화 콜백과, 행이 이미 렌더된 뒤 늦게 도착한 요청의 effect가 함께 쓴다.
   // 그 순간 이미 보이는 행이면 바로 고리를 붙이고, 위치 판정은 다음 프레임에 다시 한다.
   const applyFocusRing = useCallback(() => {
-    if (focusEventId == null) return;
-    const targetIndex = findFocusIndex(timelineItems, focusEventId);
+    const eventId = activeFocusEventId;
+    if (eventId == null) return;
+    const targetIndex = findFocusIndex(timelineItems, eventId);
     if (targetIndex < 0) return;
     const scroller = scrollerRef.current;
-    const el = findFocusRowElement(scroller, messageOrGroupKey(timelineItems[targetIndex]));
-    if (el && scroller && isRowInScrollViewport(el, scroller)) attachFocusRing(el);
+    const el = findFocusRowElement(
+      scroller,
+      messageOrGroupKey(timelineItems[targetIndex]),
+      focusToolItemNodeId(timelineItems[targetIndex], eventId),
+    );
+    if (el && scroller && isRowInScrollViewport(el, scroller)) {
+      attachFocusRing(el, eventId);
+      if (focusEventId !== null) return;
+    }
     scheduleFocusAlignment();
   }, [
+    activeFocusEventId,
     attachFocusRing,
     focusEventId,
     scheduleFocusAlignment,
@@ -656,42 +902,60 @@ function ChatViewContent({
       cancelled = true;
     };
   }, [activeSessionKey, historyEnabled, deliveryFailureRefresh, setDeliveryFailures]);
+  // 검색 도착: 표적이 지금 대화에 있으면 그대로 가고, 없으면 before 크롤 없이
+  // 표적 주변 창(around)을 한 번 받는다. 결과 띠로 다른 일치에 갈 때도 같은 규칙이다.
+  const anchorAttemptForRequest = history.anchorAttempt?.requestId === focusEventRequestId
+    ? history.anchorAttempt
+    : null;
   useEffect(() => {
-    if (focusHistoryCrawlRef.current.requestId !== focusEventRequestId) {
-      focusHistoryCrawlRef.current = { requestId: focusEventRequestId, pagesRequested: 0 };
-      setFocusHistoryCappedRequestId(null);
-    }
-    if (
-      activeSessionKey === null
-      || requestedFocusEventId === null
-      || focusEventId === null
-    ) return;
-    if (findFocusIndex(timelineItems, focusEventId) >= 0) return;
-    if (
-      history.reachedTop
-      || history.loading
-      || !history.canLoadOlder
-      || history.blockedReason === "error"
-    ) return;
-    if (focusHistoryCrawlRef.current.pagesRequested >= MAX_SEARCH_FOCUS_HISTORY_PAGES) {
-      setFocusHistoryCappedRequestId(focusEventRequestId);
-      return;
-    }
-    // Search navigation is explicit intent, capped to five pages. The existing
-    // older-history control remains the user's path to continue beyond that window.
-    focusHistoryCrawlRef.current.pagesRequested += 1;
-    history.requestOlder("manual");
+    if (activeSessionKey === null || requestedFocusEventId === null) return;
+    if (focusEventTarget === "session") return;
+    if (focusIndex >= 0) return;
+    // 단건 조회로 표시 행이 정해지기 전에는 창을 옮기지 않는다(이미 있는 도구 결과 보호).
+    if (needsLookup && lookup === null) return;
+    if (anchorAttemptForRequest !== null) return;
+    history.requestAnchor(requestedFocusEventId, focusEventRequestId);
   }, [
     activeSessionKey,
-    focusEventId,
+    anchorAttemptForRequest,
     focusEventRequestId,
-    history.blockedReason,
-    history.canLoadOlder,
-    history.loading,
-    history.reachedTop,
-    history.requestOlder,
+    focusEventTarget,
+    focusIndex,
+    history.requestAnchor,
+    lookup,
+    needsLookup,
     requestedFocusEventId,
-    timelineItems,
+  ]);
+  const focusFound = focusIndex >= 0;
+  const anchorReportsMiss = anchorAttemptForRequest !== null
+    && anchorAttemptForRequest.status !== "loading"
+    && (
+      anchorAttemptForRequest.status === "failed"
+      || (
+        anchorAttemptForRequest.status === "loaded"
+        && focusIndex < 0
+        && (!needsLookup || lookup !== null)
+      )
+    );
+  useLayoutEffect(() => {
+    if (activeSessionKey === null || highlightedEventRequestId !== null || focusFound) {
+      setSearchMiss(null);
+    } else if (requestedFocusEventId === null) {
+      setSearchMiss((miss) => miss?.sessionId === activeSessionKey && miss.clearRequestId === focusClearRequestId
+        ? miss : null);
+    } else if (focusEventId !== null && anchorReportsMiss) {
+      setSearchMiss({
+        sessionId: activeSessionKey,
+        requestId: focusEventRequestId,
+        eventId: requestedFocusEventId,
+        clearRequestId: focusClearRequestId,
+      });
+    } else {
+      setSearchMiss(null);
+    }
+  }, [
+    activeSessionKey, anchorReportsMiss, focusClearRequestId, focusEventId, focusEventRequestId,
+    focusFound, highlightedEventRequestId, lookup, needsLookup, requestedFocusEventId,
   ]);
   const requestOlderManually = useCallback(() => {
     clearOlderHistoryIntent();
@@ -749,6 +1013,7 @@ function ChatViewContent({
     [bottomScrollLocation, scrollerRef],
   );
   const maintainBottomIfFollowing = useCallback(() => {
+    if (anchorActiveRef.current) return;
     if (!isFollowingRef.current) return;
     const scroller = scrollerRef.current;
     if (
@@ -757,6 +1022,17 @@ function ChatViewContent({
     ) return;
     scrollToBottomWithBehavior("auto");
   }, [isManuscript, scrollToBottomWithBehavior, scrollerRef]);
+  const holdRowPosition = useCallback<HoldChatRowPosition>((row) => {
+    const top = row.getBoundingClientRect().top;
+    initialBottomFocusPendingSessionRef.current = null;
+    bottomFocusedSessionRef.current = activeSessionKey;
+    isFollowingRef.current = false;
+    setIsFollowing(false);
+    return () => {
+      const scroller = scrollerRef.current;
+      if (scroller !== null) scroller.scrollTop += row.getBoundingClientRect().top - top;
+    };
+  }, [activeSessionKey, scrollerRef]);
   const handleTotalListHeightChanged = useCallback(() => {
     notifyHistoryViewportGeometry();
     // 행의 실제 높이는 Markdown/접힌 도구 렌더 뒤에도 바뀔 수 있다. Follow는
@@ -772,11 +1048,11 @@ function ChatViewContent({
       initialBottomFocusPendingSessionRef.current = null;
       return;
     }
-    if (bottomScrollLocation === null) return;
+    if (bottomScrollLocation === null || focusIndex >= 0) return;
     if (bottomFocusedSessionRef.current === activeSessionKey) return;
     initialBottomFocusPendingSessionRef.current = activeSessionKey;
     scrollToBottomWithBehavior("auto");
-  }, [activeSessionKey, bottomScrollLocation, scrollToBottomWithBehavior]);
+  }, [activeSessionKey, bottomScrollLocation, focusIndex, scrollToBottomWithBehavior]);
 
   // 새 이벤트 시: following이 아니면 "새 메시지" 배너 표시.
   // following 중이거나 초기 bottom focus가 아직 완료되지 않았다면 하단을 유지한다.
@@ -796,6 +1072,8 @@ function ChatViewContent({
     // 실제 렌더 행의 reference가 그대로면 follow 좌표와 banner를 건드리지 않는다.
     // 반대로 text_delta는 key와 행 수가 같아도 reference가 바뀌므로 follow를 유지한다.
     if (!visibleItemsChanged) return;
+    // 앵커 모드: 창 안에서 위아래로 읽는 동안 follow·배너·바닥 보정을 움직이지 않는다.
+    if (anchorActiveRef.current) return;
     const isInitialBottomFocusPending =
       activeSessionKey !== null &&
       initialBottomFocusPendingSessionRef.current === activeSessionKey &&
@@ -849,8 +1127,7 @@ function ChatViewContent({
   useEffect(() => {
     if (!focusEventId || timelineItems.length === 0) return;
     if (focusedScrollRequestRef.current === focusEventRequestId) return;
-    const targetIndex = findFocusIndex(timelineItems, focusEventId);
-    if (targetIndex < 0) return; // 다음 treeVersion tick에서 재시도
+    if (focusIndex < 0) return;
     focusedScrollRequestRef.current = focusEventRequestId;
     // 검색 결과 이동은 사용자의 명시적 과거 탐색이다. history pagination 의도를
     // 만들지는 않지만, follow/초기 bottom 보정과는 경쟁하지 않게 먼저 해제한다.
@@ -861,11 +1138,11 @@ function ChatViewContent({
     isFollowingRef.current = false;
     setIsFollowing(false);
     virtuosoRef.current?.scrollToIndex({
-      index: targetIndex,
+      index: focusIndex,
       align: "center",
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cancelPendingRetention, focusEventId, focusEventRequestId, treeVersion, timelineItems]);
+  }, [cancelPendingRetention, focusEventId, focusEventRequestId, focusIndex, treeVersion, timelineItems]);
 
   // 포커스 요청이 Virtuoso 렌더 콜백보다 늦게 도착해도(행이 이미 렌더된 뒤) 고리를 붙인다.
   useEffect(() => {
@@ -891,34 +1168,100 @@ function ChatViewContent({
     }
   }, [bottomScrollLocation, clearOlderHistoryIntent, scrollToBottomWithBehavior]);
 
+  // 앵커 모드의 「최신으로」: 대화를 비우고 최신 첫 쪽부터 다시 받아 맨 아래에서 시작한다.
+  const jumpToLatest = useCallback(() => {
+    clearOlderHistoryIntent();
+    isFollowingRef.current = true;
+    setIsFollowing(true);
+    setShowNewMessage(false);
+    history.returnToLatest();
+    clearFocusHighlight();
+    generatedTextActionsRef.current?.focusInput?.();
+  }, [clearFocusHighlight, clearOlderHistoryIntent, history.returnToLatest]);
+
+  // 앵커 모드에서 보내기를 시작하면 먼저 최신으로 돌아간 뒤 보낸다.
+  const pendingSendInFlight = (pendingChatSends ?? []).some((pending) => pending.status === "sending");
+  useEffect(() => {
+    if (!anchorActive || !pendingSendInFlight) return;
+    jumpToLatest();
+  }, [anchorActive, jumpToLatest, pendingSendInFlight]);
+
   const renderHistoryHeader = useCallback(
     () => {
       const status = transcriptFallback ?? <ChatHistoryStatus
         loading={history.loading}
         blockedReason={history.blockedReason}
-        onRetry={requestOlderManually}
+        thawing={history.thawing}
+        archiveUnavailable={history.archiveUnavailable}
+        onRetry={history.archiveUnavailable ? history.retryFromStart : requestOlderManually}
       />;
       return presentation === "manuscript" ? <div data-slot="chat-manuscript-list-header" className="flow-root pt-6">{status}</div> : status;
     },
     [
       presentation,
       transcriptFallback,
+      history.archiveUnavailable,
       history.blockedReason,
       history.canLoadOlder,
       history.loading,
+      history.retryFromStart,
+      history.thawing,
       requestOlderManually,
     ],
   );
-  const VirtuosoHeader = useCallback(() => renderHistoryHeader(), [renderHistoryHeader]);
+  const renderHistoryHeaderRef = useRef(renderHistoryHeader);
+  renderHistoryHeaderRef.current = renderHistoryHeader;
+  const VirtuosoHeader = useMemo(() => () => renderHistoryHeaderRef.current(), []);
+  // 앵커 창 아래로 받는 동안의 로딩·실패는 목록 아래 끝에서 위쪽 받기와 같은 표면으로 알린다.
+  const renderHistoryFooter = useCallback(
+    () => {
+      const status = <ChatHistoryStatus
+        direction="newer"
+        loading={history.newerLoading}
+        blockedReason={history.newerBlockedReason}
+        onRetry={() => history.requestNewer("manual")}
+      />;
+      const occupied = history.newerLoading || history.newerBlockedReason !== null;
+      // 앵커 모드의 「최신으로」 단추가 목록 아래 끝에 떠 있어 상태 줄과 겹친다. 상태가
+      // 있는 동안만 아래를 비워, 상태 묶음과 단추 사이가 묶음 안 간격보다 넓게 떨어지게 한다.
+      return anchorActive && occupied ? <div className="pb-16">{status}</div> : status;
+    },
+    [anchorActive, history.newerBlockedReason, history.newerLoading, history.requestNewer],
+  );
+  const renderHistoryFooterRef = useRef(renderHistoryFooter);
+  renderHistoryFooterRef.current = renderHistoryFooter;
+  const VirtuosoFooter = useMemo(
+    () => () => {
+      const status = renderHistoryFooterRef.current();
+      return presentation === "manuscript"
+        ? <><ChatManuscriptFooter />{status}</>
+        : status;
+    },
+    [presentation],
+  );
   const virtuosoComponents = useMemo(
-    () => ({ Header: VirtuosoHeader, ...(presentation === "manuscript" ? { List: ChatManuscriptList, Footer: ChatManuscriptFooter } : {}) }),
-    [VirtuosoHeader, presentation],
+    () => ({
+      Header: VirtuosoHeader,
+      Footer: VirtuosoFooter,
+      ...(presentation === "manuscript" ? { List: ChatManuscriptList } : {}),
+    }),
+    [VirtuosoFooter, VirtuosoHeader, presentation],
+  );
+  // Footer의 아래 받기 상태는 data가 늘지 않는 동안에도 바뀐다. Virtuoso가 Footer를
+  // 다시 그리도록 그 상태를 context에 실어 보낸다(components 정체성은 그대로 둔다).
+  const virtuosoContext = useMemo(
+    () => ({
+      header: renderHistoryHeader,
+      newerLoading: history.newerLoading,
+      newerBlockedReason: history.newerBlockedReason,
+    }),
+    [renderHistoryHeader, history.newerBlockedReason, history.newerLoading],
   );
 
   if (!activeSessionKey) {
     return (
       <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
-        세션을 선택하세요
+        {t("ui.chat.selectSession")}
       </div>
     );
   }
@@ -927,6 +1270,7 @@ function ChatViewContent({
     <ChatUiControllerProvider sessionId={activeSessionKey} appendGeneratedText={appendGeneratedText}>
     <ChatUiOperationsBridge register={registerChatUiOperations} />
     <div
+      ref={chatRootRef}
       data-slot="chat-root"
       data-chat-font-size={chatFontSize}
       data-chat-first-item-index={firstItemIndex}
@@ -943,39 +1287,37 @@ function ChatViewContent({
           <div className={presentation === "manuscript" && transcriptFallbackLayout === "status" ? "-mx-1 flex-1 min-h-0" : "flex-1 min-h-0"}>{renderHistoryHeader()}</div>
         )
       ) : <>
-      {focusEventId !== null
-        && !history.loading
-        && findFocusIndex(timelineItems, focusEventId) < 0
-        && (
-          history.reachedTop
-          || focusHistoryCappedRequestId === focusEventRequestId
-        ) && (
-          <div role="alert" className="shrink-0 px-3 pb-2 text-center text-sm text-accent-red">
-            {history.reachedTop
-              ? "검색 결과 이벤트를 대화에서 찾을 수 없습니다."
-              : `최근 ${MAX_SEARCH_FOCUS_HISTORY_PAGES}페이지에서 검색 결과를 찾지 못했습니다. 이전 대화를 더 불러오면 이동할 수 있습니다.`}
-          </div>
-        )}
-      {timelineItems.length === 0 && (history.loading ? (
+      {listHeader}
+      {searchMiss !== null && searchMiss.sessionId === activeSessionKey && (
+        <SearchOriginalRecord
+          key={searchMiss.requestId}
+          sessionId={searchMiss.sessionId}
+          eventId={searchMiss.eventId}
+        />
+      )}
+      {timelineItems.length === 0 && (history.loading && history.blockedReason === null && !history.archiveUnavailable ? (
         // 보이는 행이 0개인 첫 로딩은 머리 자리 한 줄이 아니라 대화 목록 영역을 채우는 부품으로 기다린다.
         <div data-slot="chat-transcript-fill" className="flex min-h-0 flex-1 flex-col">
-          <FrameLoading label="대화를 불러오는 중" />
+          <FrameLoading label={t(history.thawing ? "ui.chat.archiveThawing" : "ui.chat.loading")} />
         </div>
       ) : (
-        <>
+        <div className={transcriptFallbackLayout === "fill" ? "flex min-h-0 flex-1 flex-col" : "contents"}>
           <ChatHistoryStatus
-            loading={false}
+            loading={history.loading}
             blockedReason={history.blockedReason}
-            onRetry={requestOlderManually}
+            thawing={history.thawing}
+            archiveUnavailable={history.archiveUnavailable}
+            onRetry={history.archiveUnavailable ? history.retryFromStart : requestOlderManually}
           />
           {history.blockedReason === null && (
             <div className="p-5 text-center text-muted-foreground text-sm">
-              대화를 기다리는 중
+              {chatStatus === "error" ? t("ui.chat.emptyAfterError") : t("ui.chat.waiting")}
             </div>
           )}
-        </>
+        </div>
       ))}
       {timelineItems.length > 0 && (
+        <ChatScrollAnchorContext.Provider value={holdRowPosition}>
         <Virtuoso
         key={activeSessionKey}
         ref={virtuosoRef}
@@ -987,12 +1329,15 @@ function ChatViewContent({
         atBottomThreshold={48}
         increaseViewportBy={{ top: 800, bottom: 400 }}
         components={virtuosoComponents}
+        context={virtuosoContext}
         // Follow 버튼 상태가 사용자 의도 정본이다. scalar "auto"는 Virtuoso 내부
         // at-bottom 판정이 false로 흔들리면 버튼이 켜져 있어도 따라가지 않으므로,
         // callback 형태로 명시적 follow 의도를 반환한다.
-        followOutput={isFollowing ? resolveVirtuosoFollowOutput : false}
+        followOutput={anchorActive ? false : (isFollowing && !noticeInputLines ? resolveVirtuosoFollowOutput : false)}
         atBottomStateChange={(atBottom) => {
           isAtBottomRef.current = atBottom;
+          // 앵커 모드에서는 바닥에 닿아도 자동 따라가기와 새 메시지 배너를 켜지 않는다.
+          if (anchorActiveRef.current) return;
           const isInitialBottomFocusPending =
             activeSessionKey !== null &&
             initialBottomFocusPendingSessionRef.current === activeSessionKey &&
@@ -1027,6 +1372,10 @@ function ChatViewContent({
             }
           }
         }}
+        endReached={() => {
+          // 앵커 창의 아래 끝: after로 받아 아래에 잇는다. 그 밖에서는 평소 동작 그대로.
+          if (anchorActiveRef.current) history.requestNewer("automatic");
+        }}
         totalListHeightChanged={handleTotalListHeightChanged}
         computeItemKey={(_index, item) => messageOrGroupKey(item)}
         itemContent={(index, item) => {
@@ -1038,9 +1387,15 @@ function ChatViewContent({
           const toolGroupKey = (item.type === "tool-group" || item.type === "activity-group") && activeSessionKey !== null
             ? toolGroupExpansionKey(activeSessionKey, item)
             : undefined;
-          const toolGroupExpanded = toolGroupKey !== undefined
+          const focusGroupExpanded = toolGroupKey !== undefined
+            && toolGroupKey === focusGroupKey
+            && activeFocusRequestId !== null
+            && !(collapsedFocusGroups.requestId === activeFocusRequestId
+              && collapsedFocusGroups.keys.has(toolGroupKey));
+          const toolGroupExpanded = (toolGroupKey !== undefined
             && expandedToolGroups.sessionId === activeSessionKey
-            && expandedToolGroups.keys.has(toolGroupKey);
+            && expandedToolGroups.keys.has(toolGroupKey))
+            || focusGroupExpanded;
           return (
             <div
               data-chat-item-key={messageOrGroupKey(item)}
@@ -1060,9 +1415,13 @@ function ChatViewContent({
                 sessionId={activeSessionKey ?? undefined}
                 toolGroupKey={toolGroupKey}
                 toolGroupExpanded={toolGroupKey === undefined ? undefined : toolGroupExpanded}
+                toolFocusEventId={activeFocusEventId ?? undefined}
+                toolFocusRequestId={activeFocusRequestId ?? undefined}
                 onToolGroupExpandedChange={handleToolGroupExpansionChange}
                 onRetryPending={handlePendingRetry}
                 onRestorePending={handlePendingRestore}
+                onDismissPending={handlePendingDismiss}
+                onDismissDelivery={handleDismissDelivery}
                 deliveryFailures={deliveryFailures}
                 onRetryDelivery={handleRetryDelivery}
                 onRestoreDelivery={handleRestoreDelivery}
@@ -1083,20 +1442,41 @@ function ChatViewContent({
         }}
           className={presentation === "manuscript" ? "-mx-1 flex-1 min-h-0 overflow-x-hidden overscroll-none [mask-image:linear-gradient(to_bottom,transparent,black_calc(var(--spacing)*6))] [mask-repeat:no-repeat]" : "flex-1 min-h-0 overflow-x-hidden py-2 overscroll-none"}
         />
+        </ChatScrollAnchorContext.Provider>
       )}
       </>}
 
-      {transcriptFallback == null && (presentation === "default" || (showNewMessage && !isFollowing)) && (
+      {transcriptFallback == null && (anchorActive || presentation === "default" || (showNewMessage && !isFollowing)) && (
         <div className="relative">
           {/* 배너와 단추를 맨 아래 한 줄에 겹쳐 놓는다. 흐름 높이가 없어 목록이 그만큼 넓고,
               묶음의 빈 영역은 pointer-events-none이라 목록의 클릭·선택·휠을 막지 않는다.
               가운데 칸의 배너와 오른쪽 칸의 단추는 items-center로 세로 중심을 맞춘다. */}
           <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-[var(--panel-inset)] pb-[var(--panel-inset)]">
-            {showNewMessage && !isFollowing && (
+            {anchorActive ? (
               presentation === "manuscript" ? (
                 <DashboardIconCap
                   appearance="bare"
-                  label="새 메시지로 이동"
+                  data-slot="chat-jump-latest"
+                  label={t("ui.chat.jumpToLatest")}
+                  onClick={jumpToLatest}
+                  className="pointer-events-auto col-start-2 text-muted-foreground v3-pas-floating-cap"
+                >
+                  <ArrowDown className="size-5" strokeWidth={1.4} absoluteStrokeWidth aria-hidden="true" />
+                </DashboardIconCap>
+              ) : (
+                <button
+                  data-slot="chat-jump-latest"
+                  onClick={jumpToLatest}
+                  className={FLOATING_PILL_CLASS}
+                >
+                  {"\u2193"} {t("ui.chat.jumpToLatest")}
+                </button>
+              )
+            ) : showNewMessage && !isFollowing && (
+              presentation === "manuscript" ? (
+                <DashboardIconCap
+                  appearance="bare"
+                  label={t("ui.chat.jumpToNewMessages")}
                   onClick={scrollToBottom}
                   className="pointer-events-auto col-start-2 text-muted-foreground v3-pas-floating-cap"
                 >
@@ -1105,18 +1485,18 @@ function ChatViewContent({
               ) : (
                 <button
                   onClick={scrollToBottom}
-                  className="pointer-events-auto col-start-2 justify-self-center rounded-full border border-glass-border glass glass-shadow-xs px-3 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                  className={FLOATING_PILL_CLASS}
                 >
-                  {"\u2193"} 새 메시지
+                  {"\u2193"} {t("ui.chat.newMessages")}
                 </button>
               )
             )}
-            {presentation === "default" && (
+            {presentation === "default" && !anchorActive && (
               <DashboardIconCap
                 size="small"
                 data-slot="chat-follow-toggle"
-                label="자동 스크롤"
-                tooltip={isFollowing ? "자동 스크롤 켜짐" : "자동 스크롤 꺼짐"}
+                label={t("ui.chat.autoScroll")}
+                tooltip={isFollowing ? t("ui.chat.autoScrollOn") : t("ui.chat.autoScrollOff")}
                 aria-pressed={isFollowing}
                 onClick={toggleFollow}
                 className="pointer-events-auto col-start-3 justify-self-end"

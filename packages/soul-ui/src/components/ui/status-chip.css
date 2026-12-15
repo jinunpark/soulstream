@@ -1,0 +1,21 @@
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) [data-slot="status-chip"] {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--v3-space-1);
+  padding: calc(var(--v3-space-1) / 2) var(--v3-space-2);
+  border-radius: var(--radius-pill);
+  font: var(--v3-type-badge) var(--v3-font-family);
+  color: var(--v3-text-secondary);
+  background: var(--muted);
+}
+.v3-status-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.v3-status-dot { width: var(--v3-space-1); height: var(--v3-space-1); flex: none; border-radius: 50%; background: currentColor; }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) [data-slot="status-chip"]:is(.v3-status-chip--running, .v3-status-chip--in_progress) { color: var(--success-foreground); background: color-mix(in srgb, var(--success) 12%, transparent); }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) [data-slot="status-chip"]:is(.v3-status-chip--offline, .v3-status-chip--review, .v3-status-chip--question) { color: var(--warning-foreground); background: color-mix(in srgb, var(--warning) 12%, transparent); }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) [data-slot="status-chip"]:is(.v3-status-chip--blocked, .v3-status-chip--error, .v3-status-chip--failed, .v3-status-chip--interrupted) { color: var(--destructive-foreground); background: color-mix(in srgb, var(--destructive) 10%, transparent); }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) [data-slot="status-chip"]:is(.v3-status-chip--done, .v3-status-chip--completed) { color: var(--info-foreground); background: color-mix(in srgb, var(--info) 12%, transparent); }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) button[data-slot="status-chip"] { border: 0; cursor: pointer; }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) button[data-slot="status-chip"]:focus-visible { outline: 2px solid var(--ring); outline-offset: var(--v3-space-1); }
+:is(.v3-shell, :where(.pas-rt-dialog .v3-card-check-item-verdict)) button[data-slot="status-chip"][aria-expanded="true"] { box-shadow: inset 0 0 0 1px currentColor; }

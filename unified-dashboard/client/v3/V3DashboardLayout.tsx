@@ -1,26 +1,31 @@
+import { FolderSessionHistory } from "./FolderSessionHistory";
+import { FolderCardSection } from "./FolderCardSection";
+import { useTranslation } from "react-i18next";
 import {flushSync} from "react-dom";
-import {useQueryClient} from "@tanstack/react-query";
+import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {useCardStore} from "@seosoyoung/soul-ui/cards/card-store";
 import { registerConnectionRecovery } from "@seosoyoung/soul-ui/lib/orchestrator-connection";
 import { SessionMenuProvider } from "./SessionMenuProvider";
-import { CardWorkspace } from "./CardWorkspace";
+import { DashboardCardDesk } from "./DashboardCardDesk";
 import type { CardSessionSelection } from "./CardSessionHistory";
 import { useCardNavigation } from "./card-navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { AskQuestionBanner, DragHandle, FrameLoading, FrameNotice, LiquidGlassCanvas, LiquidGlassProvider, WallpaperLayer, fetchFolderSnapshot, initTheme, useAuth, useDashboardStore, useInitialCatalogLoad, useNotification, useReadPositionSync, useSessionProvider, useAgentPortraitSync, useGlassSurface, useUserPreferencesSync, type CatalogFolder, type InternalLinkTarget, type SessionSummary } from "@seosoyoung/soul-ui";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useShallow } from "zustand/react/shallow";
+import type { CatalogState } from "@shared/types";
+import { AskQuestionBanner, DragHandle, FrameLoading, FrameNotice, LiquidGlassCanvas, LiquidGlassProvider, WallpaperLayer, fetchFolderSnapshot, initTheme, useAuth, useBrowserNoticeOpener, useDashboardStore, useInitialCatalogLoad, useNotification, useReadPositionSync, useSessionProvider, useAgentPortraitSync, useGlassSurface, useUiEventEntryMarker, useUiEventTracker, useUserPreferencesSync, type CatalogFolder, type InternalLinkTarget, type SessionSummary } from "@seosoyoung/soul-ui";
 import { V3ErrorNotice } from "./V3ErrorNotice";
 import { createPageApiClient } from "@seosoyoung/soul-ui/page";
 import { V3_CARD_GAP_PX, V3_CONTENT_MAX_WIDTH_PX, V3_OUTER_INSET_PX, V3_PANEL_GAP_PX } from "./v3-layout-metrics";
 import { V3_MAIN_COLUMNS_OUTER_MARGIN_PX } from "./v3-main-columns";
 import { useNodes } from "../hooks/useNodes";
-import { ConfigModal } from "../components/ConfigModal";
 import { V3SearchModal } from "./V3SearchModal";
+import { SearchBandProvider, type SearchBandActions } from "./search/SearchBand";
+import { useSearchExplorationLifecycle } from "./search/use-search-exploration-lifecycle";
+import { useSearchSessionStore } from "../lib/search-session-store";
 import { orchestratorSessionProvider } from "../providers";
 import { CardHome } from "./CardHome";
-import { DailyPlannerView } from "./PlannerViews";
 import { MobilePlannerTabs, useMobilePlannerMode } from "./MobilePlannerTabs";
 import { MobileProjectList } from "./MobileProjectList";
-import { RitualModal } from "./RitualModal";
 import { FolderWorkspace } from "./FolderWorkspace";
 import { FolderDetailPane } from "./FolderDetailPane";
 import { FolderWorkspaceSections } from "./FolderWorkspaceSections";
@@ -36,12 +41,11 @@ import { V3Toast } from "./V3Toast";
 import { useV3PlannerActions } from "./use-v3-planner-actions";
 import { useV3Notifications } from "./use-v3-notifications";
 import { reduceMobilePlannerEscape, resolveSessionIntentTabPress, revealAttentionDetail, selectMobilePlannerTab, shouldApplyRememberedChatTab, type MobilePlannerState, type MobilePlannerTab } from "./mobile-planner-state";
-import { BrowserPlannerMutationPort } from "./planner-browser-port";
 import { useFolderStarChanges } from "./folder-star-store";
-import { createPlannerDataDependencies, starredFolderPage, type PlannerFolder } from "./planner-data";
+import { createPlannerDataDependencies, isPlannerFolder, starredFolderPage, type PlannerFolder } from "./planner-data";
 import { fetchPageSessionDefaults, type PageSessionDefaults } from "./folder-workspace-page-api";
-import { activateRunSession, resolveRunSessions } from "./folder-workspace-run-model";
-import { buildMobileFolderOptions, errorText, recentDates } from "./v3-dashboard-utils";
+import { activateRunSession, buildRunTree, resolveRunSessions } from "./folder-workspace-run-model";
+import { buildMobileFolderOptions, errorText } from "./v3-dashboard-utils";
 import { usePlannerCollections } from "./use-v3-planner-reads";
 import { useProjectFolderController } from "./use-project-folder-controller";
 import { invalidateV3, useV3PageInvalidationKey, useV3PlannerInvalidationKeys } from "./v3-live-invalidation-plane";
@@ -51,11 +55,11 @@ import { useV3LiveDataPlane } from "./use-v3-live-data-plane";
 import { useV3DashboardMutations } from "./use-v3-dashboard-mutations";
 import { useV3MutationProjection } from "./use-v3-mutation-projection";
 import { useV3SessionPanelController } from "./use-v3-session-panel-controller";
+import { takeCardBoardSessionOpen, useCardBoardNoticeOpen, useNoticeTargetFocus } from "./notification-open";
 import { useV3MainColumns } from "./use-v3-main-columns";
 import { useSessionNodeConnectivity } from "./use-session-node-connectivity";
 import { useProjectNavigationMutations } from "./use-project-navigation-mutations";
-import { useFolderSessions } from "./use-folder-sessions";
-import { useTodayDate } from "./use-today-date";
+import { loadMemberSessions, useFolderSessions } from "./use-folder-sessions";
 import { InternalLinkViewers } from "./InternalLinkViewers";
 import {
   useDashboardInternalLinks,
@@ -68,52 +72,65 @@ import {
   type DashboardLinkIntent,
 } from "./dashboard-link-intent";
 import "./v3-dashboard-styles";
+const ConfigModal = lazy(() => import("../components/ConfigModal").then((module) => ({ default: module.ConfigModal })));
+/** 화면이 읽는 카탈로그 필드만 구독한다. */
+export function useDashboardCatalog(): CatalogState | null {
+  return useDashboardStore(useShallow(({ catalog }) => catalog
+    && { folders: catalog.folders, sessions: catalog.sessions, sessionList: catalog.sessionList }));
+}
 export function V3DashboardLayout() {
   return <LiquidGlassProvider renderDefaultCanvas={false}><V3DashboardContent /></LiquidGlassProvider>;
 }
 function V3DashboardContent() {
+  const { t } = useTranslation();
   const cardNavigation = useCardNavigation();
   const queryClient = useQueryClient();
-  const today = useTodayDate();
-  const dates = useMemo(() => recentDates(today), [today]);
   const api = useMemo(() => createPageApiClient(), []);
   const dataDependencies = useMemo(() => createPlannerDataDependencies(), []);
-  const mutationPort = useMemo(() => new BrowserPlannerMutationPort(api), [api]);
-  const [selectedDate, setSelectedDate] = useState(today);
-  const [showRecord,setShowRecord]=useState(false);
-  const selectedDateFollowsToday = useRef(true);
-  const projectSelection = useProjectFolderController();
+  const { user, refreshAuthStatus, isLoading: authLoading, isAuthenticated } = useAuth();
+  const showPlanner = user?.isAdmin === true;
+  const projectSelection = useProjectFolderController(showPlanner);
   const { resolution, selectedFolderId, selectedProject, clearProject } = projectSelection;
   const workspaceOpen = selectedFolderId !== null;
   const selectedProjectId = selectedProject?.id ?? null;
   const plannerInvalidationKeys = useV3PlannerInvalidationKeys();
   const projectContextInvalidationKey = useV3PageInvalidationKey([selectedProjectId]) + plannerInvalidationKeys.pageDetail;
   const [childFolderDialog, setChildFolderDialog] = useState<ProjectDialogTarget | null>(null);
+  const [folderSettingsSaved, setFolderSettingsSaved] = useState(0);
   const [childArchiveTarget, setChildArchiveTarget] = useState<CatalogFolder | null>(null);
-  const [ritualOpen, setRitualOpen] = useState(false);
   const [acknowledgedReviewIds, setAcknowledgedReviewIds] = useState<ReadonlySet<string>>(() => new Set());
   const [configOpen, setConfigOpen] = useState(false);
+  const configRequested = useRef(false);
+  configRequested.current ||= configOpen;
   const [searchOpen, setSearchOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobilePlannerTab>("today");
   const [selectedFolderSnapshot, setSelectedFolderSnapshot] = useState<PlannerFolder | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
-  const closeCardWorkspace = useCallback(() => {
-    cardNavigation.close();
-    setChatOpen(false);
-    setMobileTab(selectedFolderId ? "projects" : "today");
-  }, [cardNavigation.close, selectedFolderId]);
+  const [focusExpandedChat, setFocusExpandedChat] = useState(false);
+  useEffect(() => {
+    if (!focusExpandedChat || cardNavigation.cardId) return;
+    const focusInput = () => {
+      const input = document.querySelector<HTMLTextAreaElement>(".v3-workspace .v3-chat-pane textarea:not(:disabled)");
+      if (!input) return false;
+      input.focus({ preventScroll: true });
+      if (document.activeElement !== input) return false;
+      setFocusExpandedChat(false);
+      return true;
+    };
+    if (focusInput()) return;
+    const observer = new MutationObserver(() => { if (focusInput()) observer.disconnect(); });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    return () => observer.disconnect();
+  }, [focusExpandedChat, cardNavigation.cardId]);
   const [markdownDocumentsRevision, setMarkdownDocumentsRevision] = useState(0);
   const [detailChatVisible, setDetailChatVisible] = useState(false);
   const [sessionDefaults, setSessionDefaults] = useState<PageSessionDefaults | null>(null);
   const { navigationWidth, sessionPanelWidth, resizeNavigation, resizeSessionPanel } = useV3MainColumns();
   const plannerSurfaceRef = useRef<HTMLDivElement>(null);
   const plannerScrollRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const plannerWebglActive = useGlassSurface(plannerSurfaceRef, { enabled: true });
   useEffect(() => { initTheme(); }, []);
-  useEffect(() => {
-    if (selectedDateFollowsToday.current) setSelectedDate(today);
-  }, [today]);
-  const { user, refreshAuthStatus, isLoading: authLoading, isAuthenticated } = useAuth();
   const handleStreamConnectionError = useCallback(() => {
     void refreshAuthStatus().catch(() => undefined);
   }, [refreshAuthStatus]);
@@ -125,13 +142,56 @@ function V3DashboardContent() {
   const catalogLoadError = catalogLoadState.status === "authentication"
     || catalogLoadState.status === "forbidden"
     || catalogLoadState.status === "error"
-    ? "목록 불러오기 실패"
+    ? t("sessions.listLoadFailed")
     : null;
   useReadPositionSync();
   useNotification(true);
   useNodes(handleStreamConnectionError);
   const mobileMode = useMobilePlannerMode();
-  const catalog = useDashboardStore((state) => state.catalog);
+  const focusMain = useCallback((trigger?: HTMLElement | null) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const main = mainRef.current;
+      const target = trigger?.offsetWidth ? trigger : main?.offsetWidth ? main :
+        document.querySelector<HTMLElement>(".v3-mobile-tab.is-active");
+      target?.focus({ preventScroll: true });
+    }));
+  }, []);
+  const noticeOpen = useCardBoardNoticeOpen({
+    mobileMode,
+    mobileTab,
+    setMobileTab,
+    setChatOpen,
+    clearFolder: clearProject,
+    restoreFolder: () => { if (selectedFolder) void selectFolder(selectedFolder, selectedFolderEntry ?? undefined); },
+    focusMain,
+    openSession: (session): Promise<boolean> => sessionPanel.openSession(session),
+  });
+  useBrowserNoticeOpener(noticeOpen.openNotice);
+  useEffect(() => {
+    if (authLoading || !isAuthenticated) return;
+    const sessionId = takeCardBoardSessionOpen();
+    if (sessionId) void noticeOpen.openNotice({ sessionId });
+  }, [authLoading, isAuthenticated, noticeOpen.openNotice]);
+  const resolveNoticeFocus = useCallback((): HTMLElement | null => {
+    const workspace = document.querySelector<HTMLElement>('[data-testid="v3-card-workspace"]');
+    if (workspace) {
+      if (!mobileMode || mobileTab !== "chat") return null;
+      return workspace.querySelector<HTMLElement>('[data-testid="v3-card-session-chat"] textarea:not(:disabled)')
+        ?? workspace.querySelector<HTMLElement>('[data-testid="v3-card-session-chat"] button');
+    }
+    const chat = document.querySelector<HTMLElement>('.v3-workspace .v3-chat-pane');
+    if (!chat) return null;
+    return chat.querySelector<HTMLElement>("textarea:not(:disabled)") ?? chat.querySelector<HTMLElement>("button");
+  }, [mobileMode, mobileTab]);
+  useNoticeTargetFocus(noticeOpen.focusSequence, resolveNoticeFocus);
+  const closeCardWorkspace = useCallback(() => {
+    const fromNotice = noticeOpen.takeNoticeClose(cardNavigation.cardId, cardNavigation.initialSessionId);
+    cardNavigation.close();
+    setChatOpen(false);
+    setMobileTab(noticeOpen.consumeReturnTab(selectedFolderId ? "projects" : "today"));
+    if (fromNotice) focusMain();
+  }, [cardNavigation.cardId, cardNavigation.close, cardNavigation.initialSessionId, focusMain, noticeOpen.consumeReturnTab, noticeOpen.takeNoticeClose, selectedFolderId]);
+  const catalog = useDashboardCatalog();
   const catalogSessions = catalog?.sessionList ?? [];
   useEffect(() => {
     setAcknowledgedReviewIds((current) => {
@@ -154,10 +214,7 @@ function V3DashboardContent() {
   const { nodes, nodeConnectivity } = useSessionNodeConnectivity();
   const folderStarChanges = useFolderStarChanges();
   const {
-    daily,
-    todayFolderIds,
-    setFolderTodayPresence,
-    addFolderToToday,
+    todayData,
     project,
     projects,
     starredFolders,
@@ -169,18 +226,12 @@ function V3DashboardContent() {
     loadMoreStarredFolders,
     reorderStarredFolders,
     loadMoreSubfolders,
-    patchFolder: patchLoadedFolder,
-    removeSessions: removeLoadedSessions,
-    moveSession: moveLoadedSession,
-    moveFolderParent: moveLoadedFolderParent,
-    refreshDaily,
     refreshFolder,
     waitForReads,
   } = usePlannerCollections({
+    enabled: showPlanner,
     api,
     dependencies: dataDependencies,
-    selectedDate,
-    today,
     selectedProject,
     selectedFolderId,
     folderStarChanges,
@@ -198,17 +249,22 @@ function V3DashboardContent() {
   }), [cardNavigation.cardId, queryClient, waitForReads]);
 
   const folderAggregate = project.data?.folder.id === selectedFolderId ? project.data : null;
+  const memberPage = useQuery({
+    queryKey: ["member-folder-sessions", user?.email, selectedFolderId],
+    enabled: !showPlanner && !!selectedFolderId && !!user,
+    queryFn: () => loadMemberSessions(dataDependencies, selectedFolderId!),
+    gcTime: 0,
+  });
   const folderSessions = useFolderSessions({
+    member: !showPlanner,
     dependencies: dataDependencies,
     folderId: selectedFolderId,
-    initial: folderAggregate?.sessions ?? null,
+    initial: (showPlanner ? folderAggregate?.sessions : memberPage.data) ?? null,
     notify,
   });
   const currentFolderEntries = useMemo(
-    () => [
-      ...(daily.data?.folders ?? []),
-    ],
-    [daily.data?.folders],
+    () => starredFolders.filter(isPlannerFolder),
+    [starredFolders],
   );
   const selectedFolder = catalog?.folders.find((folder) => folder.id === selectedFolderId) ?? null;
   const childFolders = useMemo(() => (catalog?.folders ?? []).filter(
@@ -243,7 +299,7 @@ function V3DashboardContent() {
       const known = catalog?.folders.find((folder) => folder.id === task.folderId);
       const snapshot = known ? null : await fetchFolderSnapshot(task.folderId);
       const folder = known ?? (snapshot ? { ...snapshot.folder, sortOrder: 0 } : null);
-      if (!folder) throw new Error("세션의 폴더를 찾을 수 없습니다");
+      if (!folder) throw new Error(t("sessions.sessionFolderMissing"));
       await selectFolder(folder, task, true);
     },
     onClearFolder: clearProject,
@@ -251,7 +307,10 @@ function V3DashboardContent() {
     notify,
     openCard: cardNavigation.open,
     clearCard: cardNavigation.close,
+    onStandaloneSessionOpened: (session) => noticeOpen.markSession(session, panelRow(session)),
   });
+  const panelRow = (session: SessionSummary) =>
+    sessionPanel.panelRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(session.agentSessionId)}"] .v3-run-open`) ?? null;
   const dashboardLinkOpeners = useMemo(() => ({
     session: (target: InternalLinkTarget) => {
       if (target.kind !== "session") return false;
@@ -273,13 +332,36 @@ function V3DashboardContent() {
       if (target.kind !== "page") return false;
       const folder = catalog?.folders.find((candidate) => candidate.projectPageId === target.pageId);
       if (!folder) {
-        notify("페이지와 연결된 폴더를 찾을 수 없습니다.");
+        notify(t("sessions.pageFolderMissing"));
         return false;
       }
       return selectFolder(folder).then(() => true);
     },
-  }), [cardNavigation.open, catalog?.folders, notify, selectFolder, sessionPanel.openSessionById]);
+  }), [t, cardNavigation.open, catalog?.folders, notify, selectFolder, sessionPanel.openSessionById]);
   useRegisterDashboardLinkOpeners(dashboardLinkOpeners);
+
+  useSearchExplorationLifecycle(activeSessionKey);
+  const trackUiEvent = useUiEventTracker();
+  const markEntry = useUiEventEntryMarker();
+  const openSearchList = useCallback(() => setSearchOpen(true), []);
+  const searchBandActions = useMemo<SearchBandActions>(() => ({
+    openSessionById: async (...args) => {
+      const opened = await sessionPanel.openSessionById(...args);
+      if (opened && mobileMode) setMobileTab("chat");
+      return opened;
+    },
+    openSearchList,
+    trackUiEvent,
+    markEntry,
+  }), [markEntry, mobileMode, openSearchList, sessionPanel.openSessionById, trackUiEvent]);
+  const handleSearchOpenChange = useCallback((open: boolean) => {
+    setSearchOpen(open);
+    if (open) return;
+    window.setTimeout(() => {
+      if (useSearchSessionStore.getState().exploration === null) return;
+      document.querySelector<HTMLElement>("[data-search-band-list]")?.focus();
+    }, 0);
+  }, []);
 
   const attemptedDashboardIntent = useRef<string | null>(null);
   // `?session=` 지정을 아직 읽는 중인가. 지정이 끝나기 전(인증 대기 포함)에 누른
@@ -322,7 +404,7 @@ function V3DashboardContent() {
         attemptedDashboardIntent.current = identity;
         sessionIntentPending.current = false;
         chatTabPressedWhilePending.current = false;
-        notify("세션 링크 형식이 잘못되었습니다. URL을 확인한 뒤 다시 시도하세요.");
+        notify(t("sessions.invalidSessionLink"));
         return;
       }
       if (sessionIntent.eventId !== undefined) {
@@ -331,7 +413,7 @@ function V3DashboardContent() {
           attemptedDashboardIntent.current = identity;
           sessionIntentPending.current = false;
           chatTabPressedWhilePending.current = false;
-          notify("세션 링크의 이벤트 ID가 잘못되었습니다. URL을 확인한 뒤 다시 시도하세요.");
+          notify(t("sessions.invalidSessionEvent"));
           return;
         }
       }
@@ -379,26 +461,24 @@ function V3DashboardContent() {
         }
       },
     );
-  }, [authLoading, catalogLoadState.status, isAuthenticated, notify, openDashboardLink]);
+  }, [t, authLoading, catalogLoadState.status, isAuthenticated, notify, openDashboardLink]);
   const clearSessionPanelFocus = sessionPanel.clearFocusRequest;
   const removeRunHistorySessions = folderSessions.removeSessions;
   const moveRunHistorySession = folderSessions.moveSession;
   const { patchPlannerFolder, removeSessionsFromPlanner, moveSessionInPlanner, moveFolderParentInPlanner } = useV3MutationProjection({
-    patchLoadedFolder, removeLoadedSessions, moveLoadedSession, moveLoadedFolderParent, removeRunHistorySessions, moveRunHistorySession, setSelectedFolderSnapshot,
+    removeRunHistorySessions, moveRunHistorySession, setSelectedFolderSnapshot,
   });
   const plannerActions = useV3PlannerActions({
     api,
     folders: catalog?.folders ?? [],
     notify,
     notifyWriteFailure,
-    todayFolderIds,
-    setFolderTodayPresence,
-    addFolderToToday,
     patchFolder: patchPlannerFolder,
     removeSessionsFromPlanner,
     moveSessionInPlanner,
     moveFolderParentInPlanner,
     refreshFolder,
+    hideSessions: folderSessions.hideSessions,
   });
   const folderParentMove = useFolderParentMoveController({
     api,
@@ -415,13 +495,21 @@ function V3DashboardContent() {
     patchProjectTitle: projectSelection.patchProjectTitle,
     clearProject,
   });
+  const memberSessionIds = useMemo(() => {
+    if (showPlanner || !selectedFolderId) return [];
+    const rows = folderSessions.state?.folderId === selectedFolderId ? folderSessions.state.items : [];
+    return [...new Set([...catalogSessions, ...rows]
+      .filter(session => (catalog?.sessions[session.agentSessionId]?.folderId ?? session.folderId) === selectedFolderId)
+      .map(session => session.agentSessionId))];
+  }, [showPlanner, selectedFolderId, catalogSessions, catalog?.sessions, folderSessions.state]);
   const plannerSessionIds = useMemo(
     () => [...new Set([
+      ...memberSessionIds,
       ...currentFolderEntries.flatMap((task) => task.sessionIds),
-      ...(daily.data?.reviewSessionIds ?? []),
+      ...(todayData.data?.reviewSessionIds ?? []),
       ...(folderSessions.state?.items.map((session) => session.agentSessionId) ?? []),
     ])].sort(),
-    [currentFolderEntries, daily.data?.reviewSessionIds, folderSessions.state?.items],
+    [memberSessionIds, currentFolderEntries, todayData.data?.reviewSessionIds, folderSessions.state?.items],
   );
   const {
     sessions: targetedRunSessions,
@@ -466,10 +554,10 @@ function V3DashboardContent() {
     void fetchPageSessionDefaults(selectedProjectId).then((defaults) => {
       if (active) setSessionDefaults(defaults);
     }).catch((error: unknown) => {
-      if (active) notify(`실행 기본값 조회 실패 · ${errorText(error)}`);
+      if (active) notify(t("sessions.runDefaultsError", { detail: errorText(error) }));
     });
     return () => { active = false; };
-  }, [notify, selectedProjectId]);
+  }, [t, notify, selectedProjectId]);
   const activeSession = catalogSessions.find((session) => session.agentSessionId === activeSessionKey)
     ?? sessions.find((session) => session.agentSessionId === activeSessionKey)
     ?? (activeSessionSummary?.agentSessionId === activeSessionKey ? activeSessionSummary : undefined);
@@ -497,12 +585,9 @@ function V3DashboardContent() {
       }
     }
     if (next.activeTab === "today") {
-      setShowRecord(false);
       clearProject();
-      selectedDateFollowsToday.current = true;
-      setSelectedDate(today);
     }
-  }, [activeSessionKey, catalog?.folders, clearProject, selectFolder, selectedFolderId, sessions, setActiveSession, setActiveSessionSummary, setActiveTab, today]);
+  }, [activeSessionKey, catalog?.folders, clearProject, selectFolder, selectedFolderId, sessions, setActiveSession, setActiveSessionSummary, setActiveTab]);
   const switchMobileTab = useCallback((target: MobilePlannerTab) => {
     cardNavigation.close();
     const press = resolveSessionIntentTabPress(target, sessionIntentPending.current);
@@ -522,10 +607,7 @@ function V3DashboardContent() {
     setMobileTab("today");
     setChatOpen(false);
     clearProject();
-    selectedDateFollowsToday.current = true;
-    setSelectedDate(today);
-    setShowRecord(false);
-  }, [cardNavigation.close, clearProject, today]);
+  }, [cardNavigation.close, clearProject]);
   const closeWorkspace = useCallback(() => {
     setMobileTab("today");
     setChatOpen(false);
@@ -556,27 +638,15 @@ function V3DashboardContent() {
       }
       else if (workspaceOpen) closeWorkspace();
       else if (selectedProjectId) clearProject();
-      else if (selectedDate !== today) {
-        selectedDateFollowsToday.current = true;
-        setSelectedDate(today);
-      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeSessionKey, applyMobileState, cardNavigation.cardId, closeCardWorkspace, chatOpen, childFolderDialog, clearProject, closeWorkspace, mobileMode, mobileTab, selectedDate, selectedFolderId, selectedProjectId, today, workspaceOpen]);
-  const openFolder = (task: PlannerFolder) => {
-    clearSessionPanelFocus();
-    setActiveSessionSummary(null);
-    setActiveSession(null);
-    void selectFolder(catalog?.folders.find((folder) => folder.id === task.folderId) ?? null, task);
-    setChatOpen(false);
-    if (mobileMode) setMobileTab("task");
-  };
+  }, [activeSessionKey, applyMobileState, cardNavigation.cardId, closeCardWorkspace, chatOpen, childFolderDialog, clearProject, closeWorkspace, mobileMode, mobileTab, selectedFolderId, selectedProjectId, workspaceOpen]);
   const openStarredFolder = async (page: typeof starredFolders[number]) => {
     const targetPage = starredFolderPage(page);
     const folder = catalog?.folders.find((candidate) => candidate.projectPageId === targetPage.id) ?? null;
     if (!folder) {
-      notify("별표 폴더를 찾을 수 없습니다.");
+      notify(t("sessions.starredFolderMissing"));
       return;
     }
     await selectFolder(folder, "page" in page ? page : undefined);
@@ -588,26 +658,20 @@ function V3DashboardContent() {
     if (selection?.source !== 'automatic' && mobileMode && (selectedFolderId || cardNavigation.cardId)) setMobileTab("chat");
   }, [cardNavigation.cardId, clearSessionPanelFocus, mobileMode, selectedFolderId, setActiveSession, setActiveSessionSummary, setActiveTab]);
   const {
-    saveMemo,
     saveDescription,
     acknowledgeReview,
     applyFolderBlocks,
-    applyRitualAction,
   } = useV3DashboardMutations({
     api,
-    mutationPort,
-    daily,
     selectedFolderEntry,
     selectedPageId: selectedProjectId,
     setAcknowledgedReviewIds,
     notify,
     notifyWriteFailure,
     patchPlannerFolder,
-    addFolderToToday,
-    refreshDaily,
     refreshFolder,
   });
-  const { sessions: panelSessions, reviewSessions } = sessionPanel;
+  const { sessions: panelSessions } = sessionPanel;
   const shellStyle = {
     "--v3-card-gap": `${V3_CARD_GAP_PX}px`,
     "--v3-panel-gap": `${V3_PANEL_GAP_PX}px`,
@@ -627,11 +691,12 @@ function V3DashboardContent() {
     [folderSessions.state?.items, selectedFolderEntry],
   );
   const parentFolder = catalog?.folders.find((folder) => folder.id === selectedFolder?.parentFolderId) ?? null;
-  const projectTitle = parentFolder?.name ?? "미분류";
+  const projectTitle = parentFolder?.name ?? t("sessions.uncategorized");
   const projectFolderId = selectedFolderId;
   const folderSections = selectedFolder ? <FolderWorkspaceSections
     folder={selectedFolder}
     parentFolder={parentFolder}
+    folders={catalog?.folders ?? []}
     children={(folderAggregate?.subfolders ?? childFolders)
       .map((child) => catalog?.folders.find((current) => current.id === child.id) ?? child)
       .filter((child) => !child.archived)}
@@ -641,10 +706,11 @@ function V3DashboardContent() {
     knownPages={projects}
     sessions={sessions}
     nodeConnectivity={nodeConnectivity}
-    todayFolderIds={todayFolderIds}
     invalidationKey={projectContextInvalidationKey}
+    contextSavedKey={folderSettingsSaved}
     onOpenFolder={(folder) => { void selectFolder(folder); }}
     onCreateSubfolder={() => setChildFolderDialog({ mode: "create", parentFolderId: selectedFolder.id, parentName: selectedFolder.name })}
+    onOpenSettings={() => setChildFolderDialog({ mode: "edit", folder: selectedFolder })}
     onRenameChild={(folder) => setChildFolderDialog({ mode: "edit", folder })}
     onArchiveChild={(folder) => {
       void (async () => {
@@ -652,27 +718,39 @@ function V3DashboardContent() {
         try {
           hasContents = await projectNavigationMutations.projectHasContents(folder.id);
         } catch (error) {
-          notifyWriteFailure("폴더 내용 확인", error);
+          notifyWriteFailure(t("sessions.checkFolderContents"), error);
           return;
         }
         if (hasContents) setChildArchiveTarget(folder);
-        else void projectNavigationMutations.onDeleteProject(folder).catch((error) => notifyWriteFailure("폴더 보관", error));
+        else void projectNavigationMutations.onDeleteProject(folder).catch((error) => notifyWriteFailure(t("sessions.archiveFolder"), error));
       })();
     }}
     onCompleteFolder={plannerActions.completeFolder}
-    onToggleFolderToday={plannerActions.toggleFolderToday}
     onMoveFolderToParent={folderParentMove.openFolder}
     onBlocksChanged={applyFolderBlocks}
   /> : null;
-  const toggleSelectedToday = () => workspaceFolderEntry
-    ? plannerActions.toggleFolderToday(workspaceFolderEntry)
-    : Promise.reject(new Error("연결된 폴더가 없습니다"));
+  const memberFolder = selectedFolderId && !showPlanner ? <div className="v3-task-detail-content">
+    <FolderCardSection folderId={selectedFolderId} folders={catalog?.folders ?? []}/>
+    <div data-task-section="sessions">
+      <FolderSessionHistory
+        tree={buildRunTree(memberSessionIds, sessions, runSessionResolution.loadStateById)}
+        runHistoryTotal={folderSessions.state?.nextCursor ? memberPage.data?.total ?? memberSessionIds.length : memberSessionIds.length}
+        runHistoryHasMore={Boolean(folderSessions.state?.nextCursor)}
+        runHistoryLoading={Boolean(folderSessions.state?.loadingMore)}
+        runHistoryFailed={Boolean(folderSessions.state?.loadFailed)}
+        activeSessionId={activeSessionKey}
+        onLoadMoreRuns={folderSessions.loadMore}
+        onOpenSession={openSession}
+      />
+    </div>
+  </div> : null;
   const renameSelectedFolder = (title: string) => workspaceFolderEntry
     ? plannerActions.renameFolderPageTitle(workspaceFolderEntry, title)
-    : Promise.reject(new Error("연결된 폴더가 없습니다"));
+    : Promise.reject(new Error(t("sessions.noLinkedFolder")));
   return (
     <SessionMenuProvider sessions={sessions} onRename={plannerActions.renameSession}
       onDelete={plannerActions.deleteSessions} onMove={plannerActions.moveSession} onCreated={sessionPanel.openSession}>
+    <SearchBandProvider value={searchBandActions}>
     <div className="v3-shell isolate font-sans" data-mobile-tab={mobileTab} data-mobile-project-open={selectedFolderId ? "true" : "false"} style={shellStyle}>
       <WallpaperLayer />
       <LiquidGlassCanvas />
@@ -681,27 +759,28 @@ function V3DashboardContent() {
         onOpenSearch={() => setSearchOpen(true)}
       />
       <V3Navigation
-        onSelectHome={returnToPlanner} homeSelected={!selectedFolderId&&!showRecord} dates={dates} selectedDate={selectedDate} folders={catalog?.folders ?? []} catalogLoadError={catalogLoadError} selectedFolderId={selectedFolderId}
-        starredFolders={starredFolders} starredFoldersHasMore={starredFoldersHasMore} starredFoldersLoading={starredFoldersLoading || starredFoldersLoadingMore || starredFoldersReordering} todayFolderIds={todayFolderIds}
+        showPlanner={showPlanner}
+        onSelectHome={returnToPlanner} homeSelected={!selectedFolderId} folders={catalog?.folders ?? []} catalogLoadError={catalogLoadError} selectedFolderId={selectedFolderId}
+        starredFolders={starredFolders} starredFoldersHasMore={starredFoldersHasMore} starredFoldersLoading={starredFoldersLoading || starredFoldersLoadingMore || starredFoldersReordering}
         completedFolderIds={new Set(currentFolderEntries.filter((task) => task.status === "completed").map((task) => task.page.id))}
         onLoadMoreStarredFolders={() => { void loadMoreStarredFolders(); }}
         onReorderStarredFolders={reorderStarredFolders}
-        onSelectDate={(date) => { setShowRecord(true); cardNavigation.close(); clearProject(); selectedDateFollowsToday.current = date === today; setSelectedDate(date); }} onSelectFolder={(folder) => { void selectFolder(folder); }}
-        onSelectStarredFolder={(task) => { void openStarredFolder(task); }} onCompleteFolder={plannerActions.completeStarredFolder} onToggleFolderToday={plannerActions.toggleStarredFolderToday}
+        onSelectFolder={(folder) => { void selectFolder(folder); }}
+        onSelectStarredFolder={(task) => { void openStarredFolder(task); }} onCompleteFolder={plannerActions.completeStarredFolder}
         onMoveFolderToParent={(task) => { void folderParentMove.openPage(task); }} {...projectNavigationMutations}
       />
       {mobileMode && mobileTab === "projects" && !selectedFolderId ? <MobileProjectList folders={catalog?.folders ?? []} onSelect={(folder) => { void selectFolder(folder); }} /> : null}
       <div className="v3-navigation-resize" data-testid="v3-navigation-resize-handle" aria-hidden="true">
         <DragHandle onDrag={resizeNavigation} widthPx={V3_PANEL_GAP_PX} />
       </div>
-      <main className="v3-main">
+      <main ref={mainRef} tabIndex={-1} className="v3-main">
         <div
           ref={plannerSurfaceRef}
           className="v3-planner border border-glass-border glass-strong glass-chrome lg-rim"
           data-liquid-glass-webgl={plannerWebglActive ? "true" : undefined}
         >
           <div ref={plannerScrollRef} className="v3-planner-scroll" data-testid="v3-planner-scroll">
-            {selectedFolderId ? (workspaceFolderEntry && selectedFolder ? <FolderDetailPane
+            {selectedFolderId && !showPlanner ? memberFolder : selectedFolderId ? (workspaceFolderEntry && selectedFolder ? <FolderDetailPane
               placement="inline"
               scrollContainerRef={plannerScrollRef}
               task={workspaceFolderEntry}
@@ -724,8 +803,6 @@ function V3DashboardContent() {
               onLoadMoreRuns={folderSessions.loadMore}
               sessionDefaults={sessionDefaults}
               onReturnToToday={returnToPlanner}
-              folderInToday={todayFolderIds.has(workspaceFolderEntry.page.id)}
-              onToggleFolderToday={toggleSelectedToday}
               folderMoveTargets={currentFolderEntries}
               onOpenSession={openSession}
               onRenameFolderTitle={async (title) => { await renameSelectedFolder(title); }}
@@ -737,27 +814,27 @@ function V3DashboardContent() {
               <section className="v3-planner-loading" aria-busy={resolution.status === "loading"}>
                 {resolution.status === "error" || project.status === "error" ? (
                   <FrameNotice>
-                    <V3ErrorNotice message="플래너를 불러오지 못했습니다."
+                    <V3ErrorNotice message={t("sessions.plannerLoadFailed")}
                       detail={resolution.status === "error" ? resolution.message : project.message} />
                   </FrameNotice>
-                ) : <FrameLoading label="불러오는 중…" />}
+                ) : <FrameLoading label={t("sessions.loading")} />}
               </section>
-            ) : null) : !showRecord ? <CardHome folders={catalog?.folders??[]} onOpenRecord={()=>setShowRecord(true)}/> : (
-              <DailyPlannerView state={daily} folders={catalog?.folders ?? []} selectedDate={selectedDate} isTodayView={selectedDate === today} todayFolderIds={todayFolderIds} sessions={sessions} nodeConnectivity={nodeConnectivity} onSaveMemo={saveMemo} onOpenProject={(folderId) => { void selectFolder(catalog?.folders.find((folder) => folder.id === folderId) ?? null); }} onOpenFolder={openFolder} onCompleteFolder={plannerActions.completeFolder} onToggleFolderToday={plannerActions.toggleFolderToday} onMoveFolderToParent={folderParentMove.openFolder} onOpenRitual={() => setRitualOpen(true)} onCreateFolder={() => setChildFolderDialog({ mode: "create", parentFolderId: null, parentName: null })} />
-            )}
+            ) : null) : <CardHome folders={catalog?.folders??[]}/> }
           </div>
         </div>
       </main>
       <div className="v3-session-panel-resize" data-testid="v3-session-panel-resize-handle" aria-hidden="true">
         <DragHandle onDrag={resizeSessionPanel} widthPx={V3_PANEL_GAP_PX} />
       </div>
-      <V3SessionPanel ref={sessionPanel.panelRef} sessions={panelSessions} folders={catalog?.folders ?? []} nodeConnectivity={nodeConnectivity} activeSessionId={activeSessionKey} acknowledgedReviewIds={acknowledgedReviewIds} onOpenSession={sessionPanel.openFeedSession} onAcknowledged={acknowledgeReview} />
-      {cardNavigation.cardId ? <CardWorkspace cardId={cardNavigation.cardId} initialSessionId={cardNavigation.initialSessionId} folders={catalog?.folders??[]} onClose={closeCardWorkspace} onCloseChat={() => setMobileTab("today")} onOpenSession={openSession}
+      <V3SessionPanel ref={sessionPanel.panelRef} sessions={panelSessions} folders={catalog?.folders ?? []} nodeConnectivity={nodeConnectivity} activeSessionId={activeSessionKey} acknowledgedReviewIds={acknowledgedReviewIds}
+        onOpenSession={(session) => noticeOpen.trackLookup(() => sessionPanel.openFeedSession(session), panelRow(session))} onAcknowledged={acknowledgeReview} />
+      {cardNavigation.cardId ? <DashboardCardDesk cardId={cardNavigation.cardId} initialSessionId={cardNavigation.initialSessionId} folders={catalog?.folders??[]} onClose={closeCardWorkspace} onCloseChat={() => setMobileTab("today")} onOpenSession={openSession} onExpandSession={session=>{cardNavigation.close();openSession(session);setFocusExpandedChat(true);}}
         mobileMode={mobileMode} mobileTab={mobileTab} activeSession={chatOpen?activeSession:undefined}
         chatInputDisabled={chatInputDisabled} fileUploadUrl={fileUploadUrl} historyEnabled={historyEnabled}
         sessionStreamActive={detailActive} sessionConnectionStatus={sessionConnectionStatus} reconnectSession={reconnectSession} onAcknowledgedReview={acknowledgeReview}/> : null}
       {!cardNavigation.cardId && chatOpen && activeSession ? (
         <FolderWorkspace
+          memberFolder={activeSession.folderId === selectedFolderId ? memberFolder : null}
           task={workspaceFolderEntry}
           folderSections={folderSections}
           parentFolder={parentFolder}
@@ -789,13 +866,21 @@ function V3DashboardContent() {
           reconnectSession={reconnectSession}
           onChatVisibilityChange={setDetailChatVisible}
           folderMoveTargets={currentFolderEntries}
-          folderInToday={workspaceFolderEntry ? todayFolderIds.has(workspaceFolderEntry.page.id) : false}
-          onReturnToToday={returnToPlanner}
-          onToggleFolderToday={() => workspaceFolderEntry ? plannerActions.toggleFolderToday(workspaceFolderEntry) : Promise.reject(new Error("연결된 폴더가 없습니다"))}
-          onCloseWorkspace={() => { setChatOpen(false); setActiveSessionSummary(null); setActiveSession(null); if (!workspaceFolderEntry) closeWorkspace(); }}
+          showChatClose={noticeOpen.sessionOpen}
+          onReturnToToday={() => { if (!noticeOpen.closeSession()) returnToPlanner(); }}
+          onCloseWorkspace={() => {
+            if (noticeOpen.closeSession()) return;
+            setChatOpen(false);
+            setActiveSessionSummary(null);
+            setActiveSession(null);
+            if (!workspaceFolderEntry) {
+              closeWorkspace();
+              if (mobileMode) setMobileTab(noticeOpen.consumeReturnTab("today"));
+            }
+          }}
           onCloseChat={() => { if (mobileMode) switchMobileTab("task"); else setChatOpen(false); }}
           onOpenSession={openSession}
-          onRenameFolderTitle={(title) => workspaceFolderEntry ? plannerActions.renameFolderPageTitle(workspaceFolderEntry, title) : Promise.reject(new Error("연결된 폴더가 없습니다"))}
+          onRenameFolderTitle={(title) => workspaceFolderEntry ? plannerActions.renameFolderPageTitle(workspaceFolderEntry, title) : Promise.reject(new Error(t("sessions.noLinkedFolder")))}
           onSaveDescription={saveDescription}
 
           onFolderBlocksChanged={applyFolderBlocks}
@@ -805,6 +890,7 @@ function V3DashboardContent() {
           onMarkdownDocumentEditorClosed={() => setMarkdownDocumentsRevision((current) => current + 1)}
         />
       ) : null}
+      {noticeOpen.feedback}
       <AskQuestionBanner
         treeEnabled={detailActive}
         onOpenDetail={() => {
@@ -820,28 +906,30 @@ function V3DashboardContent() {
       <FolderParentMoveDialog {...folderParentMove.dialogProps} />
       <ProjectDialog
         target={childFolderDialog}
-        createLabel="새 폴더"
+        createLabel={t("sessions.newFolder")}
         onClose={() => setChildFolderDialog(null)}
         onCreateIdentity={projectNavigationMutations.onCreateProject}
         onRename={projectNavigationMutations.onRenameProject}
+        folders={catalog?.folders ?? []}
         onSaveContext={(pageId, previous, value, attempt) => saveProjectFormContext(api, pageId, previous, value, attempt)}
-        onSaved={() => undefined}
+        onSaved={() => setFolderSettingsSaved((count) => count + 1)}
       />
       <FolderArchiveDialog
         folder={childArchiveTarget}
         onClose={() => setChildArchiveTarget(null)}
         onArchive={(folder) => {
           setChildArchiveTarget(null);
-          void projectNavigationMutations.onDeleteProject(folder).catch((error) => notifyWriteFailure("폴더 보관", error));
+          void projectNavigationMutations.onDeleteProject(folder).catch((error) => notifyWriteFailure(t("sessions.archiveFolder"), error));
         }}
       />
       <MobilePlannerTabs activeTab={mobileTab} onSelect={switchMobileTab} />
-      <RitualModal open={ritualOpen} today={today} reviewCount={reviewSessions.length} onClose={() => setRitualOpen(false)} onActionApplied={applyRitualAction} onFocusSessionPanel={() => { requestAnimationFrame(() => sessionPanel.panelRef.current?.focus({ preventScroll: true })); }} />
-      <ConfigModal open={configOpen} onOpenChange={setConfigOpen} />
-      <V3SearchModal open={searchOpen} onOpenChange={setSearchOpen} sessions={sessions} onOpenSession={sessionPanel.openSessionById} onOpenFolder={(folderId) => { const folder = catalog?.folders.find((candidate) => candidate.id === folderId); if (folder) void selectFolder(folder); }} />
+      {configRequested.current ? <Suspense fallback={null}><ConfigModal open={configOpen} onOpenChange={setConfigOpen} /></Suspense> : null}
+      <V3SearchModal open={searchOpen} onOpenChange={handleSearchOpenChange} sessions={sessions} onOpenSession={sessionPanel.openSessionById}
+        onOpened={() => { if (mobileMode) setMobileTab("chat"); }} />
       <V3Toast message={toast} />
       <InternalLinkViewers />
     </div>
+    </SearchBandProvider>
     </SessionMenuProvider>
   );
 }

@@ -1,7 +1,8 @@
+import { withMcpRequestContext } from "../../src/mcp/request_context.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import Fastify from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { unusedClusterDependencies } from "../../../orch-server-ts/tests/mcp-cluster-unused-fixture.js";
+import { workerSessionFixture } from "../../../orch-server-ts/tests/mcp-cluster-unused-fixture.js";
 
 import { registerMcpHostRoutes } from "../../../orch-server-ts/src/mcp/mcp_host_routes.js";
 import { registerPageYjsHostOperationRoutes } from "../../../orch-server-ts/src/page/page_host_operations.js";
@@ -26,18 +27,15 @@ describe("page MCP → orch host complete round-trip", () => {
     harness = await createPagePostgresHarness();
     await harness.sql`INSERT INTO sessions (session_id) VALUES ('agent-session')`;
     const repository = new PageRepository(createLiveDbSqlResolver({ sql: harness.liveSql }));
-    let pageSequence = 0;
     service = new PageYjsService({
       repository,
-      createPageId: () => `daily-page-${++pageSequence}`,
-      now: () => new Date("2026-07-11T15:30:00.000Z"),
     });
     app = Fastify({ logger: false });
     registerPageYjsHostOperationRoutes(app, {
       service,
       nodeCredentials: null, authBearerToken: "service-token",
     });
-    registerMcpHostRoutes(app, { ...unusedClusterDependencies, board: undefined as never, nodeCredentials: null, authBearerToken: "service-token", pages: { service, logger: app.log },
+    registerMcpHostRoutes(app, { ...workerSessionFixture("test"), board: undefined as never, nodeCredentials: null, authBearerToken: "service-token", pages: { service, logger: app.log },
       folders: { nodeCredentials: null, authBearerToken: "service-token", serviceProvider: async () => { throw new Error("unused"); } },
       cards: { provider: { listFolders: () => [], listSessionAssignments: () => ({}) }, resolveAccess: () => ({ restricted: false, allowedFolderIds: [] }) },
     });
@@ -141,17 +139,6 @@ describe("page MCP → orch host complete round-trip", () => {
       next_cursor: null,
     });
 
-    const daily = await call("get_daily_page", { caller_session_id: "agent-session" });
-    expect(daily.structuredContent).toMatchObject({
-      page: { title: "2026년 7월 12일", daily_date: "2026-07-12" },
-      created: true,
-      operation: { operation_type: "create_page" },
-    });
-    const repeated = await call("get_daily_page", { caller_session_id: "agent-session" });
-    expect(repeated.structuredContent).toMatchObject({
-      page: { id: daily.structuredContent.page.id },
-      created: false,
-    });
   }, 30_000);
 });
 
@@ -169,6 +156,6 @@ function register(client: PageYjsHostClient, baseUrl: string) {
   return async (name: string, input: Record<string, unknown>) => {
     const handler = handlers.get(name);
     if (!handler) throw new Error(`tool not registered: ${name}`);
-    return await handler(input, {});
+    return await withMcpRequestContext({ callerSessionId: "agent-session" }, () => handler(input, {}));
   };
 }

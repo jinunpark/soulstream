@@ -1,3 +1,4 @@
+import type { useTranslation } from "react-i18next";
 import type {
   ClaudeAccountList,
   ClaudeAccount,
@@ -26,22 +27,26 @@ export function nodeClaudeTarget(nodeId: string): ClaudeAccountTarget {
   return { scope: "node", nodeId };
 }
 
+type ClaudeHttpError = ClaudeAuthError & { reason?: string };
+
 export class ClaudeAuthRequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly apiError: ClaudeAuthError | null,
+    readonly apiError: ClaudeHttpError | null,
+    readonly invalidResponse = false,
   ) {
     super(message);
     this.name = "ClaudeAuthRequestError";
   }
 }
 
-function parseApiError(value: unknown): ClaudeAuthError | null {
+function parseApiError(value: unknown): ClaudeHttpError | null {
   if (!isRecord(value) || typeof value.code !== "string") return null;
   return {
     code: value.code,
     message: typeof value.message === "string" ? value.message : "",
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
     ...(typeof value.existing_account_id === "string"
       ? { existing_account_id: value.existing_account_id }
       : {}),
@@ -73,14 +78,14 @@ export async function requestClaudeAuthData<T>(
   if (!response.ok) {
     const apiError = parseApiError(payload);
     throw new ClaudeAuthRequestError(
-      apiError?.message || `Claude 계정 요청에 실패했습니다 (${response.status})`,
+      apiError?.message || `HTTP ${response.status}`,
       response.status,
       apiError,
     );
   }
 
   if (!isRecord(payload)) {
-    throw new ClaudeAuthRequestError("Claude 계정 응답 형식이 올바르지 않습니다.", response.status, null);
+    throw new ClaudeAuthRequestError("Invalid Claude account response", response.status, null, true);
   }
   return payload as T;
 }
@@ -153,16 +158,48 @@ export function replaceAccount(
   };
 }
 
-export function claudeAuthErrorMessage(error: ClaudeAuthError | null | undefined): string {
-  if (!error) return "인증을 완료하지 못했습니다.";
-  if (error.code === "account_exists") return "이미 등록된 계정입니다.";
-  if (error.code === "account_identity_mismatch") return "인증한 계정이 기존 계정과 다릅니다. 기존 계정을 유지했습니다.";
-  return error.message || "인증을 완료하지 못했습니다.";
+const invalidClaudeRequestKeys = new Map([
+  ["account_id", "accounts.claude.invalidAccountId"],
+  ["account_patch", "accounts.claude.invalidPatch"],
+  ["login_request", "accounts.claude.invalidLogin"],
+  ["login_code", "accounts.claude.invalidCode"],
+]);
+
+const claudeErrorKeys = new Map([
+  ["account_exists", "accounts.claude.accountExists"],
+  ["account_identity_mismatch", "accounts.claude.identityMismatch"],
+  ["account_not_found", "accounts.claude.accountNotFound"],
+  ["login_not_found", "accounts.claude.loginNotFound"],
+  ["login_flow_required", "accounts.claude.loginRequired"],
+  ["login_in_progress", "accounts.claude.loginInProgress"],
+  ["login_session_conflict", "accounts.claude.loginInProgress"],
+  ["login_not_ready", "accounts.claude.loginNotReady"],
+  ["invalid_code", "accounts.claude.invalidCode"],
+  ["invalid_login_code", "accounts.claude.invalidCode"],
+  ["node_not_connected", "accounts.claude.nodeOffline"],
+  ["claude_account_pool_unsupported", "accounts.claude.poolUnsupported"],
+  ["node_command_timeout", "accounts.claude.nodeRequestFailed"],
+  ["node_command_failed", "accounts.claude.nodeRequestFailed"],
+  ["node_command_rejected", "accounts.claude.requestRejected"],
+  ...["account_update_failed", "account_delete_failed", "login_spawn_failed", "login_stdin_failed",
+    "login_process_failed", "auth_status_failed", "account_uuid_missing", "login_verification_failed",
+    "login_timed_out", "login_flow_failed"].map(code => [code, "accounts.claude.requestRejected"] as const),
+]);
+
+export function claudeAuthErrorMessage(error: ClaudeHttpError | null | undefined, t: ReturnType<typeof useTranslation>["t"], fallback = t("accounts.claude.authFailed")): string {
+  if (!error) return fallback;
+  const key = error.code === "invalid_request" && error.reason
+    ? invalidClaudeRequestKeys.get(error.reason)
+    : claudeErrorKeys.get(error.code);
+  return key ? t(key) : error.message || fallback;
 }
 
-export function requestErrorMessage(error: unknown): string {
-  if (error instanceof ClaudeAuthRequestError && error.apiError) {
-    return claudeAuthErrorMessage(error.apiError);
+export function requestErrorMessage(error: unknown, t: ReturnType<typeof useTranslation>["t"]): string {
+  if (error instanceof ClaudeAuthRequestError) {
+    if (error.apiError) return claudeAuthErrorMessage(error.apiError, t,
+      t("accounts.claude.requestStatus", { value: error.status }));
+    if (error.invalidResponse) return t("accounts.claude.invalidResponse");
+    return t("accounts.claude.requestStatus", { value: error.status });
   }
-  return error instanceof Error ? error.message : "Claude 계정 요청에 실패했습니다.";
+  return error instanceof Error ? error.message : t("accounts.claude.requestFailed");
 }

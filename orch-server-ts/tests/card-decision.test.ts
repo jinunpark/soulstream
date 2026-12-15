@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { decodeCardDecision } from '../src/cards/state/card_decision_decoder.js';
 import { decideCardTransition } from '../src/cards/state/card_decision.js';
+import { reviewCardNowFromCheckedAsk } from '../src/cards/card_item_rules.js';
 import { rowToStateValue, stateValueToColumns } from '../src/cards/state/card_state_value.js';
 
 const row = { status: 'running', blocked_kind: null, blocked_detail: null, archived: false, assignee_kind: 'session', assignee_session_id: 'owner', wake_at: null, limit_resume_session_id: null, limit_resume_at: null };
@@ -34,10 +35,30 @@ it('changes question and status together in one pure transition', () => {
   expect(result.actions.some((a: any) => a.type === 'writeStatus')).toBe(true);
 });
 it('round trips every persisted state dimension', () => {
-  for (const status of ['todo', 'queued', 'running', 'blocked', 'review', 'awaiting_verification', 'on_hold', 'done', 'cancelled']) {
+  for (const status of ['todo', 'queued', 'running', 'blocked', 'supervisor_review', 'review', 'awaiting_verification', 'on_hold', 'done', 'cancelled']) {
     const r = { ...row, status };
     expect(stateValueToColumns(rowToStateValue(r, [])).status).toBe(status);
   }
+});
+
+it('permits only the supervisor to promote and the assignee to reopen supervisor review', () => {
+  const card = { ...row, status: 'supervisor_review', now: { text: '', turn: 'outside', ask: '결과 확인', updatedAt: '2026-01-01', sessionId: 'owner' } };
+  const command = { type: 'SET_STATUS' as const, status: 'review' as const };
+  const actor = { kind: 'agent', sessionId: 'pas' };
+  const allowed = decideCardTransition(card, [], { supervises: true }, command, actor, 0);
+  expect(allowed.kind).toBe('apply');
+  const promoted = { ...card.now, turn: 'user' };
+  const writes = decodeCardDecision(allowed, { card, command, actor, now: new Date(0), eventId: null, values: { 'formatted.promotion': promoted } });
+  expect(writes[0]!.fields).toMatchObject({ status: 'review', now: promoted });
+  expect(decideCardTransition(card, [], { supervises: false }, command, actor, 0).kind).toBe('reject');
+  expect(decideCardTransition(card, [], {}, { type: 'SET_STATUS', status: 'running' }, { kind: 'agent', sessionId: 'owner' }, 0).kind).toBe('apply');
+  expect(decideCardTransition({ ...card, status: 'review' }, [], { supervises: true }, { type: 'SET_STATUS', status: 'supervisor_review' }, actor, 0).kind).toBe('reject');
+  const owner={kind:'agent',sessionId:'owner'};
+  const enter={type:'SET_STATUS' as const,status:'supervisor_review' as const};
+  const fromReview={...card,status:'review'};
+  const entered=decideCardTransition(fromReview, [], {}, enter, owner, 0);
+  const outside={...card.now,turn:'outside'};
+  expect(decodeCardDecision(entered,{card:fromReview,command:enter,actor:owner,now:new Date(0),eventId:null,values:{'formatted.supervisorReview':outside}})[0]!.fields.now).toEqual(outside);
 });
 
 it('preserves verification reservations for assignment-only writes',()=>{
@@ -89,4 +110,29 @@ it('decodes final status, completion and reservation writes together',()=>{
  const verify={type:'SET_STATUS' as const,status:'awaiting_verification' as const,wakeAt:'2026-11-12T00:00:00.000Z',waitingFor:'확인'};
  const next=decideCardTransition(row,[],{},verify,actor,Date.parse('2026-11-11T00:00:00.000Z'));
  expect(decodeCardDecision(next,{...values,card:row,command:verify})[0]!.fields).toMatchObject({wake_at:verify.wakeAt,waiting_for:'확인'});
+});
+
+const previousNow = { text: '작업 중', ask: null, turn: 'agent' as const, updatedAt: '2026-01-01', sessionId: 'owner' };
+it.each([{ ask: '결과 확인', expected: { text: '', ask: '결과 확인', turn: 'user' } }, { ask: undefined, expected: null }])(
+  'replaces the current now on review with ask $ask', ({ ask, expected }) => {
+    const card = { ...row, now: previousNow }, actor = { kind: 'agent', sessionId: 'owner' };
+    const command = { type: 'REQUEST_REVIEW' as const, ...(ask === undefined ? {} : { ask }) };
+    const decision = decideCardTransition(card, [], {}, command, actor, 0);
+    expect(decision.kind).toBe('apply');
+    const writes = decodeCardDecision(decision, { card, command, actor, now: new Date(0), eventId: null,
+      lazy: { 'formatted.review': () => reviewCardNowFromCheckedAsk(previousNow, ask, new Date(0).toISOString(), 'owner') } });
+    expect(writes[0]!.fields.now).toEqual(expected === null ? null : expect.objectContaining(expected));
+  });
+it.each(['SET_STATUS', 'BULK_SET_STATUS'] as const)('%s clears now on off-board statuses and keeps verification now', type => {
+  const card = type === 'SET_STATUS' ? { ...row, now: previousNow } : { ...row, status: 'todo', assignee_kind: 'none', assignee_session_id: null, now: previousNow };
+  for (const actor of [{ kind: 'user', sessionId: null }, { kind: 'agent', sessionId: 'owner' }]) {
+    for (const status of ['done', 'cancelled', 'on_hold', 'awaiting_verification'] as const) {
+      const command = { type, status, ...(status === 'awaiting_verification' ? { wakeAt: '2026-11-12T00:00:00.000Z', waitingFor: '확인' } : {}) };
+      const decision = decideCardTransition(card, [], type === 'BULK_SET_STATUS' ? { loaded: ['ownerState', 'claim'], claim: actor.kind === 'agent' } : {}, command, actor, Date.parse('2026-11-11T00:00:00.000Z'));
+      expect(decision.kind).toBe('apply');
+      const verificationNow = { text: '검증 대기' };
+      const writes = decodeCardDecision(decision, { card, command, actor, now: new Date(0), eventId: null, values: { 'formatted.verification': verificationNow } });
+      expect(writes[0]!.fields.now).toEqual(status === 'awaiting_verification' ? verificationNow : null);
+    }
+  }
 });

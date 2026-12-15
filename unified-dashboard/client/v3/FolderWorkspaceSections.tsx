@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   DashboardIconCap,
-  FrameLoading,
   retainEqualValue,
   type CatalogFolder,
   type SessionSummary,
@@ -11,17 +11,18 @@ import { createPageApiClient } from "@seosoyoung/soul-ui/page";
 import { ChevronsDown, FolderPlus } from "lucide-react";
 
 import { PlannerFolderCard } from "./PlannerFolderCard";
-import { ProjectContextEditor } from "./ProjectContextEditor";
+import { FolderContextSummary } from "./FolderContextSummary";
+import { useProjectContextInheritance } from "./use-project-context-inheritance";
 import { fetchProjectPageDetails, type ProjectPageSnapshot } from "./project-page-details";
 import { loadConfirmedResult } from "./planner-query-state";
 import type { PlannerFolder } from "./planner-data";
 import type { SessionNodeConnectivity } from "@seosoyoung/soul-ui/lib/session-node-connectivity";
-import { V3ErrorNotice } from "./V3ErrorNotice";
 import { plannerEntryForFolder } from "./folder-workspace-model";
 
 export function FolderWorkspaceSections({
   folder,
   parentFolder,
+  folders,
   children,
   hasMoreChildren,
   childrenLoadingMore,
@@ -29,19 +30,20 @@ export function FolderWorkspaceSections({
   knownPages,
   sessions,
   nodeConnectivity,
-  todayFolderIds,
   invalidationKey,
+  contextSavedKey,
   onOpenFolder,
   onCreateSubfolder,
+  onOpenSettings,
   onRenameChild,
   onArchiveChild,
   onCompleteFolder,
-  onToggleFolderToday,
   onMoveFolderToParent,
   onBlocksChanged,
 }: {
   folder: CatalogFolder;
   parentFolder: CatalogFolder | null;
+  folders: readonly CatalogFolder[];
   children: readonly CatalogFolder[];
   hasMoreChildren: boolean;
   childrenLoadingMore: boolean;
@@ -49,25 +51,29 @@ export function FolderWorkspaceSections({
   knownPages: readonly PageDto[];
   sessions: readonly SessionSummary[];
   nodeConnectivity: SessionNodeConnectivity;
-  todayFolderIds: ReadonlySet<string>;
   invalidationKey: number;
+  contextSavedKey: number;
   onOpenFolder(folder: CatalogFolder): void;
   onCreateSubfolder(): void;
+  onOpenSettings(): void;
   onRenameChild(folder: CatalogFolder): void;
   onArchiveChild(folder: CatalogFolder): void;
   onCompleteFolder(task: PlannerFolder): Promise<void>;
-  onToggleFolderToday(task: PlannerFolder): Promise<void>;
   onMoveFolderToParent(task: PlannerFolder): void;
   onBlocksChanged(blocks: PlannerFolder["blocks"]): void;
 }) {
+  const { t, i18n } = useTranslation();
+  const number = new Intl.NumberFormat(i18n.resolvedLanguage);
   const api = useMemo(() => createPageApiClient(), []);
   const [details, setDetails] = useState<{
     status: "loading" | "ready" | "error";
     data: ProjectPageSnapshot | null;
-    message: string | null;
-  }>({ status: "loading", data: null, message: null });
+    error: unknown;
+  }>({ status: "loading", data: null, error: null });
   const [cardPages, setCardPages] = useState<Record<string, PageDto>>({});
+  const [detailsReload, setDetailsReload] = useState(0);
   const pageId = folder.projectPageId;
+  const inherited = useProjectContextInheritance({ folderId: parentFolder?.id ?? "", folders, invalidationKey });
 
   const refreshDetails = async () => {
     if (!pageId) return;
@@ -76,21 +82,28 @@ export function FolderWorkspaceSections({
       load: () => fetchProjectPageDetails(pageId),
       clearsVisibleContent: (current, next) => current.blocks.length > 0 && next.blocks.length === 0,
     });
-    setDetails((current) => retainEqualValue(current, { status: "ready", data: loaded, message: null }));
+    setDetails((current) => retainEqualValue(current, { status: "ready", data: loaded, error: null }));
     onBlocksChanged(loaded.blocks);
   };
+
+  const handledSave = useRef(contextSavedKey);
+  useEffect(() => {
+    if (handledSave.current === contextSavedKey) return;
+    handledSave.current = contextSavedKey;
+    void refreshDetails().catch((error: unknown) => setDetails({ status: "error", data: null, error }));
+  });
 
   useEffect(() => {
     if (!pageId) return;
     let active = true;
-    setDetails({ status: "loading", data: null, message: null });
+    setDetails({ status: "loading", data: null, error: null });
     void fetchProjectPageDetails(pageId).then((loaded) => {
-      if (active) setDetails({ status: "ready", data: loaded, message: null });
+      if (active) setDetails({ status: "ready", data: loaded, error: null });
     }).catch((error: unknown) => {
-      if (active) setDetails({ status: "error", data: null, message: errorText(error) });
+      if (active) setDetails({ status: "error", data: null, error });
     });
     return () => { active = false; };
-  }, [pageId, invalidationKey]);
+  }, [pageId, invalidationKey, detailsReload]);
 
   useEffect(() => {
     let active = true;
@@ -102,7 +115,7 @@ export function FolderWorkspaceSections({
     })).then((entries) => {
       if (active) setCardPages((current) => ({ ...current, ...Object.fromEntries(entries) }));
     }).catch((error: unknown) => {
-      console.error("[v3/folder] 하위 폴더 페이지 조회 실패", error);
+      console.error("[v3/folder] 하위 폴더 페이지 조회 실패", error); // i18n-ignore: Diagnostic log for subfolder reads
     });
     return () => { active = false; };
   }, [api, children, knownPages, parentFolder]);
@@ -121,19 +134,20 @@ export function FolderWorkspaceSections({
 
   return (
     <>
-      {details.status === "ready" && details.data && pageId ? (
-        <ProjectContextEditor pageId={pageId} snapshot={details.data} onChanged={refreshDetails} />
-      ) : details.status === "loading" ? (
-        <section className="v3-project-context" aria-busy="true"><FrameLoading inline label="프로젝트 컨텍스트를 불러오는 중…" /></section>
-      ) : details.status === "error" ? (
-        <V3ErrorNotice className="v3-project-context v3-project-star-error" message="프로젝트 컨텍스트를 불러오지 못했습니다." detail={details.message} />
+      {pageId ? (
+        <FolderContextSummary
+          load={details.status === "ready" && details.data ? { status: "ready", details: details.data }
+            : details.status === "error" ? { status: "error", error: details.error, onRetry: () => setDetailsReload((count) => count + 1) }
+              : { status: "loading" }}
+          inherited={inherited.status === "ready" ? inherited.data : null}
+          onOpenSettings={onOpenSettings} />
       ) : null}
 
       <section className="v3-child-folders">
         <div className="v3-section-head">
-          <h2>하위 폴더</h2><span>{children.length}개</span>
+          <h2>{t("folders.workspace.subfolders")}</h2><span>{t("folders.common.itemCount", { total: number.format(children.length) })}</span>
           <span className="v3-spacer" />
-          <DashboardIconCap size="small" label="새 폴더" onClick={onCreateSubfolder}>
+          <DashboardIconCap size="small" label={t("folders.common.newFolder")} onClick={onCreateSubfolder}>
             <FolderPlus className="h-4 w-4" aria-hidden="true" />
           </DashboardIconCap>
         </div>
@@ -141,13 +155,11 @@ export function FolderWorkspaceSections({
           {parentFolder && parentTask ? <div data-testid={`v3-parent-folder-${parentFolder.id}`}>
             <PlannerFolderCard
               task={parentTask}
-              navigationLabel="상위 폴더"
+              navigationLabel={t("folders.workspace.parentFolder")}
               sessions={sessions}
               nodeConnectivity={nodeConnectivity}
-              isInToday={todayFolderIds.has(parentTask.page.id)}
               onOpen={() => onOpenFolder(parentFolder)}
               onComplete={() => onCompleteFolder(parentTask)}
-              onToggleToday={() => onToggleFolderToday(parentTask)}
               onMoveToParent={() => onMoveFolderToParent(parentTask)}
             />
           </div> : null}
@@ -156,24 +168,18 @@ export function FolderWorkspaceSections({
               task={task}
               sessions={sessions}
               nodeConnectivity={nodeConnectivity}
-              isInToday={todayFolderIds.has(task.page.id)}
               onOpen={() => onOpenFolder(child)}
               onComplete={() => onCompleteFolder(task)}
-              onToggleToday={() => onToggleFolderToday(task)}
               onMoveToParent={() => onMoveFolderToParent(task)}
               onRename={() => onRenameChild(child)}
               onArchive={() => onArchiveChild(child)}
             />
           </div>)}
         </div>
-        {hasMoreChildren ? <DashboardIconCap label="하위 폴더 더 보기" disabled={childrenLoadingMore} onClick={onLoadMoreChildren}>
+        {hasMoreChildren ? <DashboardIconCap label={t("folders.workspace.moreSubfolders")} disabled={childrenLoadingMore} onClick={onLoadMoreChildren}>
           <ChevronsDown className="h-4 w-4" aria-hidden="true" />
         </DashboardIconCap> : null}
       </section>
     </>
   );
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : String(error);
 }

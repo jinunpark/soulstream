@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, createSign, generateKeyPairSync } from "node:crypto";
+import { customFetch } from "openid-client";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
-import { readFile } from "node:fs/promises";
 import Fastify from "fastify";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ import { registerDashboardServing } from "../../src/dashboard/dashboard_serving.
 import { registerFolderRoutes } from "../../src/folders/folder_routes.js";
 import type { CardControlPlaneService } from "../../src/cards/card_control_plane_service.js";
 import { fileURLToPath } from "node:url";
+import { installCurrentSchema } from "../helpers/schema_test_setup.js";
 import { startPostgresTestContainer } from "../../../packages/db-schema/scripts/postgres-test-container.mjs";
 import { TEST_SCHEMA_PATTERN } from "../../../packages/db-schema/scripts/postgres-test-policy.mjs";
 import { waitForPostgres } from "../persistent-session-settings-world.js";
@@ -114,20 +115,27 @@ async function freshRefresh(clientId: string, token: string) {
   return freshRequest("/api/oauth/token", { grant_type: "refresh_token", client_id: clientId, refresh_token: token });
 }
 
-type DashboardOAuthTestState = { allowedEmail: string; googleEmail: string };
+type DashboardOAuthTestState = { allowedEmail: string; providerEmail: string };
 
 function dashboardOAuthTestDependencies(state: DashboardOAuthTestState) {
+  const provider = { id: "test-provider", name: "Test provider", issuer: "https://issuer.example", clientId: "client", clientSecret: "secret", enabled: true };
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const fetcher: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/.well-known/openid-configuration")) return Response.json({ issuer: provider.issuer, authorization_endpoint: `${provider.issuer}/authorize`, token_endpoint: `${provider.issuer}/token`, jwks_uri: `${provider.issuer}/jwks`, response_types_supported: ["code"], subject_types_supported: ["public"], id_token_signing_alg_values_supported: ["RS256"] });
+    if (url !== `${provider.issuer}/token`) throw new Error(`Unexpected issuer request: ${url}`);
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const now = Math.floor(Date.now() / 1000);
+    const data = `${encode({ alg: "RS256" })}.${encode({ iss: provider.issuer, sub: "subject", aud: "client", iat: now, exp: now + 600, email: state.providerEmail, email_verified: true, name: "Director" })}`;
+    return Response.json({ access_token: "access", token_type: "Bearer", id_token: `${data}.${createSign("RSA-SHA256").update(data).sign(privateKey).toString("base64url")}` });
+  };
   const configProvider = {
     getConfig: async () => ({
-      loginMode: "google" as const,
+      loginMode: "password" as const,
       devModeEnabled: false,
       dashboardAdminPasswordSha256: "",
-      googleClientId: "fake-google-client",
-      googleClientSecret: "fake-google-secret",
-      callbackUrl: "/api/auth/google/callback",
       jwtSecretConfigured: true,
       environment: "test",
-      google_client_id: "fake-google-client",
       auth_bearer_token: "fake-service-token",
     }),
     requireConfig: async (key: string) => key,
@@ -143,14 +151,20 @@ function dashboardOAuthTestDependencies(state: DashboardOAuthTestState) {
       ? null
       : "no_user";
   const authRoutes = {
+    oidc: {
+      providers: { list: async () => [provider], getCredentials: async (id: string) => id === provider.id ? provider : null },
+      identities: { login: async (_issuer: string, _subject: string, email?: string) => email === state.allowedEmail ? email : null },
+      jwt,
+      admin: { currentEmail: () => null, isAdminEmail: () => false },
+      clientOptions: { [customFetch]: fetcher },
+    } as unknown as NonNullable<Parameters<typeof registerAuthRoutes>[1]["oidc"]>,
     configProvider,
     jwt,
     authorizeUser,
     resolveTokenAccess: async () => ({ ok: true as const }),
-    nativeVerifier: async () => ({}),
     httpClient: {
       post: async () => ({ statusCode: 200, body: { access_token: "fake-google-access-token" } }),
-      get: async () => ({ statusCode: 200, body: { email: state.googleEmail, name: "Director", picture: "https://example.test/director.png" } }),
+      get: async () => ({ statusCode: 200, body: { email: state.providerEmail, name: "Director", picture: "https://example.test/director.png" } }),
     },
   };
   return { configProvider, jwt, authorizeUser, authRoutes };
@@ -214,7 +228,7 @@ async function beginInteraction(
   return { interactionPath: `${interaction.pathname}${interaction.search}`, cookies };
 }
 
-async function loginThroughGoogle(
+async function loginThroughOidc(
   clientId: string,
   cookies = new Map<string, string>(),
   scope = "conversations cards:read folders:read",
@@ -223,13 +237,13 @@ async function loginThroughGoogle(
   let response = await fetchWithCookies(started.interactionPath, cookies, { headers: { accept: "application/json" } });
   const loginLocation = response.headers.get("location");
   if (!loginLocation) return { ...started, lastResponse: response };
-  response = await fetchWithCookies(`${new URL(loginLocation, issuer).pathname}${new URL(loginLocation, issuer).search}`, cookies);
-  const googleLocation = response.headers.get("location");
-  if (!googleLocation) return { ...started, lastResponse: response };
-  const googleUrl = new URL(googleLocation);
-  const state = googleUrl.searchParams.get("state");
-  if (!state) throw new Error("Google authorization state was not set");
-  response = await fetchWithCookies(`/api/auth/google/callback?${new URLSearchParams({ code: "fake-google-code", state })}`, cookies);
+  response = await fetchWithCookies(`/api/auth/oidc/test-provider/start?${new URLSearchParams({ return_to: started.interactionPath })}`, cookies);
+  const providerLocation = response.headers.get("location");
+  if (!providerLocation) return { ...started, lastResponse: response };
+  const providerUrl = new URL(providerLocation);
+  const state = providerUrl.searchParams.get("state");
+  if (!state) throw new Error("OIDC authorization state was not set");
+  response = await fetchWithCookies(`/api/auth/oidc/test-provider/callback?${new URLSearchParams({ code: "fake-code", state })}`, cookies);
   let target = response.headers.get("location");
   if (!target) return { ...started, lastResponse: response };
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -286,7 +300,7 @@ beforeAll(async () => {
   if (rows[0]?.count !== 0) throw new Error("test database must be empty");
   await sql.unsafe(`CREATE SCHEMA ${schema}`);
   schemaCreated = true;
-  await sql.unsafe(await readFile(new URL("../../../packages/db-schema/sql/migrations/137_oauth_entities.sql", import.meta.url), "utf8"));
+  await installCurrentSchema(sql);
   issuer = `http://127.0.0.1:${await freePort()}`;
   await start();
 }, 60_000);
@@ -433,7 +447,7 @@ describe("OAuth authorization server", () => {
 });
 
 describe("OAuth dashboard login, consent, and scoped resource access", () => {
-  const state: DashboardOAuthTestState = { allowedEmail: account, googleEmail: account };
+  const state: DashboardOAuthTestState = { allowedEmail: account, providerEmail: account };
   let dependencies: ReturnType<typeof dashboardOAuthTestDependencies>;
 
   beforeAll(async () => {
@@ -442,9 +456,64 @@ describe("OAuth dashboard login, consent, and scoped resource access", () => {
     dependencies = await startDashboardOAuthServer(state);
   });
 
+  it("rejects desktop handoff requests without the required credentials", async () => {
+    const issue = await fetch(issuer + "/api/oauth/desktop/ticket", { method: "POST" });
+    expect(issue.status).toBe(401);
+    const redeem = await fetch(issuer + "/api/oauth/desktop/redeem", { redirect: "manual" });
+    expect(redeem.status).toBe(401);
+    expect(redeem.headers.has("set-cookie")).toBe(false);
+  });
+
+  it("binds a one-use desktop ticket to the authorized account for at most 60 seconds", async () => {
+    const issue = async () => {
+      const flow = await loginThroughOidc("soul-desktop", new Map(), "desktop");
+      expect(flow.view?.clientName).toBe("Soulstream Desktop");
+      const accepted = await fetchWithCookies(flow.interactionPath, flow.cookies, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf: String(flow.view?.csrf), action: "allow" }),
+      });
+      const callback = await followInteractionRedirects(accepted, flow.cookies);
+      const token = await codeToken("soul-desktop", callback.searchParams.get("code")!, "http://127.0.0.1:10002/callback");
+      expect(token.response.status).toBe(200);
+      return () => fetch(issuer + "/api/oauth/desktop/ticket", {
+        method: "POST", headers: { authorization: "Bearer " + token.data.access_token },
+      });
+    };
+    const redeem = (ticket: string) => fetch(issuer + "/api/oauth/desktop/redeem?ticket=" + ticket + "&email=other@example.test", { redirect: "manual" });
+    const jwt = vi.spyOn(dependencies.jwt, "issueToken");
+    try {
+      const first = await issue();
+      const { ticket } = await (await first()).json() as { ticket: string };
+      expect(ticket).toBeTruthy();
+      expect((await fetch(issuer + "/api/oauth/desktop/redeem?ticket=" + ticket, { headers: { "sec-fetch-site": "cross-site" }, redirect: "manual" })).status).toBe(403);
+      const response = await redeem(ticket);
+      expect(response.status).toBe(302);
+      expect(response.headers.get("set-cookie")).toContain("soul_dashboard_auth=fake-dashboard-session");
+      expect(jwt).toHaveBeenLastCalledWith(expect.objectContaining({ email: account }));
+      expect((await redeem(ticket)).status).toBe(401);
+      expect((await first()).status).toBe(401);
+      const second = await issue();
+      const expired = await (await second()).json() as { ticket: string };
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.advanceTimersByTime(60_000);
+      expect((await redeem(expired.ticket)).status).toBe(401);
+      vi.useRealTimers();
+      const third = await issue();
+      const fourth = await issue();
+      const pending = await (await third()).json() as { ticket: string };
+      state.allowedEmail = "other@example.test";
+      expect((await fourth()).status).toBe(403);
+      expect((await redeem(pending.ticket)).status).toBe(403);
+    } finally {
+      state.allowedEmail = account;
+      vi.useRealTimers();
+      jwt.mockRestore();
+    }
+  }, 30_000);
+
   it("returns an opaque token that reads cards and folders through the signed-in account ACL", async () => {
     const { data: client } = await register();
-    const flow = await loginThroughGoogle(client.client_id!);
+    const flow = await loginThroughOidc(client.client_id!);
     expect(flow.view).toMatchObject({
       email: account,
       clientName: "Test",
@@ -565,17 +634,17 @@ describe("OAuth dashboard login, consent, and scoped resource access", () => {
     await api.close();
   });
 
-  it("keeps a disallowed Google account from reaching consent and returns access_denied on cancel", async () => {
+  it("keeps a disallowed OIDC account from reaching consent and returns access_denied on cancel", async () => {
     state.allowedEmail = "different@example.test";
     const { data: blockedClient } = await register();
-    const blocked = await loginThroughGoogle(blockedClient.client_id!);
+    const blocked = await loginThroughOidc(blockedClient.client_id!);
     expect(blocked.view).toBeUndefined();
     expect(new URL(blocked.lastResponse.headers.get("location")!, issuer).searchParams.get("error")).toBe("no_user");
     expect(blocked.cookies.has("soul_dashboard_auth")).toBe(false);
 
     state.allowedEmail = account;
     const { data: client } = await register();
-    const flow = await loginThroughGoogle(client.client_id!);
+    const flow = await loginThroughOidc(client.client_id!);
     expect(flow.view?.email).toBe(account);
     const response = await fetchWithCookies(flow.interactionPath, flow.cookies, {
       method: "POST",
@@ -592,7 +661,7 @@ describe("OAuth dashboard login, consent, and scoped resource access", () => {
     const { response: registration, data: client } = await register("http://127.0.0.1:10001/callback", "usage:read");
     expect(registration.status).toBe(201);
     expect(client.client_id).toBeTruthy();
-    const flow = await loginThroughGoogle(client.client_id!, new Map(), "usage:read");
+    const flow = await loginThroughOidc(client.client_id!, new Map(), "usage:read");
     expect(flow.view).toMatchObject({ clientName: "Test", permissions: "사용량 읽기" });
     const accepted = await fetchWithCookies(flow.interactionPath, flow.cookies, {
       method: "POST",

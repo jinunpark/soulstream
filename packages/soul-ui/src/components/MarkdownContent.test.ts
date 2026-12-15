@@ -18,6 +18,7 @@ import remarkBreaks from "remark-breaks";
 import { MarkdownContent } from "./MarkdownContent";
 import { MarkdownImage } from "./MarkdownImage";
 import { SourceLink } from "./SourceLink";
+import { LinkSessionProvider } from "./link-session";
 
 const render = (markdown: string): string =>
   renderToStaticMarkup(
@@ -45,9 +46,9 @@ describe("MarkdownContent — common wrapping marker", () => {
   test("applies the shared wrapping rule to the gallery part the component does not render", () => {
     const css = readFileSync(new URL("../styles/globals.css", import.meta.url), "utf8");
 
-    expect(css).toMatch(/\[data-markdown-block\]\s*\{[^}]*word-break:\s*keep-all;[^}]*overflow-wrap:\s*anywhere;/s);
+    expect(css).toMatch(/\[data-markdown-block\]\s*\{[^}]*word-break:\s*var\(--locale-word-break,\s*keep-all\);[^}]*overflow-wrap:\s*anywhere;/s);
     expect(css).toMatch(/\[data-markdown-block\]\s*:is\(th, td\)\s*\{[^}]*overflow-wrap:\s*break-word;/s);
-    expect(css).toMatch(/\.chat-image-run\s*\{[^}]*word-break:\s*keep-all;[^}]*overflow-wrap:\s*anywhere;/s);
+    expect(css).toMatch(/\.chat-image-run\s*\{[^}]*word-break:\s*var\(--locale-word-break,\s*keep-all\);[^}]*overflow-wrap:\s*anywhere;/s);
   });
 });
 
@@ -118,6 +119,21 @@ describe("MarkdownContent — remark-breaks plugin", () => {
     expect(injected).toContain('href="https://example.com/reference"');
     expect(injected).toContain("inline-block w-fit");
     expect(injected).toContain("focus-visible:ring-2");
+  });
+
+  test("file: and drive links keep their href and become workspace file addresses in a known session", () => {
+    const markdown = "[대본](file:///home/a/b.md) [창](C:\\x\\y.md)";
+    expect(renderMarkdownContent(markdown)).toContain('href="file:///home/a/b.md"');
+    const inSession = renderToStaticMarkup(createElement(LinkSessionProvider, {
+      sessionId: "S",
+      children: createElement(MarkdownContent, { content: markdown }),
+    }));
+    expect(inSession).toContain('href="/api/sessions/S/workspace/file?path=%2Fhome%2Fa%2Fb.md"');
+    expect(inSession).toContain('href="/api/sessions/S/workspace/file?path=C%3A%5Cx%5Cy.md"');
+  });
+
+  test("javascript: links keep an empty href", () => {
+    expect(renderMarkdownContent("[x](javascript:alert(1))")).toContain('href=""');
   });
 
   test("case 7: document fenced code expands vertically with separate horizontal overflow", () => {
@@ -215,7 +231,7 @@ describe("MarkdownContent — remark-breaks plugin", () => {
 
     expect(css).toContain('[data-chat-attachment-role="user"]');
     expect(css).toContain('min-width: min(86%, calc(min(var(--chat-attachment-user-max-width)');
-    expect(css).toMatch(/\.chat-image-status\s*\{[^}]*word-break:\s*keep-all/s);
+    expect(css).toMatch(/\.chat-image-status\s*\{[^}]*word-break:\s*var\(--locale-word-break,\s*keep-all\)/s);
 
     expect(html).toContain('class="chat-image-frame chat-image-thumbnail-frame"');
     expect(css).toMatch(/--chat-attachment-thumbnail-max-size:\s*200px;/);

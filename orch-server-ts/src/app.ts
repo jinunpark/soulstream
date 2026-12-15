@@ -1,6 +1,15 @@
+import { registerAdminSurfaces } from "./admin/admin_access.js";
+import { registerInstallationSettingsRoutes, type InstallationSettingsRoutes } from "./admin/installation_settings_routes.js";
+import { registerBootstrapRoutes } from "./bootstrap/bootstrap_routes.js";
+import { registerModelCatalogRoutes, type ModelCatalogRoutes } from "./admin/model_catalog_routes.js";
+import { registerDefaultExecutionNodeRoutes, type DefaultExecutionNodeRoutes } from "./admin/default_execution_node_routes.js";
+import { registerSessionIsolationRoutes, type SessionIsolationRoutes } from "./admin/session_isolation_routes.js";
+import { registerNodeGitSetupRoutes, type NodeGitSetupRouteOptions } from "./node/node_git_setup_routes.js";
 import { registerAgentContextOverviewRoutes, type AgentContextOverviewRouteOptions } from "./node/agent_context_overview_routes.js";
 import { registerSkillGuidesRoutes, type SkillGuidesRouteOptions } from "./skills/skill_guides_routes.js";
 import { registerPersistentDefaultsRoutes, type PersistentDefaultsRoutes } from "./admin/persistent_defaults_routes.js";
+import { registerAntigravityBackendRoutes, type AntigravityBackendRoutes } from "./admin/antigravity_backend_routes.js";
+import { registerSummarySettingsRoutes, type SummarySettingsRoutes } from "./admin/summary_settings_routes.js";
 import { registerMcpCentralRoutes, type McpCentralRouteOptions } from "./mcp_central/routes.js";
 import { registerConversationRoutes, type ConversationRouteOptions } from "./conversation/conversation_routes.js";
 import { registerOwnedAgentRoutes, type OwnedAgentRouteOptions } from "./owned-agents/routes.js";
@@ -16,12 +25,16 @@ import { isExternalAccessRequestPath } from "./external_access/external_access_p
 import { registerExternalEventsRoutes, type ExternalIngressConfig } from "./mcp/external_events_transport.js";
 import { registerMcpHostRoutes } from "./mcp/mcp_host_routes.js";
 import type { McpHostOptions } from "./mcp/types.js";
-import { registerCardOrchestrationRoutes, type CardOrchestrationRouteOptions } from "./cards/card_orchestration_routes.js";
-import { registerCardOrchestrationDecisionRoutes, type CardOrchestrationDecisionRouteOptions } from "./cards/card_orchestration_decision_routes.js";
+import type { DeliveryLookupHostOptions } from "./mcp/delivery_handlers.js";
+import { registerDeliveryRoutes, type DeliveryRouteOptions } from "./session/delivery_routes.js";
+import { registerArchiveStorageRoutes, type ArchiveStorageProvider } from "./admin/archive_storage_routes.js";
+import { registerArchiveRunRoutes, type ArchiveRunProvider } from "./admin/archive_run_routes.js";
 import { registerR2SettingsRoutes, type R2SettingsProvider } from "./admin/r2_settings_routes.js";
 import Fastify, { type FastifyInstance } from "fastify";
+import { registerCoordinatorSettingsRoutes, type CoordinatorSettingsRouteOptions } from "./session/coordinator_settings_routes.js";
 import { registerCardDispatchSettingsRoutes, type CardDispatchSettingsRouteOptions } from "./cards/card_dispatch_settings_routes.js";
 import { registerPersistentContextHostRoutes, type PersistentContextHostRouteOptions } from "./persistent-context/persistent_context_host_routes.js";
+import { registerResponseCompression } from "./http/response_compression.js";
 
 import {
   registerAdminUsersRoutes,
@@ -99,10 +112,8 @@ import {
   registerNodeAgentProfileRoutes,
   type NodeAgentProfileRouteOptions,
 } from "./node/node_agent_profile_routes.js";
-import {
-  registerAgentPortraitRoutes,
-  type AgentPortraitRouteOptions,
-} from "./node/agent_portrait_routes.js";
+import { registerAgentPortraitRoutes, type AgentPortraitRouteOptions } from "./node/agent_portrait_routes.js";
+import { registerAgentCharacterRoutes, type AgentCharacterRouteOptions } from "./node/agent_character_routes.js";
 import {
   registerAgentProfileRoutes,
   type AgentProfileRouteOptions,
@@ -223,6 +234,8 @@ import {
 
 export type CreateAppOptions = {
   r2SettingsRoutes?: R2SettingsProvider;
+  archiveStorageRoutes?: ArchiveStorageProvider;
+  archiveRunRoutes?: ArchiveRunProvider;
   config: OrchServerTsConfig;
   logDestination?: ProductionLogDestination;
   corsAllowedOrigins?: readonly string[];
@@ -238,10 +251,16 @@ export type CreateAppOptions = {
   workerAttachmentRoutes?: WorkerAttachmentRouteOptions;
   folderRoutes?: FolderRouteOptions;
   persistentDefaultsRoutes?: PersistentDefaultsRoutes;
+  modelCatalogRoutes?: ModelCatalogRoutes;
+  antigravityBackendRoutes?: AntigravityBackendRoutes;
+  sessionIsolationRoutes?: SessionIsolationRoutes;
+  defaultExecutionNodeRoutes?: DefaultExecutionNodeRoutes;
+  installationSettingsRoutes?: InstallationSettingsRoutes;
+  summarySettingsRoutes?: SummarySettingsRoutes;
+  coordinatorSettingsRoutes?: CoordinatorSettingsRouteOptions;
   cardDispatchSettingsRoutes?:CardDispatchSettingsRouteOptions;
-  cardOrchestrationRoutes?:CardOrchestrationRouteOptions;
-  cardOrchestrationDecisionRoutes?:CardOrchestrationDecisionRouteOptions;
   nodeClaudeAuthRoutes?: NodeClaudeAuthRouteOptions;
+  nodeGitSetupRoutes?: NodeGitSetupRouteOptions;
   claudeCentralRoutes?: ClaudeCentralRouteOptions;
   mcpCentralRoutes?: McpCentralRouteOptions;
   nodeAgentProfileRoutes?: NodeAgentProfileRouteOptions;
@@ -249,6 +268,7 @@ export type CreateAppOptions = {
   skillGuidesRoutes?: SkillGuidesRouteOptions;
   agentProfileRoutes?: AgentProfileRouteOptions;
   agentPortraitRoutes?: AgentPortraitRouteOptions;
+  agentCharacterRoutes?: AgentCharacterRouteOptions;
   contextBundleRoutes?: ContextBundleRouteOptions;
   nodeWsRoute?: NodeWsRouteOptions;
   nodeSnapshotRoutes?: NodeSnapshotRouteOptions;
@@ -262,6 +282,7 @@ export type CreateAppOptions = {
   conversationRoutes?: ConversationRouteOptions;
   sessionCommandRoutes?: SessionCommandRouteOptions;
   sessionHistoryRoutes?: SessionHistoryRouteOptions;
+  deliveryRoutes?: DeliveryRouteOptions;
   sessionWorkspaceRoutes?: SessionWorkspaceRouteOptions;
   sessionSnapshotRoutes?: SessionSnapshotRouteOptions;
   sseReplayRoutes?: SseReplayRouteOptions;
@@ -273,6 +294,7 @@ export type CreateAppOptions = {
   publicStatusRoutes?: PublicStatusRouteOptions;
   userBackgroundRoutes?: UserBackgroundRouteOptions;
   userPreferencesRoutes?: UserPreferencesRouteOptions;
+  bootstrapRoutes?: boolean;
   flatFolderContentRoutes?: FlatFolderContentRouteOptions;
   pageYjsRoutes?: PageYjsRouteOptions;
   boardAssetRoutes?: BoardAssetRouteOptions;
@@ -291,7 +313,7 @@ export type CreateAppOptions = {
   externalAccessPublicRoutes?: ExternalAccessPublicRouteOptions;
   resolveSessionOwner?: McpHostOptions["resolveSessionOwner"];
   externalEvents?: import("./external_events/service.js").ExternalEventsService;
-  mcpHostRoutes?: Omit<McpHostOptions, "recurringJobs" | "cardOrchestration" | "cluster"> & { cluster: Omit<McpHostOptions["cluster"], "logger"> } & Partial<Pick<McpHostOptions, "recurringJobs" | "cardOrchestration">>;
+  mcpHostRoutes?: Omit<McpHostOptions, "recurringJobs" | "cluster"> & { cluster: Omit<McpHostOptions["cluster"], "logger"> } & Partial<Pick<McpHostOptions, "recurringJobs">>;
   persistenceHostRoutes?: PersistenceHostRouteOptions;
   persistentContextRoutes?: PersistentContextHostRouteOptions;
   usageSummaryRoutes?: UsageSummaryRouteOptions;
@@ -306,6 +328,7 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
   });
   const owners = options.routeOwners ?? routeOwnerManifest;
   registerProductionLogging(app, options.config.environment);
+  registerResponseCompression(app);
   if (options.corsAllowedOrigins !== undefined) {
     registerCorsBoundary(app, options.corsAllowedOrigins);
   }
@@ -313,6 +336,9 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
     registerProductionAuthGuard(app, { ...options.productionAuth, externalMcpPath: options.externalIngress?.path });
   }
 
+  if (options.adminUsersRoutes) registerAdminSurfaces(app, options.adminUsersRoutes.provider, {
+    configuredToken: options.config.authBearerToken, nodeCredentials: options.productionAuth?.nodeCredentials ?? null,
+  });
   if (options.exposeLocalHealthRoute) {
     app.get("/__orch_server_ts/health", async () => ({
       ok: true,
@@ -323,6 +349,9 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
   }
   if (options.nodeClaudeAuthRoutes !== undefined) {
     registerNodeClaudeAuthRoutes(app, options.nodeClaudeAuthRoutes);
+  }
+  if (options.nodeGitSetupRoutes !== undefined) {
+    registerNodeGitSetupRoutes(app, options.nodeGitSetupRoutes);
   }
   if (options.claudeCentralRoutes !== undefined) {
     registerClaudeCentralRoutes(app, options.claudeCentralRoutes);
@@ -345,6 +374,7 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
   if (options.agentPortraitRoutes !== undefined) {
     registerAgentPortraitRoutes(app, options.agentPortraitRoutes);
   }
+  if (options.agentCharacterRoutes !== undefined) registerAgentCharacterRoutes(app, options.agentCharacterRoutes);
   if (options.contextBundleRoutes !== undefined) {
     registerContextBundleRoutes(app, options.contextBundleRoutes);
   }
@@ -386,7 +416,9 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
     registerRecurringJobRoutes(app, options.recurringJobRoutes);
   }
   if (options.mcpHostRoutes) {
-    const mcpOptions: McpHostOptions = { ...options.mcpHostRoutes,
+    const mcpOptions: McpHostOptions & DeliveryLookupHostOptions = { ...options.mcpHostRoutes,
+    isAdminEmail: options.adminUsersRoutes?.provider?.isAdminEmail ?? options.mcpHostRoutes.isAdminEmail,
+    ...(options.deliveryRoutes ? { deliveries: options.deliveryRoutes.lookup } : {}),
     ...(options.persistentDefaultsRoutes ? { persistentDefaults: options.persistentDefaultsRoutes } : {}),
     ownedAgents: options.ownedAgentRoutes?.service, resolveSessionOwner: options.resolveSessionOwner ?? options.mcpHostRoutes.resolveSessionOwner, environment: options.config.environment,
     sessionMessages: options.sessionActionCommandRoutes ?? options.mcpHostRoutes.sessionMessages,
@@ -395,7 +427,6 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
     } } : {}),
     cluster: { ...options.mcpHostRoutes.cluster, logger: app.log },
     recurringJobs: options.recurringJobHostRoutes ?? options.mcpHostRoutes.recurringJobs!,
-    cardOrchestration: options.cardOrchestrationRoutes ?? options.mcpHostRoutes.cardOrchestration!,
     ...(options.pageYjsRoutes ? { pages: { service: options.pageYjsRoutes.createService(app.log), logger: app.log } } : {}),
     ...(options.skillGuidesRoutes ? { skillLintReport: options.skillGuidesRoutes.store } : {}),
     ...(options.mcpHostRoutes.skills ? { skills: { ...options.mcpHostRoutes.skills, logger: app.log } } : {}),
@@ -426,6 +457,7 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
     registerSessionEventAttachmentRoutes(app, options.sessionHistoryRoutes);
   }
   if (options.sessionWorkspaceRoutes !== undefined) registerSessionWorkspaceRoutes(app, options.sessionWorkspaceRoutes);
+  if (options.deliveryRoutes !== undefined) registerDeliveryRoutes(app, options.deliveryRoutes);
   if (options.sessionSnapshotRoutes !== undefined) {
     registerSessionSnapshotRoutes(app, options.sessionSnapshotRoutes);
   }
@@ -460,6 +492,8 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
     registerOAuthRoutes(app, options.oauthRoutes);
   }
   if (options.r2SettingsRoutes) registerR2SettingsRoutes(app, options.r2SettingsRoutes);
+  if (options.archiveStorageRoutes) registerArchiveStorageRoutes(app, options.archiveStorageRoutes);
+  if (options.archiveRunRoutes) registerArchiveRunRoutes(app, options.archiveRunRoutes);
   if (options.ownedAgentRoutes) registerOwnedAgentRoutes(app, options.ownedAgentRoutes);
   if (options.accessLinkRoutes) registerAccessLinkRoutes(app, options.accessLinkRoutes);
   if (options.outboundWebhookRoutes) registerOutboundWebhookRoutes(app, options.outboundWebhookRoutes);
@@ -489,10 +523,16 @@ export function createApp(options: CreateAppOptions): FastifyInstance {
   if (options.userPreferencesRoutes !== undefined) {
     registerUserPreferencesRoutes(app, options.userPreferencesRoutes);
   }
+  if (options.bootstrapRoutes) registerBootstrapRoutes(app);
   if (options.persistentDefaultsRoutes) registerPersistentDefaultsRoutes(app, options.persistentDefaultsRoutes);
+  if (options.modelCatalogRoutes) registerModelCatalogRoutes(app, options.modelCatalogRoutes);
+  if (options.antigravityBackendRoutes) registerAntigravityBackendRoutes(app, options.antigravityBackendRoutes);
+  if (options.sessionIsolationRoutes) registerSessionIsolationRoutes(app, options.sessionIsolationRoutes);
+  if (options.defaultExecutionNodeRoutes) registerDefaultExecutionNodeRoutes(app, options.defaultExecutionNodeRoutes);
+  if (options.installationSettingsRoutes) registerInstallationSettingsRoutes(app, options.installationSettingsRoutes);
+  if (options.summarySettingsRoutes) registerSummarySettingsRoutes(app, options.summarySettingsRoutes);
+  if (options.coordinatorSettingsRoutes) registerCoordinatorSettingsRoutes(app, options.coordinatorSettingsRoutes);
   if (options.cardDispatchSettingsRoutes) registerCardDispatchSettingsRoutes(app,options.cardDispatchSettingsRoutes);
-  if (options.cardOrchestrationRoutes) registerCardOrchestrationRoutes(app,options.cardOrchestrationRoutes);
-  if (options.cardOrchestrationDecisionRoutes) registerCardOrchestrationDecisionRoutes(app,options.cardOrchestrationDecisionRoutes);
   if (options.folderRoutes !== undefined) {
     registerFolderRoutes(app, {
       ...options.folderRoutes,

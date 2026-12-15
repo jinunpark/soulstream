@@ -1,21 +1,23 @@
 // @vitest-environment jsdom
 
 import { act, createElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SEARCH_FILTERS,
+  type SearchFilters,
+} from "@soulstream/search-contract";
+import {
   buildSessionSearchRequestUrl,
   hasExactNormalizedSessionTitle,
   useSessionSearch,
-  type SearchFilters,
 } from "./useSessionSearch";
+import { createDomView, type DomView } from "../tests/dom_test_helpers";
 
 vi.mock("@seosoyoung/soul-ui", () => ({
   useUiEventTracker: () => vi.fn(),
 }));
 
-let root: Root | null = null;
+let view: DomView | undefined;
 let current: ReturnType<typeof useSessionSearch>;
 
 function HookProbe() {
@@ -28,10 +30,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  if (root) {
-    await act(async () => root?.unmount());
-    root = null;
-  }
+  await view?.dispose();
+  view = undefined;
   vi.unstubAllGlobals();
 });
 
@@ -99,15 +99,8 @@ describe("buildSessionSearchRequestUrl", () => {
 
 describe("useSessionSearch staged requests", () => {
   it("publishes lexical rows before expansion and retains them when expansion fails", async () => {
-    const lexical = deferred<Response>();
-    const expanded = deferred<Response>();
-    const fetchMock = vi.fn()
-      .mockReturnValueOnce(lexical.promise)
-      .mockReturnValueOnce(expanded.promise);
-    vi.stubGlobal("fetch", fetchMock);
-    const container = document.createElement("div");
-    root = createRoot(container);
-    await act(async () => root?.render(createElement(HookProbe)));
+    const { calls: [lexical, expanded], fetchMock } = deferredFetch(2);
+    await mountProbe();
 
     let request!: Promise<void>;
     await act(async () => {
@@ -126,7 +119,7 @@ describe("useSessionSearch staged requests", () => {
       await Promise.resolve();
     });
 
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["lexical-target"]);
+    expect(resultIds()).toEqual(["lexical-target"]);
     expect(current.loading).toBe(false);
     expect(current.expansionPending).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -136,7 +129,7 @@ describe("useSessionSearch staged requests", () => {
       expanded.resolve(jsonResponse({}, false));
       await request;
     });
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["lexical-target"]);
+    expect(resultIds()).toEqual(["lexical-target"]);
     expect(current.expansionFailed).toBe(true);
     expect(current.expansionPending).toBe(false);
     expect(current.loading).toBe(false);
@@ -157,15 +150,13 @@ describe("useSessionSearch staged requests", () => {
           query_expansion: { status: "partial", reason: "timeout", latency_ms: 4_500 },
         },
       })));
-    const container = document.createElement("div");
-    root = createRoot(container);
-    await act(async () => root?.render(createElement(HookProbe)));
+    await mountProbe();
 
     await act(async () => {
       await current.search("의역 질의");
     });
 
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["lexical-target"]);
+    expect(resultIds()).toEqual(["lexical-target"]);
     expect(current.expansionFailed).toBe(true);
     expect(current.expansionPending).toBe(false);
     expect(current.loading).toBe(false);
@@ -190,9 +181,7 @@ describe("useSessionSearch staged requests", () => {
         }],
       }));
     vi.stubGlobal("fetch", fetchMock);
-    const container = document.createElement("div");
-    root = createRoot(container);
-    await act(async () => root?.render(createElement(HookProbe)));
+    await mountProbe();
 
     await act(async () => {
       await current.search("의역 질의");
@@ -207,20 +196,13 @@ describe("useSessionSearch staged requests", () => {
   });
 
   it("invalidates an in-flight expanded response as soon as filters change", async () => {
-    const lexical = deferred<Response>();
-    const expanded = deferred<Response>();
-    const fetchMock = vi.fn()
-      .mockReturnValueOnce(lexical.promise)
-      .mockReturnValueOnce(expanded.promise);
-    vi.stubGlobal("fetch", fetchMock);
-    const container = document.createElement("div");
-    root = createRoot(container);
-    await act(async () => root?.render(createElement(HookProbe)));
+    const { calls: [lexical, expanded], fetchMock } = deferredFetch(2);
+    await mountProbe();
 
     let request!: Promise<void>;
     await act(async () => {
       request = current.search("의역 질의");
-      lexical.resolve(jsonResponse({ session_results: [sessionResult("lexical", "다른 제목")] }));
+      lexical.resolve(respond(sessionResult("lexical", "다른 제목")));
       await lexical.promise;
       await Promise.resolve();
       await Promise.resolve();
@@ -229,36 +211,25 @@ describe("useSessionSearch staged requests", () => {
 
     await act(async () => current.invalidate());
     expect(expandedSignal.aborted).toBe(true);
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["lexical"]);
+    expect(resultIds()).toEqual(["lexical"]);
 
     await act(async () => {
-      expanded.resolve(jsonResponse({ session_results: [sessionResult("late", "늦은 의미 결과")] }));
+      expanded.resolve(respond(sessionResult("late", "늦은 의미 결과")));
       await request;
     });
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["lexical"]);
+    expect(resultIds()).toEqual(["lexical"]);
     expect(current.expansionPending).toBe(false);
   });
 
   it("aborts a previous expansion and ignores its late results after a new query", async () => {
-    const oldLexical = deferred<Response>();
-    const oldExpanded = deferred<Response>();
-    const newLexical = deferred<Response>();
-    const newExpanded = deferred<Response>();
-    const fetchMock = vi.fn()
-      .mockReturnValueOnce(oldLexical.promise)
-      .mockReturnValueOnce(oldExpanded.promise)
-      .mockReturnValueOnce(newLexical.promise)
-      .mockReturnValueOnce(newExpanded.promise);
-    vi.stubGlobal("fetch", fetchMock);
-    const container = document.createElement("div");
-    root = createRoot(container);
-    await act(async () => root?.render(createElement(HookProbe)));
+    const { calls: [oldLexical, oldExpanded, newLexical, newExpanded], fetchMock } = deferredFetch(4);
+    await mountProbe();
 
     let oldRequest!: Promise<void>;
     await act(async () => {
       oldRequest = current.search("옛 질의");
       await Promise.resolve();
-      oldLexical.resolve(jsonResponse({ session_results: [sessionResult("old", "옛 제목")] }));
+      oldLexical.resolve(respond(sessionResult("old", "옛 제목")));
       await oldLexical.promise;
       await Promise.resolve();
     });
@@ -268,24 +239,109 @@ describe("useSessionSearch staged requests", () => {
     await act(async () => {
       newRequest = current.search("새 질의");
       await Promise.resolve();
-      newLexical.resolve(jsonResponse({ session_results: [sessionResult("new", "새 제목 결과")] }));
+      newLexical.resolve(respond(sessionResult("new", "새 제목 결과")));
       await newLexical.promise;
       await Promise.resolve();
     });
     expect(oldSignal.aborted).toBe(true);
 
     await act(async () => {
-      oldExpanded.resolve(jsonResponse({ session_results: [sessionResult("late-old", "늦은 결과")] }));
+      oldExpanded.resolve(respond(sessionResult("late-old", "늦은 결과")));
       await oldRequest;
     });
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["new"]);
+    expect(resultIds()).toEqual(["new"]);
     await act(async () => {
-      newExpanded.resolve(jsonResponse({ session_results: [sessionResult("new-expanded", "새 질의 확장 결과")] }));
+      newExpanded.resolve(respond(sessionResult("new-expanded", "새 질의 확장 결과")));
       await newRequest;
     });
-    expect(current.sessionResults.map((result) => result.session_id)).toEqual(["new-expanded"]);
+    expect(resultIds()).toEqual(["new-expanded"]);
   });
 });
+
+describe("useSessionSearch scope", () => {
+  it("searches session names and folders through one /api/sessions request without /cogito/search", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({
+      sessions: [{
+        agent_session_id: "name-hit",
+        display_name: "이름 결과",
+        folder_name: "검색 폴더",
+        updated_at: "2026-09-23T00:00:00Z",
+      }],
+      total: 1,
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    await mountProbe();
+
+    await act(async () => {
+      await current.search("검색", DEFAULT_SEARCH_FILTERS, 20, "typing", "sessions");
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const url = new URL(String(fetchMock.mock.calls[0]?.[0]), "https://dashboard.test");
+    expect(url.pathname).toBe("/api/sessions");
+    expect(url.searchParams.get("search")).toBe("검색");
+    expect(fetchMock.mock.calls.map((call) => String(call[0])).join(" "))
+      .not.toContain("/cogito/search");
+    expect(current.rows).toHaveLength(1);
+    expect(current.rows[0]).toMatchObject({
+      session_id: "name-hit",
+      session: { folder_name: "검색 폴더" },
+      matches: [],
+    });
+  });
+
+  it("sends folder and period filters only as query keys and keeps every server session row", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({
+      results: [],
+      navigation_results: [],
+      session_results: [
+        {
+          ...sessionResult("server-row", "서버 결과"),
+          folder_id: "other-folder",
+        },
+      ],
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    await mountProbe();
+
+    await act(async () => {
+      await current.search("needle", {
+        ...DEFAULT_SEARCH_FILTERS,
+        folderId: "folder-a",
+        period: "7d",
+      });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const url = new URL(String(call[0]), "https://dashboard.test");
+      expect(url.pathname).toBe("/cogito/search");
+      expect(url.searchParams.get("session_folder_id")).toBe("folder-a");
+      expect(url.searchParams.get("session_updated_after")).not.toBeNull();
+      expect(url.searchParams.has("folder_id")).toBe(false);
+    }
+    expect(current.rows.map((row) => row.session_id)).toEqual(["server-row"]);
+  });
+});
+
+async function mountProbe() {
+  view = createDomView();
+  await view.render(createElement(HookProbe));
+}
+
+const resultIds = () => current.sessionResults.map((result) => result.session_id);
+
+function deferredFetch(count: number) {
+  const calls = Array.from({ length: count }, () => deferred<Response>());
+  const fetchMock = vi.fn();
+  for (const call of calls) fetchMock.mockReturnValueOnce(call.promise);
+  vi.stubGlobal("fetch", fetchMock);
+  return { calls, fetchMock };
+}
+
+function respond(...rows: object[]) {
+  return jsonResponse({ session_results: rows });
+}
 
 function sessionResult(session_id: string, title: string) {
   return {
@@ -315,3 +371,18 @@ function deferred<T>() {
   const promise = new Promise<T>((onResolve) => { resolve = onResolve; });
   return { promise, resolve };
 }
+
+it("keeps the same name supplement request across renders", async () => {
+  let release!: (response: Response) => void;
+  vi.stubGlobal("fetch", () => new Promise<Response>(resolve => { release = resolve; }));
+  view = createDomView();
+  const render = () => act(() => { view!.root.render(createElement(HookProbe)); });
+  await render();
+  const supplement = current.supplementSessions;
+  const pending = supplement(["sample"], new Set());
+  await render();
+  await render();
+  release(Response.json({sessions: [{display_name: "새 이름"}]}));
+  expect(await pending).toEqual([{display_name: "새 이름"}]);
+  expect(current.supplementSessions).toBe(supplement);
+});

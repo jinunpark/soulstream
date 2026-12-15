@@ -9,13 +9,13 @@ import { createRecurringSession } from "../src/session/recurring_session_creatio
 import {
   createLiveOrchestratorProviderBundle,
   createOrchestratorRuntimeServices,
-  parseOrchServerConfig,
   type LiveProviderDependencies,
 } from "../src/index.js";
 import { UI_EVENT_COLLECTION_DISABLED } from "../src/ui-events/ui_event_settings.js";
-import { repositoryModelCatalog } from "./helpers/model_catalog.js";
+import { sampleModelCatalogStore } from "./helpers/model_catalog.js";
+import { createTestOrchConfig } from "./orch_test_config.js";
 
-const catalog = repositoryModelCatalog();
+const catalog = sampleModelCatalogStore();
 
 const asset = {
   id: "attachment-a",
@@ -162,13 +162,14 @@ describe("live attachment input admission wiring", () => {
     const createSession = vi.fn((_payload: unknown) => routed);
     const job = {
       jobId: "job-1",
+      ownerEmail: "owner@example.test",
       prompt: "run",
       nodeId: "node-a",
       agentId: "agent-a",
       modelPreset: null,
       modelPresetFallbacks: [],
       folderId: "folder-a",
-      executionCaller: { source: "browser", email: "owner@example.test", user_id: "owner-user" },
+      executionCaller: { source: "browser", email: "stale@example.test", user_id: "owner-user" },
     };
     const run = { runId: "run-1", sessionId: input().sessionId };
 
@@ -196,11 +197,7 @@ describe("live attachment input admission wiring", () => {
       getSqlScopeEvidence: vi.fn(async () => null),
       listLegacyCandidateScopes: vi.fn(async () => []),
     };
-    const config = parseOrchServerConfig({
-      environment: "test",
-      databaseUrl: "postgres://soulstream_test@localhost/soulstream_test",
-      authBearerToken: "test-token",
-    });
+    const config = createTestOrchConfig();
     const runtimeServices = createOrchestratorRuntimeServices({
       config,
       nodeCredentials: null,
@@ -304,7 +301,9 @@ function createFactoryDependencies(repository: AttachmentReadRepository): LivePr
   const catalog: Record<string, unknown> = {
     attachmentReadRepository: repository,
     attachmentCommitRepository: {},
-    adminUsersRepository: { findUserByEmail: async () => null },
+    adminUsersRepository: { findUserByEmail: async (email: string) => email === "owner@example.test"
+      ? { email, id: "00000000-0000-4000-8000-000000000001", disabled: false, isAdmin: true, allowedFolderIds: [] }
+      : null },
     folderRouteProvider: {
       listFolders: async () => [], listSessionAssignments: async () => ({}),
       listSessionAssignmentsByIds: async () => ({}), listBoardItemIdsForSessionDeletion: async () => [],

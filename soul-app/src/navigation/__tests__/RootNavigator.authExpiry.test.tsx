@@ -4,7 +4,7 @@ import { Alert, Linking } from 'react-native';
 
 const mockAuthenticatedProps = jest.fn();
 const mockLeavePersistent = jest.fn();
-const mockOpenPersistentReport = jest.fn((_sessionId: string, _entryKey: string, onOpen: () => void) => onOpen());
+const mockOpenPersistentReport = jest.fn((_sessionId: string, onOpen: () => void) => onOpen());
 jest.mock('expo-notifications', () => ({
   addNotificationResponseReceivedListener: jest.fn(() => ({ remove: jest.fn() })),
   getLastNotificationResponseAsync: jest.fn(async () => null),
@@ -84,6 +84,7 @@ import { resetAuthScopeForTest } from '../../lib/auth-scope';
 import { useAuthStore } from '../../store/authStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useUIStore } from '../../store/uiStore';
+import { flushInAct } from '../../test-support/act';
 
 const BASE = 'https://soul.test';
 const isFolderRequest = (input: RequestInfo | URL) =>
@@ -127,7 +128,7 @@ beforeEach(() => {
       }));
     }
     if (
-      url.includes('/api/planner/today')
+      url.includes('/api/planner/starred-folders')
       || isFolderRequest(input)
       || url.includes('/api/sessions')
     ) {
@@ -176,7 +177,7 @@ test.each(notificationCases.flatMap(([kind, data, target]) =>
   expect(mockAuthenticatedProps.mock.calls.some(([props]) => props.sessionIntent === true)).toBe(true);
   expect(recordUiUsageEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'notification_open', target }));
   if (kind === 'report') {
-    expect(mockOpenPersistentReport).toHaveBeenCalledWith('pas-report', 'entry', expect.any(Function));
+    expect(mockOpenPersistentReport).toHaveBeenCalledWith('pas-report', expect.any(Function));
     expect(navigationRef.navigate).toHaveBeenCalledWith(...(device === 'phone'
       ? ['PersistentTab', { screen: 'PersistentSession', pop: true }]
       : ['PersistentSession']));
@@ -230,10 +231,7 @@ test('session deep link waits for auth readiness and then opens the exact sessio
     42,
     expect.any(Function),
   );
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-  });
+  await flushInAct(2);
 });
 
 test('phone session intent can retry after linked-task resolution fails', async () => {
@@ -488,13 +486,13 @@ test('auth 설정 조회 실패 뒤 데일리 조회 401도 로그인 화면으�
   await waitFor(() => expect(screen.getByTestId('authenticated-app')).toBeTruthy());
 
   await act(async () => {
-    await expect(createApiClient(BASE).getPlannerToday('2026-09-23'))
+    await expect(createApiClient(BASE).getStarredFolders())
       .rejects.toMatchObject({ status: 401 });
   });
 
   await waitFor(() => expect(screen.getByTestId('login-screen')).toBeTruthy());
   expect(useAuthStore.getState()).toMatchObject({ jwt: null, authRejected: true });
-  expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/planner/today'))).toBe(true);
+  expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/planner/starred-folders'))).toBe(true);
 
   fetchMock.mockImplementation((input: RequestInfo | URL) => {
     const url = String(input);
@@ -528,7 +526,7 @@ test('401 이후 늦게 끝난 설정 조회 실패가 로그인 거부 신호�
   const screen = render(<RootNavigator />);
 
   await act(async () => {
-    await expect(createApiClient(BASE).getPlannerToday('2026-09-23'))
+    await expect(createApiClient(BASE).getStarredFolders())
       .rejects.toMatchObject({ status: 401 });
   });
   await waitFor(() => expect(screen.getByTestId('login-screen')).toBeTruthy());

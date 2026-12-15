@@ -1,11 +1,9 @@
 // 500줄 예외: 페이지 문서와 연결의 수명주기를 한 서비스에서 소유한다.
 import { randomUUID } from "node:crypto";
 import type { HandoverGate } from "../runtime/handover_gate.js";
-import type { IncomingMessage } from "node:http";
 
 import { Hocuspocus } from "@hocuspocus/server";
 import type { FastifyBaseLogger } from "fastify";
-import type WebSocket from "ws";
 import * as Y from "yjs";
 import type {
   BacklinkDto,
@@ -14,7 +12,7 @@ import type {
   PageListDto,
 } from "@soulstream/page-model";
 
-import type { SocketAuthConfig } from "../auth/socket_auth.js";
+import { pageStaleUnloadGuard } from "./page_stale_unload_guard.js";
 import { PageMutationCore, type CreatePageMutationInput, type PageMutationInput } from "./page_mutation_core.js";
 import type {
   CommitPageMutationInput,
@@ -45,17 +43,11 @@ import {
   type PageBlockTransferResult,
 } from "./page_block_transfer_service.js";
 import { PageAsyncMutex } from "./page_async_mutex.js";
-import { createPageYjsAuthExtension } from "./page_yjs_auth_extension.js";
 import {
   notifyPageUpdates,
   type PageUpdatedObserver,
 } from "./page_update_notifications.js";
 import { syncCommittedPageSnapshot } from "./page_committed_snapshot_sync.js";
-
-import {
-  NODE_CREDENTIAL_REVOKED_CLOSE_CODE,
-  NODE_CREDENTIAL_REVOKED_REASON,
-} from "../node_credentials/revocation.js";
 
 export interface PageServiceRepository extends PageYjsPersistenceRepository {
   getPageMutationByIdempotencyKey(
@@ -66,7 +58,6 @@ export interface PageServiceRepository extends PageYjsPersistenceRepository {
     pageId: string,
   ): Promise<{ pageCreatedAt: Date; pageUpdatedAt: Date } | null>;
   findPageIdByTitle(title: string): Promise<string | null>;
-  findPageIdByDailyDate(date: string): Promise<string | null>;
   listPages(input: {
     starred?: boolean;
     cursor?: string;
@@ -90,9 +81,6 @@ export interface PageYjsServiceConfig {
   repository: PageServiceRepository;
   mutationCore?: PageMutationCore;
   createOperationId?: () => string;
-  createPageId?: () => string;
-  now?: () => Date;
-  auth?: SocketAuthConfig;
   logger?: FastifyBaseLogger;
   onPageUpdated?: PageUpdatedObserver;
   mutateFolderIdentity?: (
@@ -115,29 +103,17 @@ export interface PageServiceMutationResult extends PageServiceReadResult {
   idempotent?: boolean;
 }
 
-export interface PageServiceDailyResult {
-  page: PageDto;
-  created: boolean;
-  operation?: PageOperationRecord;
-}
-
 export class PageYjsService {
-  private readonly sockets = new Set<WebSocket>();
   private closePromise: Promise<void> | undefined;
   private readonly mutationCore: PageMutationCore;
   private readonly createOperationId: () => string;
-  private readonly createPageId: () => string;
-  private readonly now: () => Date;
   private readonly mutex = new PageAsyncMutex();
-  private readonly dailyMutex = new PageAsyncMutex();
   private readonly hocuspocus: Hocuspocus;
   private readonly persistence: PageYjsPersistence;
 
   constructor(private readonly config: PageYjsServiceConfig) {
     this.mutationCore = config.mutationCore ?? new PageMutationCore();
     this.createOperationId = config.createOperationId ?? randomUUID;
-    this.createPageId = config.createPageId ?? randomUUID;
-    this.now = config.now ?? (() => new Date());
     this.persistence = createPageYjsPersistence(config.repository, this.mutex, {
       withDocumentAccess: config.documentGate ? action => config.documentGate!.run(action) : undefined,
       onFailure: ({ documentName, attempts, error }) => {
@@ -165,13 +141,7 @@ export class PageYjsService {
       quiet: true,
       debounce: config.storeDebounceMs ?? 500,
       maxDebounce: config.storeMaxDebounceMs ?? 5_000,
-      extensions: [
-        ...(config.auth === undefined
-          ? []
-          : [createPageYjsAuthExtension(config.auth, config.logger)]),
-        this.persistence.updateCollector,
-        this.persistence.database,
-      ],
+      extensions: [this.persistence.updateCollector, this.persistence.database, pageStaleUnloadGuard],
     });
   }
 
@@ -314,63 +284,6 @@ export class PageYjsService {
     return await this.config.repository.getPageBacklinks(input);
   }
 
-  async getDailyPage(input: {
-    date?: string;
-    actor: CreatePageMutationInput["actor"];
-  }): Promise<PageServiceDailyResult> {
-    const date = input.date ?? kstDate(this.now());
-    return await this.dailyMutex.runExclusive(date, async () => {
-      const existingId = await this.config.repository.findPageIdByDailyDate(date);
-      if (existingId) return { page: (await this.getPage(existingId)).page, created: false };
-      const created = await this.createPage({
-        page: {
-          id: this.createPageId(),
-          title: dailyPageTitle(date),
-          dailyDate: date,
-          metadata: {},
-        },
-        actor: input.actor,
-        idempotencyKey: `get_daily_page:KST:${date}`,
-      });
-      return { page: created.page, operation: created.operation, created: true };
-    });
-  }
-
-  handleConnection(socket: WebSocket, request: IncomingMessage, pageId: string): void {
-    this.sockets.add(socket);
-    socket.once("close", () => this.sockets.delete(socket));
-    socket.pause();
-    void (this.config.documentGate
-      ? this.config.documentGate.run(() => this.openConnection(socket, request, pageId))
-      : this.openConnection(socket, request, pageId)).catch(() => socket.close(1012, "orchestrator_handover"));
-  }
-
-  /**
-   * Close every live Yjs connection authenticated by a revoked node credential.
-   * The credential id is stamped into the Hocuspocus connection context by the
-   * auth extension. Returns the number of connections closed.
-   */
-  closeConnectionsForCredential(credentialId: string): number {
-    let closed = 0;
-    for (const document of this.hocuspocus.documents.values()) {
-      for (const connection of document.getConnections()) {
-        const context = connection.context as { credentialId?: unknown } | undefined;
-        if (context?.credentialId !== credentialId) continue;
-        connection.close({
-          code: NODE_CREDENTIAL_REVOKED_CLOSE_CODE,
-          reason: NODE_CREDENTIAL_REVOKED_REASON,
-        });
-        closed += 1;
-      }
-    }
-    return closed;
-  }
-  assertWebsocketAuthConfigured(): void {
-    if (this.config.auth === undefined) {
-      throw new Error("Page Yjs websocket authentication is not configured");
-    }
-  }
-
   decodeSnapshot(snapshot: Uint8Array): Y.Doc {
     const document = new Y.Doc();
     Y.applyUpdate(document, snapshot);
@@ -384,12 +297,6 @@ export class PageYjsService {
 
   async closeForHandover(): Promise<void> {
     await this.config.documentGate?.close();
-    await Promise.all([...this.sockets].map(socket => new Promise<void>(resolve => {
-      if (socket.readyState === socket.CLOSED) { resolve(); return; }
-      const timer = setTimeout(() => socket.terminate(), 1_500);
-      socket.once("close", () => { clearTimeout(timer); resolve(); });
-      socket.close(1012, "orchestrator_handover");
-    })));
     await this.close();
   }
 
@@ -411,27 +318,6 @@ export class PageYjsService {
     });
   }
 
-  private async openConnection(
-    socket: WebSocket,
-    request: IncomingMessage,
-    pageId: string,
-  ): Promise<void> {
-    try {
-      const documentName = getPageYjsDocumentName(pageId);
-      const snapshot = await this.config.repository.getPageYjsSnapshot(documentName);
-      if (!snapshot) throw new Error(`page snapshot missing: ${pageId}`);
-      readPageYDocReplica(pageId, this.decodeSnapshot(snapshot));
-      this.hocuspocus.handleConnection(socket, request, { pageId, documentName });
-      socket.resume();
-    } catch (error) {
-      this.config.logger?.error(
-        { err: error, pageId },
-        "Page Yjs websocket rejected invalid document",
-      );
-      socket.resume();
-      socket.close(1008, "invalid page document");
-    }
-  }
   private async resolveIdempotent(
     idempotencyKey: string,
   ): Promise<PageServiceMutationResult | null> {
@@ -458,23 +344,6 @@ export class PageYjsService {
 
 }
 
-function kstDate(now: Date): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Seoul",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(now);
-  const value = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((part) => part.type === type)?.value ?? "";
-  return `${value("year")}-${value("month")}-${value("day")}`;
-}
-
-function dailyPageTitle(date: string): string {
-  const [year, month, day] = date.split("-").map(Number);
-  return `${year}년 ${month}월 ${day}일`;
-}
-
 export function toMutationResult(
   replica: PageYjsReplica,
   mapping: Record<string, string>,
@@ -496,7 +365,7 @@ function toReadResult(
     page: {
       id: replica.page.id,
       title: replica.page.title,
-      daily_date: replica.page.dailyDate,
+      daily_date: null,
       version: replica.page.mutationVersion,
       archived: replica.page.archived,
       metadata: replica.page.metadata,

@@ -8,7 +8,6 @@
 // === Constants ===
 export {
   SYSTEM_FOLDER_IDS,
-  SYSTEM_FOLDERS,
   DEFAULT_FOLDER_KEY,
   DEFAULT_FOLDER_ID,
   isSystemFolderId,
@@ -18,8 +17,6 @@ export type { SystemFolderKey, SystemFolderId } from "./constants";
 export { fetchNodeModelPresets } from "./model-presets";
 export { fetchSessionStory } from "./session-story-api";
 export type { SessionStory } from "./session-story-api";
-export { resolveSearchChatFocus } from "./search-focus";
-export type { ChatFocusTarget, SearchChatFocus } from "./search-focus";
 
 // === Types (types.ts is itself a barrel) ===
 export type {

@@ -9,6 +9,7 @@ import { redirectRetiredDashboardPathname } from "./dashboard-routes";
 import { usePersistentSessionStartup } from './v3/use-persistent-session-startup';
 import { V3Toast } from './v3/V3Toast';
 import { DashboardInternalLinks } from './v3/DashboardInternalLinks';
+import { useTranslation } from "react-i18next";
 
 const V3DashboardLayout = lazy(() =>
   import("./v3/V3DashboardLayout").then((mod) => ({
@@ -27,11 +28,15 @@ const IosComponentsReviewPage = lazy(() =>
 );
 
 const DialoguesReviewPage = lazy(() => import("./v3/DialoguesReviewPage").then(mod => ({default:mod.DialoguesReviewPage})));
+const ConstellationReviewPage = lazy(() => import("./constellation/review/ConstellationReviewPage").then(mod => ({default:mod.ConstellationReviewPage})));
+const ConstellationIndexPage = lazy(() => import("./constellation/index/ConstellationIndexPage").then(mod => ({ default: mod.ConstellationIndexPage })));
 const PersistentSessionScreen = lazy(() => import('./v3/PersistentSessionScreen').then(mod => ({ default: mod.PersistentSessionScreen })));
 const OAuthConsentPage = lazy(() => import('./v3/OAuthConsentPage').then(mod => ({ default: mod.OAuthConsentPage })));
 
 export function App() {
+  const { t } = useTranslation();
   const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [linkResult, setLinkResult] = useState(() => new URLSearchParams(window.location.search).get("account_link"));
   const startupToast = usePersistentSessionStartup(pathname);
 
   useEffect(() => {
@@ -53,8 +58,17 @@ export function App() {
     document.title = "Soulstream Dashboard";
   }, []);
 
+  useEffect(() => {
+    if (!linkResult) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("account_link");
+    window.history.replaceState(window.history.state, "", url);
+    const timer = window.setTimeout(() => setLinkResult(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [linkResult]);
+
   return (
-    <DashboardInternalLinks><V3Toast message={startupToast}/><Suspense fallback={null}>
+    <DashboardInternalLinks><V3Toast message={linkResult ? t(linkResult === "success" ? "auth.account.linked" : linkResult === "in_use" ? "auth.account.identityInUse" : "auth.account.linkFailed") : startupToast}/><Suspense fallback={null}>
       {/^\/persistent(?:\/[^/]+)?\/?$/.test(pathname)
         ? <PersistentSessionScreen sessionId={pathname.split('/')[2] ? decodeURIComponent(pathname.split('/')[2]!) : undefined}/>
         : pathname === "/oauth/consent" ? <OAuthConsentPage />
@@ -62,6 +76,10 @@ export function App() {
         ? <IosComponentsReviewPage section="dialogues" />
         : pathname === "/components/ios" || pathname === "/components/ios/"
         ? <IosComponentsReviewPage />
+        : pathname === "/constellation" || pathname === "/constellation/"
+        ? <ConstellationIndexPage />
+        : pathname === "/components/constellation" || pathname === "/components/constellation/"
+        ? <ConstellationReviewPage />
         : pathname === "/dialogues" || pathname === "/dialogues/" ? <DialoguesReviewPage />
         : pathname === "/components" ? <ComponentsReviewLayout /> : <V3DashboardLayout />}
     </Suspense></DashboardInternalLinks>

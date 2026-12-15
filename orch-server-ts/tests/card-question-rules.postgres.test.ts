@@ -1,9 +1,7 @@
-import { readFileSync } from "node:fs";
 import postgres from "postgres";
 import type { FastifyRequest } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { startPostgresTestContainer } from "../../packages/db-schema/scripts/postgres-test-container.mjs";
-import { waitForPostgres } from "./persistent-session-settings-world.js";
+import { openIsolatedPostgres } from "./isolated_postgres_harness.js";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
 import { CardControlPlaneService } from "../src/cards/card_control_plane_service.js";
 import { CardDispatchRepository } from "../src/cards/card_dispatch_repository.js";
@@ -13,17 +11,15 @@ import { applyCardQuestionReply } from "../src/session/card_question_reply.js";
 
 // Same disposable production-schema fixture as persistent-report.postgres.test.ts.
 describe("card question answers and author withdrawal", () => {
-  let sql: ReturnType<typeof postgres>, stop: () => void;
+  let sql: ReturnType<typeof postgres>, stop: () => Promise<void>;
   let cards: CardControlPlaneService, reports: PersistentReportService, dispatcher: CardDispatcher;
   const human = { actorKind: "user" as const, actorSessionId: null, actorUserId: "director" };
   const messages = vi.fn(async (_sessionId: string, _text: string) => {});
   const warn = vi.fn();
   beforeAll(async () => {
-    const container = startPostgresTestContainer({ user: "question_rules_test", password: "question_rules_test", database: "question_rules_test_db" });
-    stop = container.stop;
-    sql = postgres(`postgres://question_rules_test:question_rules_test@127.0.0.1:${container.port}/question_rules_test_db`, { max: 4, onnotice: () => {} });
-    await waitForPostgres(sql);
-    await sql.unsafe(readFileSync(new URL("../../packages/db-schema/sql/schema.sql", import.meta.url), "utf8"));
+    const db = await openIsolatedPostgres({ max: 4 });
+    sql = db.sql;
+    stop = db.cleanup;
     expect(Number((await sql`SELECT COUNT(*) AS n FROM sessions`)[0]!.n)).toBe(0);
     await sql`INSERT INTO folders(id,name) VALUES('question-rules','질문 규칙')`;
     const adapted = createFolderContentSqlAdapter(sql as never);
@@ -32,7 +28,7 @@ describe("card question answers and author withdrawal", () => {
       return rows[0]!.id;
     } }, undefined, change => dispatcher.acceptMutation(change), () => {});
     reports = new PersistentReportService(adapted, () => {});
-    dispatcher = new CardDispatcher({ defaultNodeId:"eiaserinnys", repository: new CardDispatchRepository(async () => adapted), cards: async () => cards,
+    dispatcher = new CardDispatcher({ defaultNodeId:()=>"node-a", repository: new CardDispatchRepository(async () => adapted), cards: async () => cards,
       resolveTarget: () => ({ nodeId: "node", agentId: "worker", modelPreset: null, available: false, reason: "test" }),
       launch: async () => {}, sendMessage: messages, notify: async () => {}, deliveryExists: async () => false, abandonDelivery: async () => {}, warn });
   }, 60_000);
@@ -48,7 +44,7 @@ describe("card question answers and author withdrawal", () => {
       ('unrelated','question-rules','node','worker','running','[]')`;
     messages.mockClear(); warn.mockClear();
   });
-  afterAll(async () => { await dispatcher?.drain(); await sql?.end({ timeout: 2 }); stop?.(); });
+  afterAll(async () => { await dispatcher?.drain(); await stop?.(); });
 
   async function ask(assigned: boolean) {
     const cardId = (await cards.createCard({ actorKind: "agent", actorSessionId: "pas", folderId: "question-rules", title: "질문", request: "확인",
@@ -64,7 +60,7 @@ describe("card question answers and author withdrawal", () => {
     const {cardId,questionId}=await ask(true);
     const version=(await cards.getCard(cardId))!.card.version;
     await expect(cards.answerQuestion({actorKind:'agent',actorSessionId:'author',cardId,questionId,
-      expectedVersion:version-1,answer:'진행'})).rejects.toMatchObject({statusCode:422,code:'INVALID_CARD_REQUEST',message:'Only a human may answer card questions'});
+      expectedVersion:version-1,answer:'진행'})).rejects.toMatchObject({statusCode:422,code:'INVALID_CARD_REQUEST',message:'카드 질문에는 사람만 답할 수 있습니다. 질문을 올린 뒤 이 턴을 끝내고 사용자의 답을 기다리세요.'});
     expect((await cards.getCard(cardId))!.card.version).toBe(version);
     expect((await cards.getCard(cardId))!.questions[0]!.answer).toBeNull();
   });

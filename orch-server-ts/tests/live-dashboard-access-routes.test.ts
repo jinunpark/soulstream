@@ -7,21 +7,16 @@ import {
   createApp,
   createLiveAuthTokenResolver,
   createLiveDashboardAccessProvider,
-  parseOrchServerConfig,
   type AuthJwtHelper,
   type BoardItemRouteProvider,
   type DashboardUserRecord,
   type DashboardUserRepository,
   type FolderRouteProvider,
-  type LiveConfigProviderBoundary,
   type MarkdownDocumentRouteProvider,
 } from "../src/index.js";
+import { configWith, createTestOrchConfig } from "./orch_test_config.js";
 
-const config = parseOrchServerConfig({
-  environment: "test",
-  databaseUrl: "postgres://soulstream_test@localhost/soulstream_test",
-  authBearerToken: "service-token",
-});
+const config = createTestOrchConfig({ authBearerToken: "service-token" });
 
 const folders = [
   { id: "folder-a", parentFolderId: null, name: "Alpha" },
@@ -30,13 +25,15 @@ const folders = [
 ];
 
 describe("live dashboard access provider route wiring", () => {
-  it("filters folder list and payload through service token access_email", async () => {
+  it("filters by authenticated identity and denies bare service access", async () => {
     const { app } = createRouteApp();
 
+    const bare = await app.inject({ url: "/api/folders?access_email=admin@example.com", headers: { authorization: "Bearer service-token" } });
+    expect(bare.json()).toMatchObject({ folders: [], sessions: {}, access: { restricted: true, allowedFolderIds: [] } });
     const unrestricted = await app.inject({
       method: "GET",
       url: "/api/folders",
-      headers: { authorization: "Bearer service-token" },
+      headers: { cookie: `${AUTH_COOKIE_NAME}=admin-token` },
     });
     expect(unrestricted.statusCode).toBe(200);
     expect(unrestricted.json()).toMatchObject({
@@ -47,8 +44,8 @@ describe("live dashboard access provider route wiring", () => {
 
     const restricted = await app.inject({
       method: "GET",
-      url: "/api/folders?access_email=restricted@example.com",
-      headers: { authorization: "Bearer service-token" },
+      url: "/api/folders",
+      headers: { cookie: `${AUTH_COOKIE_NAME}=restricted-token` },
     });
     expect(restricted.statusCode).toBe(200);
     expect(restricted.json()).toMatchObject({
@@ -275,7 +272,6 @@ function createPasswordRouteApp(options: { development?: boolean; productionGuar
       },
       httpClient: { post: vi.fn(), get: vi.fn() },
       jwt,
-      nativeVerifier: vi.fn(),
       resolveTokenAccess: vi.fn(async () => ({ ok: true as const })),
       userPayloadExtra: accessProvider.userPayloadExtra,
     },
@@ -304,6 +300,7 @@ function createPasswordRouteApp(options: { development?: boolean; productionGuar
 
 function createRouteApp() {
   const accessProvider = createLiveDashboardAccessProvider({
+    hasOidc: async () => true,
     nodeCredentials: null,
     configProvider: configWith({
       auth_bearer_token: "service-token",
@@ -318,7 +315,7 @@ function createRouteApp() {
     authRoutes: {
       configProvider: {
         getConfig: vi.fn(async () => ({
-          loginMode: "google" as const,
+          loginMode: "none" as const,
           devModeEnabled: false,
           dashboardAdminPasswordSha256: "",
           googleClientId: "google-client",
@@ -330,7 +327,11 @@ function createRouteApp() {
       },
       httpClient: { post: vi.fn(), get: vi.fn() },
       jwt: createJwt(),
-      nativeVerifier: vi.fn(),
+      oidc: {
+        providers: { list: async () => [{ id: "provider", name: "Example", issuer: "https://example.com", clientId: "client", enabled: true }], getCredentials: async () => null, create: vi.fn(), update: vi.fn(), delete: vi.fn() },
+        identities: { login: vi.fn() }, jwt: createJwt(),
+        admin: { currentEmail: () => null, isAdminEmail: () => false },
+      },
       resolveTokenAccess: vi.fn(async () => ({ ok: true as const })),
       userPayloadExtra: accessProvider.userPayloadExtra,
     },
@@ -418,12 +419,3 @@ function createJwt(): AuthJwtHelper {
   };
 }
 
-function configWith(values: Record<string, unknown>): LiveConfigProviderBoundary {
-  return {
-    getConfig: vi.fn(async () => values),
-    requireConfig: vi.fn(async (key: string) => {
-      if (!(key in values)) throw new Error(`${key} is required`);
-      return values[key];
-    }),
-  };
-}

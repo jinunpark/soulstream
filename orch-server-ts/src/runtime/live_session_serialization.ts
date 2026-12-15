@@ -1,6 +1,6 @@
 import { asRecord } from "@soulstream/wire-schema/json-record";
 import type { InMemoryNodeRegistry } from "../node/registry.js";
-import { readPersistentReport, type PersistentReportEntry } from "@soulstream/wire-schema/persistent-report";
+import { readPersistentReport, readPersistentReportMachineClosed, type PersistentReportEntry } from "@soulstream/wire-schema/persistent-report";
 import type { CallerInfo } from "@soulstream/wire-schema";
 import { extractCallerInfo, hasCallerIdentity } from "@soulstream/wire-schema/caller-info";
 import {
@@ -40,7 +40,7 @@ export function buildSessionBackendCatalog(
 ): SessionBackendCatalogEntry[] {
   if (registry === undefined) return [];
   const entries: SessionBackendCatalogEntry[] = [];
-  for (const node of registry.listConnectedNodes()) {
+  for (const node of registry.listConnectedNodesAdvertised()) {
     for (const agentId of registeredAgentIds(node, agentProfiles)) {
       const profile = findNodeAgentProfile(node, agentId, agentProfiles);
       if (profile === undefined) continue;
@@ -116,16 +116,23 @@ export function serializeSessionRow(
     lastMessage: normalizeLastChatMessage(
       firstDefined(row, "last_message", "lastMessage"),
     ),
+    lastActivity: options.registry?.sessionCache.findSession(String(firstNonNullish(row, "session_id", "agent_session_id", "agentSessionId", "sessionId") ?? ""))?.payload.last_activity
+      ?? firstDefined(row, "last_activity", "lastActivity") ?? null,
     clientId: firstDefined(row, "client_id", "clientId"),
     metadata: row.metadata,
     persistentReport: reportProjection(row),
+    persistentReportMachineClosed: Array.isArray(row.persistent_report_machine_closed ?? row.persistentReportMachineClosed)
+      ? row.persistent_report_machine_closed ?? row.persistentReportMachineClosed : readPersistentReportMachineClosed(row.metadata),
     displayName: firstDefined(row, "display_name", "displayName") ?? null,
     nodeId: firstDefined(row, "node_id", "nodeId") ?? null,
     folderId: firstDefined(row, "folder_id", "folderId") ?? null,
     cardId: firstDefined(row, "card_id", "cardId") ?? null,
+    ...linkedCardFields(row),
     lastEventId: firstDefined(row, "last_event_id", "lastEventId") ?? 0,
     lastReadEventId:
       firstDefined(row, "last_read_event_id", "lastReadEventId") ?? 0,
+    historyArchived:
+      firstDefined(row, "history_archived", "historyArchived") === true,
     callerSessionId:
       firstDefined(row, "caller_session_id", "callerSessionId") ?? null,
     predecessorSessionId:
@@ -180,6 +187,16 @@ export function serializeSessionRow(
   return payload;
 }
 
+function linkedCardFields(row: Record<string, unknown>): Record<string, unknown> {
+  const cardNumber = firstDefined(row, "card_number", "cardNumber");
+  const cardTitle = firstDefined(row, "card_title", "cardTitle");
+  if (cardNumber === undefined && cardTitle === undefined) return {};
+  return {
+    cardNumber: cardNumber ?? null,
+    cardTitle: cardTitle ?? null,
+  };
+}
+
 function persistentFromMetadata(metadata: unknown): boolean {
   if (!Array.isArray(metadata)) return false;
   for (let i = metadata.length - 1; i >= 0; i--) {
@@ -205,7 +222,7 @@ function enrichModelPreset(
   ) {
     return;
   }
-  const node = registry.getConnectedNode(nodeId);
+  const node = registry.getConnectedNodeAdvertised(nodeId);
   for (const candidate of node?.modelPresets ?? []) {
     const preset = asRecord(candidate);
     if (preset?.id === modelPreset) {

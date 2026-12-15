@@ -156,7 +156,7 @@ function encodeListCursor(folderId: string | null, status: string | null, row: {
   });
 }
 
-function parseSectionCursor(raw: string, cardId: string, kind: string): CardMcpCursorPosition {
+export function parseSectionCursor(raw: string, cardId: string, kind: string): CardMcpCursorPosition {
   const value = decodeOpaque(raw);
   if (!isRecord(value) || value.v !== 1 || value.cardId !== cardId || value.kind !== kind)
     return invalid("Card section cursor does not match this card or section");
@@ -174,7 +174,7 @@ function parseSectionCursor(raw: string, cardId: string, kind: string): CardMcpC
   return invalid("Invalid card section cursor");
 }
 
-function encodeSectionCursor(cardId: string, kind: string, cursor: CardMcpCursorPosition): string {
+export function encodeSectionCursor(cardId: string, kind: string, cursor: CardMcpCursorPosition): string {
   return encodeOpaque("offset" in cursor
     ? { v: 1, type: "offset", cardId, kind, offset: cursor.offset }
     : { v: 1, type: "record", cardId, kind, timestamp: cursor.timestamp, id: cursor.id });
@@ -225,6 +225,7 @@ function serializePage(
           text: row.text,
           turn: row.turn,
           ask: row.ask ?? null,
+          ...(row.system != null && { system: row.system }),
           at: row.at instanceof Date ? row.at.toISOString() : row.at,
         }))
       : page.items.map((row) => serializeCardRow(row));
@@ -277,6 +278,7 @@ export class CardMcpReadService {
       id: row.id, number: row.number, title: row.title, status: row.status,
       assignee_kind: row.assignee_kind, assignee_agent_id: row.assignee_agent_id,
       assignee_session_id: row.assignee_session_id, assignee_user_id: row.assignee_user_id, updated_at: row.updated_at,
+      ...(row.dependsOn !== undefined ? { dependsOn: row.dependsOn } : {}),
     }) as CardMcpListCard);
     const last = result.rows.at(-1);
     return {
@@ -303,6 +305,7 @@ export class CardMcpReadService {
         id: row.id, number: row.number, folder_id: row.folder_id, title: row.title, status: row.status, now: row.now,
         assignee_kind: row.assignee_kind, assignee_agent_id: row.assignee_agent_id,
         assignee_session_id: row.assignee_session_id, assignee_user_id: row.assignee_user_id, updated_at: row.updated_at,
+        ...(row.dependsOn !== undefined ? { dependsOn: row.dependsOn } : {}),
       }) as CardMcpSearchResult,
       matchSource: row.match_source as CardMcpSearchMatchSource,
       snippet: buildCardSearchSnippet(row.snippet_text, tokens),
@@ -361,8 +364,13 @@ export class CardMcpReadService {
 
       const returnCard = previous === null || changed?.includes("card") === true;
       const projectionRows: Record<string, unknown>[] = [];
+      const cardForAgent = { ...current.card, items: Array.isArray(current.card.items)
+        ? current.card.items.map((item: Record<string, unknown>) => {
+          const { revisions: _revisions, ...visible } = item;
+          return visible;
+        }) : current.card.items };
       const currentCardIndex = returnCard && Array.isArray(current.card.items)
-        ? projectionRows.push({ ...current.card, attachment_refs: current.attachmentRefs }) - 1
+        ? projectionRows.push({ ...cardForAgent, attachment_refs: current.attachmentRefs }) - 1
         : -1;
       const requestSourceIndex = new Map<CardMcpReadKind, number>();
       const recordSourceIndexes = new Map<CardMcpReadKind, number[]>();
@@ -381,7 +389,7 @@ export class CardMcpReadService {
 
       const projectedRows = await projectCardAttachmentRows(sql, projectionRows, cardId, this.corsAllowedOrigins);
       const projectedCard = currentCardIndex < 0
-        ? current.card
+        ? cardForAgent
         : (({ attachment_refs: _attachmentRefs, ...card }) => card)(projectedRows[currentCardIndex]!);
 
       const result: Record<string, unknown> = {};

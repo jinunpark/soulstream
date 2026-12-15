@@ -1,7 +1,31 @@
 export const WALLPAPER_STORAGE_KEY = "soul-wallpaper";
 export const MAX_WALLPAPER_DATA_URL_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_WALLPAPER_PHOTO_URL =
-  "https://images.unsplash.com/photo-1506905925346-21bda4d32df4?w=1920&q=70&auto=format";
+export const DEFAULT_WALLPAPER_PHOTO_URL = "/wallpapers/dawn-ridge.webp";
+
+export interface WallpaperPreset {
+  id: string;
+  url: string;
+  thumbUrl: string;
+}
+
+const WALLPAPER_PRESET_IDS = [
+  "dawn-ridge",
+  "aurora",
+  "silk-curves",
+  "lake-horizon",
+  "desert-dunes",
+  "misty-forest",
+  "moonlit-sea",
+  "milky-way",
+] as const;
+
+export const WALLPAPER_PRESETS: readonly WallpaperPreset[] = WALLPAPER_PRESET_IDS.map(
+  (id) => ({
+    id,
+    url: `/wallpapers/${id}.webp`,
+    thumbUrl: `/wallpapers/thumbs/${id}.webp`,
+  }),
+);
 
 export type WallpaperMode = "bokeh" | "metal" | "photo" | "plain";
 
@@ -26,10 +50,13 @@ export function normalizeWallpaperSettings(value: unknown): WallpaperSettings {
   return customImage ? { mode, customImage } : { mode };
 }
 
+const BUNDLED_WALLPAPER_PATH = /^\/wallpapers\/[a-z0-9-]+\.webp$/;
+
 function isAllowedWallpaperImage(value: string): boolean {
   return (
     value.startsWith("data:image/")
     || value.startsWith("/api/user/background")
+    || BUNDLED_WALLPAPER_PATH.test(value)
     || value.startsWith("https://")
     || value.startsWith("http://")
   );

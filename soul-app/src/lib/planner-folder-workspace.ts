@@ -6,6 +6,7 @@ import {
   type PlannerFolder,
 } from '../api/plannerTypes';
 import type { Session } from '../api/types';
+import { translate } from '../i18n/appI18n';
 import {
   bindPlannerFolderScope,
   isPlannerFolderInCurrentScope,
@@ -125,6 +126,14 @@ subscribeAuthScope((current, previous) => {
   sessionFolderResolver.reset();
 });
 
+/** 대화를 덮개 밖에서 열 때도 화면 열기 기록(view_open)을 남긴다. */
+export function recordPlannerSessionView(
+  sessionId: string,
+  entry: UiEventEntry = 'nav',
+): void {
+  recordPlannerView({ kind: 'session', id: sessionId }, entry);
+}
+
 /** 알림과 피드가 공유하는 iPad session→folder 단일 진입점. */
 export function openPlannerSessionWorkspace(
   sessionId: string,
@@ -134,7 +143,7 @@ export function openPlannerSessionWorkspace(
   sessionSearchIntentId?: number,
 ): Promise<boolean> {
   useUIStore.getState().setSessionSearchIntentId(sessionSearchIntentId ?? null);
-  recordPlannerView({ kind: 'session', id: sessionId }, entry);
+  recordPlannerSessionView(sessionId, entry);
   coordinateFolderWorkspaceClose(useUIStore.getState().selectedFolderPageId);
   return recordSessionResolution(sessionId, focusEventId, storyOpenRequestId, entry);
 }
@@ -250,7 +259,7 @@ function captureResolutionScope(): PlannerResolutionScope {
   const auth = captureAuthScope();
   const { serverUrl, generation } = auth;
   if (!serverUrl) {
-    throw new SessionFolderResolutionError('서버 연결 설정이 없습니다.');
+    throw new SessionFolderResolutionError(translate('app-cards:error.noServer'));
   }
   return {
     generation,
@@ -284,7 +293,7 @@ async function hydrateLinkedFolder(
   const detail = await scope.client.getPlannerFolder(folderId,{includeCompleted:false});
   assertResolutionScope(scope);
   if (detail.folder.archived) {
-    throw new SessionFolderResolutionError('연결된 폴더는 보관되어 열 수 없습니다.', {
+    throw new SessionFolderResolutionError(translate('app-planner:error.archivedFolder'), {
       retryable: false,
     });
   }

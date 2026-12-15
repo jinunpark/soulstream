@@ -1,9 +1,11 @@
+import { homedir } from "node:os";
+
 import { WorkspaceService, registerWorkspaceService } from "../workspace/workspace_service.js";
 import type { Logger } from "pino";
 
 import type { AgentLoginCommandHandler } from "../upstream/agent_login_commands.js";
-import type { AuthorizeOrchestrationWorker } from "../upstream/task_runtime_commands.js";
-import type { AgentConfigService } from "../agent_config_service.js";
+import { NodeGitService } from "../node_git/node_git_service.js";
+import { runBoundedProcess } from "../worktree/worktree_process.js";
 import type { FileAttachmentStore } from "../attachments/file_manager.js";
 import type { ClaudeAuthService } from "../auth/claude_auth.js";
 import type { ProviderUsageCommandHandler } from "../auth/provider_usage.js";
@@ -29,9 +31,19 @@ import {
   type RunnerProcessComposition,
 } from "./runner_process_composition.js";
 import type { WorkerCompositionParams } from "./worker_composition_types.js";
-import type { PurposeDecisionRunner } from "../card-orchestration/purpose_runner.js";
 import type { SessionIsolationComposition } from "./session_isolation_composition.js";
 import { loadBundledIsolationPolicy } from "../security/session_isolation_policy.js";
+import { ISOLATION_POLICY_UNAVAILABLE } from "../security/session_execution_policy.js";
+
+/** 중앙 문서가 없는 enforce 노드에서도 미리보기는 번들 일반 규칙으로 답한다. */
+function previewLocalMcpPolicy(sessionIsolation: SessionIsolationComposition | undefined) {
+  try {
+    if (sessionIsolation) return sessionIsolation.runtime.policySource.get().policy.localMcp;
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== ISOLATION_POLICY_UNAVAILABLE) throw error;
+  }
+  return loadBundledIsolationPolicy().policy.localMcp;
+}
 
 /**
  * Broadcast gate shared by the session broadcaster and outbox pipeline: sends
@@ -68,7 +80,6 @@ interface WorkerUpstreamCompositionParams {
   providerUsage: ProviderUsageCommandHandler;
   sessionDb: SessionDB;
   realtimeBroker: RealtimeBroker;
-  agentConfigService: AgentConfigService;
   reflectionRuntime: McpRuntime;
   scheduleCommands: SoulstreamScheduleService;
   modelCatalog: ModelCatalog;
@@ -76,8 +87,6 @@ interface WorkerUpstreamCompositionParams {
   runnerProcess: RunnerProcessComposition | undefined;
   runnerRecoveryCoordinator: RunnerRecoveryCoordinator | undefined;
   runnerRegistrationScanCache: RunnerRegistrationScanCache;
-  decisionRunner?: Pick<PurposeDecisionRunner, "create" | "cancel" | "prepare">;
-  authorizeOrchestrationWorker?: AuthorizeOrchestrationWorker;
 }
 
 export function composeWorkerUpstreamAdapter({
@@ -93,7 +102,6 @@ export function composeWorkerUpstreamAdapter({
   providerUsage,
   sessionDb,
   realtimeBroker,
-  agentConfigService,
   reflectionRuntime,
   scheduleCommands,
   modelCatalog,
@@ -101,8 +109,6 @@ export function composeWorkerUpstreamAdapter({
   runnerProcess,
   runnerRecoveryCoordinator,
   runnerRegistrationScanCache,
-  decisionRunner,
-  authorizeOrchestrationWorker,
 }: WorkerUpstreamCompositionParams): UpstreamAdapter {
   const { env, logger, agentRegistry, agentProfileSource } = worker;
   registerWorkspaceService(reflectionRuntime, new WorkspaceService(agentRegistry, reflectionRuntime.worktreeService));
@@ -135,15 +141,22 @@ export function composeWorkerUpstreamAdapter({
       ...(claudeAccounts ? { claudeAccounts } : {}),
       ...(claudeLoginService ? { claudeLoginService } : {}),
       ...(agentLoginService ? { agentLoginService } : {}),
+      nodeGitService: new NodeGitService({
+        nodeId: env.SOULSTREAM_NODE_ID,
+        homeDir: homedir(),
+        projectsRoot: env.WORKTREE_PROJECTS_ROOT ?? null,
+        env: process.env,
+        processRunner: runBoundedProcess,
+      }),
       claudeAccountPoolEnabled: env.CLAUDE_ACCOUNT_POOL_ENABLED,
       providerUsage,
       sessionDb,
       realtimeBroker,
-      agentConfigService,
       reflectionRuntime,
-      mcpPreviewContext: { nodeId: env.SOULSTREAM_NODE_ID, codexMode: env.CODEX_ADAPTER_MODE,
+      mcpPreviewContext: { nodeId: env.SOULSTREAM_NODE_ID,
         isolationEnabled: sessionIsolation !== undefined,
-        localMcpPolicy: () => (sessionIsolation?.runtime.policySource.get() ?? loadBundledIsolationPolicy()).policy.localMcp },
+        localMcpPolicy: () => previewLocalMcpPolicy(sessionIsolation) },
+      contextPreviewAtom: { enabled: Boolean(env.ATOM_ENABLED), serverUrl: env.ATOM_SERVER_URL ?? "", apiKey: env.ATOM_API_KEY ?? "" },
       scheduleCommands,
       modelCatalog,
       eventOutboxPump,
@@ -157,8 +170,6 @@ export function composeWorkerUpstreamAdapter({
         runnerRegistrationScanCache,
       ),
       ...(agentProfileSource ? { agentProfileSource } : {}),
-      ...(decisionRunner ? { decisionRunner } : {}),
-      ...(authorizeOrchestrationWorker ? { authorizeOrchestrationWorker } : {}),
     },
   );
 }

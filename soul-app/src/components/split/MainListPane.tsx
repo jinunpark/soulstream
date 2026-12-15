@@ -1,26 +1,21 @@
+import { useTranslation } from 'react-i18next';
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import {
-  DailyPlannerScreen,
-  type DailyPlannerScreenHandle,
-} from '../../screens/DailyPlannerScreen';
 import { FolderWorkspace } from '../planner/FolderWorkspace';
 import { createApiClient } from '../../api/client';
 import { useSettingsStore } from '../../store/settingsStore';
-import { openPlannerFolderWorkspace } from '../../lib/planner-folder-workspace';
 import { useSessionStore } from '../../store/sessionStore';
 import { useUIStore } from '../../store/uiStore';
 import { createSurfaceRoles, useTokens, type DesignTokens } from '../../theme';
 import { LiquidGlassButton } from '../LiquidGlassButton';
 import { AppGlassCard } from '../AppGlassCard';
 import { RootSectionHeaderTitle } from '../navigation/RootSectionHeaderTitle';
-import { DailyHeaderActions } from '../planner/DailyHeaderActions';
-import { TabletPaneHeader } from './TabletPaneHeader';
+import { PanelHeaderButton, PanelHeaderGroup, TabletPaneHeader } from './TabletPaneHeader';
 import { SessionSearchField } from '../search/SessionSearchField';
 import { useSearchStore } from '../../store/searchStore';
-import { recordUiUsageEvent } from '../../lib/ui-usage-events';
+import { countActiveSearchFilters } from '../../../../packages/search-contract/src/search_model';
 import { SettingsSegmentedControl } from '../settings/SettingsSegmentedControl';
 import { CardBoardHeaderActions, CardBoardWorkspace, type CardBoardWorkspaceHandle } from '../planner/CardBoardWorkspace';
 import { useAuthScopeGeneration } from '../../lib/auth-scope';
@@ -28,9 +23,16 @@ import { useCardDisplay } from '../../hooks/useCardDisplay';
 import { TabletPersistentEntry } from '../../navigation/TabletPersistentEntry';
 import { GroupedGlassRow, GroupedGlassSheet } from '../planner/GroupedGlassSheet';
 import { useDuoBandOwnsPanelActions } from '../../navigation/duoSideBand';
+import { ROOT_SECTION_CONFIG } from '../../navigation/rootSectionConfig';
+import {
+  createTabletHeaderSlot,
+  TabletHeaderSlotContext,
+  TabletHeaderSlotOutlet,
+  useTabletHeaderSlotFilled,
+} from './tabletHeaderSlot';
 
 /** 이 폭 미만이면 보드 헤더 액션을 오버플로 메뉴로 접는다. */
-export const MAIN_LIST_HEADER_OVERFLOW_MAX_WIDTH = 380;
+export const MAIN_LIST_HEADER_OVERFLOW_MAX_WIDTH = 440;
 
 export type MainListPaneHandle = { openCreate(): void; openExpanded(): void };
 
@@ -39,16 +41,18 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
   topInsetPadding?: boolean;
   showSearch?: boolean;
   paneWidth?: number;
+  ownsFolderHeader?: boolean;
 }>(function MainListPane({
   onMenuPress,
   topInsetPadding = false,
   showSearch = false,
   paneWidth,
+  ownsFolderHeader = false,
 }, ref) {
+  const { t: translate } = useTranslation();
   const t = useTokens();
   const c = t.colors;
   const styles = useMemo(() => makeStyles(t), [t]);
-  const dailyRef = useRef<DailyPlannerScreenHandle>(null);
   const boardRef = useRef<CardBoardWorkspaceHandle>(null);
   const [boardRefreshing, setBoardRefreshing] = useState(false);
   useImperativeHandle(ref, () => ({
@@ -56,9 +60,12 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
     openExpanded: () => boardRef.current?.openExpanded(),
   }), []);
   const duo = useDuoBandOwnsPanelActions();
+  const ownedFolderHeaderSlot = useMemo(() => createTabletHeaderSlot(), []);
+  const folderHeaderSlot = ownsFolderHeader && !duo ? ownedFolderHeaderSlot : null;
+  const folderHeaderFilled = useTabletHeaderSlotFilled(folderHeaderSlot);
   const insets = useSafeAreaInsets();
   const activeSection = useUIStore((state) => state.activeSection);
-  const effectiveShowSearch = !duo && showSearch && activeSection.kind !== 'daily';
+  const effectiveShowSearch = !duo && showSearch;
   const views = useUIStore(state => state.mainPaneViews);
   const setMainPaneView = useUIStore(state => state.setMainPaneView);
   const scope = useAuthScopeGeneration();
@@ -80,11 +87,13 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
   const serverUrl = useSettingsStore((state) => state.serverUrl);
   const api = useMemo(() => serverUrl ? createApiClient(serverUrl) : null, [serverUrl]);
   const searchQuery = useSearchStore((state) => state.query);
+  const searchScope = useSearchStore((state) => state.scope);
+  const searchFilters = useSearchStore((state) => state.filters);
   const searchFocusRequestId = useSearchStore((state) => state.focusRequestId);
   const searchInputRef = useRef<TextInput>(null);
   const title = activeSection.kind === 'daily'
-    ? view === 'board' ? '카드' : '데일리 기록'
-    : folders.find((folder) => folder.id === activeSection.folderId)?.name ?? '프로젝트';
+    ? translate('folders:sections.cards')
+    : folders.find((folder) => folder.id === activeSection.folderId)?.name ?? translate('app-shell:rootSectionConfig.projects');
   useEffect(() => {
     if (effectiveShowSearch && searchFocusRequestId > 0) {
       requestAnimationFrame(() => searchInputRef.current?.focus());
@@ -94,17 +103,34 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
     <View style={styles.container}>
       {!duo ? <TabletPaneHeader
         testID="tablet-main-header"
-        style={topInsetPadding && {
+        twoLine={folderHeaderFilled && !effectiveShowSearch ? {
+          leading: onMenuPress ? (
+          <PanelHeaderButton
+            icon="menu"
+            onPress={onMenuPress}
+            accessibilityLabel={translate('app-shell:appContextMenu.menu')}
+          />
+        ) : null,
+          actions: <PanelHeaderGroup>
+        <TabletHeaderSlotOutlet slot={folderHeaderSlot} render={(folderHeader) => folderHeader?.actions} />
+        {view === 'board' && !effectiveShowSearch ? <CardBoardHeaderActions cardDisplay={cardDisplay} refreshing={boardRefreshing}
+          panelHeader slotTestID="tablet-board-header-refresh-slot" compact={compactHeader} overflowOpen={overflowOpen}
+          onToggleOverflow={() => setOverflowOpen(open => !open)} onCreate={() => boardRef.current?.openCreate()} onExpand={() => boardRef.current?.openExpanded()} /> : null}
+        <TabletPersistentEntry panelHeader />
+        </PanelHeaderGroup>,
+          title: <TabletHeaderSlotOutlet slot={folderHeaderSlot} render={(folderHeader) => folderHeader ? <View testID="tablet-main-title">{folderHeader.title}</View> : null} />,
+        } : undefined}
+        style={[topInsetPadding && {
           paddingTop: t.tabletShell.header.paddingVertical + insets.top,
           minHeight: t.tabletShell.header.minHeight + insets.top,
-        }}
+        }]}
       >
         {onMenuPress ? (
           <LiquidGlassButton
             iconOnly
             borderRadius={t.foundation.radius.capsule}
             onPress={onMenuPress}
-            accessibilityLabel="메뉴"
+            accessibilityLabel={translate('app-shell:appContextMenu.menu')}
             contentStyle={styles.headerAction}
           >
             <Ionicons name="menu" color={t.colors.textPrimary} size={t.iconSize.navigation} />
@@ -116,6 +142,7 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
               ref={searchInputRef}
               compact
               value={searchQuery}
+              filterCount={countActiveSearchFilters(searchFilters, searchScope)}
               autoFocus={false}
               onFocus={useSearchStore.getState().openTabletSearch}
               onChangeText={(query) => {
@@ -124,28 +151,39 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
               }}
             />
           ) : (
-            <RootSectionHeaderTitle
-              section={activeSection.kind === 'daily' ? 'DailyTab' : 'ProjectTab'}
-              title={title}
-            />
+            <TabletHeaderSlotOutlet slot={folderHeaderSlot} render={(folderHeader) => folderHeader ? (
+              <View style={styles.folderTitle}>
+                <View testID="tablet-main-folder-icon" style={styles.folderIcon}>
+                  <Ionicons
+                    name={ROOT_SECTION_CONFIG.ProjectTab.icon}
+                    color={t.colors.textPrimary}
+                    size={t.foundation.typography.navigation.fontSize}
+                  />
+                </View>
+                {folderHeader.title}
+              </View>
+            ) : (
+              <RootSectionHeaderTitle
+                section={activeSection.kind === 'daily' ? 'DailyTab' : 'ProjectTab'}
+                title={title}
+              />
+            )} />
           )}
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: t.uiSpacing.sm }}>
+        <TabletHeaderSlotOutlet slot={folderHeaderSlot} render={(folderHeader) => folderHeader?.actions} />
         {view === 'board' && !effectiveShowSearch ? <CardBoardHeaderActions cardDisplay={cardDisplay} refreshing={boardRefreshing}
           slotTestID="tablet-board-header-refresh-slot" compact={compactHeader} overflowOpen={overflowOpen}
           onToggleOverflow={() => setOverflowOpen(open => !open)} onCreate={() => boardRef.current?.openCreate()} onExpand={() => boardRef.current?.openExpanded()} /> : null}
-        {activeSection.kind === 'daily' && !effectiveShowSearch && view === 'existing' ? (
-          <DailyHeaderActions
-            onOpenReview={() => dailyRef.current?.openReview()}
-            onOpenNewFolder={() => dailyRef.current?.openNewFolder()}
-          />
-        ) : null}
         <TabletPersistentEntry />
         </View>
       </TabletPaneHeader> : null}
       {!duo && activeSection.kind === 'project' ? <View style={{ paddingHorizontal: t.tabletShell.header.paddingHorizontal, paddingBottom: t.uiSpacing.sm }}>
         <SettingsSegmentedControl<'existing' | 'board'> id="tablet-card-view" value={view} onChange={setView}
-          options={[{ value: 'existing', label: '기존 보기' }, { value: 'board', label: '카드 보드' }]} />
+          options={[
+            { value: 'existing', label: translate('app-shell:tabletCardView.existing') },
+            { value: 'board', label: translate('app-shell:tabletCardView.board') },
+          ]} />
       </View> : null}
       <View style={styles.body}>
         {visited[viewKey] ? <View style={{ flex: 1, display: view === 'board' ? 'flex' : 'none' }}>
@@ -153,34 +191,18 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
             title={effectiveShowSearch ? title : undefined}
             cardDisplay={cardDisplay} reserveHomeComposerSpace onAutoRefreshChange={duo ? undefined : setBoardRefreshing} onOpen={(id) => useUIStore.getState().openCardOverlay(id)} />
         </View> : null}
-        {view === 'existing' && activeSection.kind === 'daily' ? (
-          <DailyPlannerScreen
-            ref={dailyRef}
-            date={activeSection.date}
-            layout="tablet"
-            onOpenSession={(id) => useUIStore.getState().openSessionOverlay(id)}
-            onDateChange={(date) => {
-              recordUiUsageEvent({
-                type: 'view_open',
-                target: { kind: 'view', id: `daily:${date}` },
-                from: { kind: 'view', id: `daily:${activeSection.date}` },
-                entry: 'nav',
-              });
-              setActiveSection({ kind: 'daily', date });
-            }}
-            onOpenFolder={openPlannerFolderWorkspace}
-          />
-        ) : null}
         {view === 'existing' && activeSection.kind === 'project' ? (
-          <FolderWorkspace
-            api={api}
-            folderId={activeSection.folderId}
-            folderPageId={activeSection.projectPageId}
-            cardDisplay={cardDisplay}
-            onOpenFolder={(folderId, projectPageId) => setActiveSection({
-              kind: 'project', folderId, projectPageId,
-            })}
-          />
+          <TabletHeaderSlotContext.Provider value={folderHeaderSlot}>
+            <FolderWorkspace
+              api={api}
+              folderId={activeSection.folderId}
+              folderPageId={activeSection.projectPageId}
+              cardDisplay={cardDisplay}
+              onOpenFolder={(folderId, projectPageId) => setActiveSection({
+                kind: 'project', folderId, projectPageId,
+              })}
+            />
+          </TabletHeaderSlotContext.Provider>
         ) : null}
       </View>
       {compactHeader && overflowOpen ? (
@@ -188,7 +210,7 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
           <Pressable
             testID="board-header-overflow-backdrop"
             accessibilityRole="button"
-            accessibilityLabel="보드 메뉴 닫기"
+            accessibilityLabel={translate('app-shell:tabletCardView.closeBoardMenu')}
             onPress={() => setOverflowOpen(false)}
             style={[
               StyleSheet.absoluteFill,
@@ -216,7 +238,7 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
               compact
               style={{ justifyContent: 'flex-start', paddingHorizontal: t.uiSpacing.md }}
               testID="board-header-overflow-create"
-              accessibilityLabel="드래프트 카드 추가"
+              accessibilityLabel={translate('app-shell:phoneCardHome.addDraftCard')}
               onPress={() => {
                 setOverflowOpen(false);
                 boardRef.current?.openCreate();
@@ -224,14 +246,14 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
             >
               <View style={{ alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: t.uiSpacing.sm }}>
                 <Ionicons name="add-outline" size={t.iconSize.standard} color={c.textPrimary} />
-                <Text style={[t.foundation.typography.body, { color: c.textPrimary }]}>드래프트 카드 추가</Text>
+                <Text style={[t.foundation.typography.body, { color: c.textPrimary }]}>{translate('app-shell:phoneCardHome.addDraftCard')}</Text>
               </View>
             </GroupedGlassRow>
             <GroupedGlassRow
               compact
               style={{ justifyContent: 'flex-start', paddingHorizontal: t.uiSpacing.md }}
               testID="board-header-overflow-hide-done"
-              accessibilityLabel="완료·취소 숨김"
+              accessibilityLabel={translate('cards:hideCompletedAndCancelled')}
               selected={!cardDisplay.includeCompleted}
               onPress={() => {
                 setOverflowOpen(false);
@@ -244,14 +266,14 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
                   size={t.iconSize.standard}
                   color={!cardDisplay.includeCompleted ? c.accent : c.textPrimary}
                 />
-                <Text style={[t.foundation.typography.body, { color: !cardDisplay.includeCompleted ? c.accent : c.textPrimary }]}>완료·취소 숨김</Text>
+                <Text style={[t.foundation.typography.body, { color: !cardDisplay.includeCompleted ? c.accent : c.textPrimary }]}>{translate('cards:hideCompletedAndCancelled')}</Text>
               </View>
             </GroupedGlassRow>
               <GroupedGlassRow
                 compact
                 style={{ justifyContent: 'flex-start', paddingHorizontal: t.uiSpacing.md }}
                 testID="board-header-overflow-expand"
-                accessibilityLabel="보드 확대"
+                accessibilityLabel={translate('cards:expandBoard')}
                 onPress={() => {
                   setOverflowOpen(false);
                   boardRef.current?.openExpanded();
@@ -259,7 +281,7 @@ export const MainListPane = forwardRef<MainListPaneHandle, {
               >
                 <View style={{ alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: t.uiSpacing.sm }}>
                   <Ionicons name="expand-outline" size={t.iconSize.standard} color={c.textPrimary} />
-                  <Text style={[t.foundation.typography.body, { color: c.textPrimary }]}>보드 확대</Text>
+                  <Text style={[t.foundation.typography.body, { color: c.textPrimary }]}>{translate('cards:expandBoard')}</Text>
                 </View>
               </GroupedGlassRow>
           </GroupedGlassSheet>
@@ -275,6 +297,8 @@ function makeStyles(t: DesignTokens) {
   return StyleSheet.create({
     container: { flex: 1 },
     title: { flex: 1, flexShrink: 1 },
+    folderTitle: { flex: 1, flexDirection: 'row', alignItems: 'flex-start', gap: t.spacing.sm },
+    folderIcon: { height: t.hitTarget.min, justifyContent: 'center' },
     headerAction: {
       minWidth: t.hitTarget.min,
       minHeight: t.hitTarget.min,

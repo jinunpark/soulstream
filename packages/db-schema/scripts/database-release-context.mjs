@@ -17,7 +17,6 @@ export async function resolveDatabaseReleaseContext(options, command) {
     "HANIEL_MANIFEST_DIGEST",
     "HANIEL_DATABASE_CONTRACT_DIGEST",
     "HANIEL_DATABASE_AFFECTED_SERVICES",
-    "HANIEL_DATABASE_REQUIRED_SUBPHASES",
   ].filter((name) => env[name] !== undefined).map((name) => [name, env[name]]));
   dotenv.config({
     path: releaseServiceEnvironmentPath(env, options.cwd ?? process.cwd()),
@@ -37,7 +36,7 @@ export async function resolveDatabaseReleaseContext(options, command) {
   const needsSql = databaseCommand
     && !options.inventoryRead && !options.planRead && !options.migrationRun;
   const sql = options.sql ?? (needsSql ? postgres(readDatabaseUrl(env), {
-    max: 1, idle_timeout: 1, connect_timeout: 5,
+    max: 1, idle_timeout: 1, connect_timeout: 5, onnotice: () => {},
   }) : null);
   return {
     env,

@@ -3,7 +3,7 @@ import { Button, type AgentInfo } from "@seosoyoung/soul-ui";
 import type { UploadedFile } from "@seosoyoung/soul-ui/hooks/useFileUpload";
 import type { CardAssignment } from "@seosoyoung/soul-ui/cards/card-types";
 import type { NodeModelPresetCatalog } from "../lib/use-node-model-preset-catalog";
-import { modelPresetUnavailableReason } from "../lib/model-presets";
+import { modelPresetReasonText } from "../lib/model-presets";
 import { CardHandoffView } from "./CardHandoffView";
 import { CardExecutionPickerView } from "./CardExecutionPicker";
 import { FolderPicker } from "./FolderPicker";
@@ -15,11 +15,11 @@ const agents:AgentInfo[]=[
  {id:"components-long-agent",name:reviewTitle,portraitUrl:reviewSession.agentPortraitUrl,default_preset:"sol"},
 ];
 const catalog:NodeModelPresetCatalog={nodeId,status:"ready",presets:[
- {id:"sol",label:"Sol",backend:"codex",available:true,reason:null,reason_label:null,resets_at:null,usage_warning:false},
- {id:"exhausted-sol",label:"Sol (사용량 소진 예시)",backend:"codex",available:true,reason:"quota_exhausted",reason_label:"7일 사용량 제한",resets_at:null,usage_warning:false},
+ {id:"sol",label:"Quebec",backend:"codex",available:true,reason:null,reason_label:null,resets_at:null,usage_warning:false},
+ {id:"exhausted-sol",label:"Quebec (사용량 소진 예시)",backend:"codex",available:true,reason:"quota_exhausted",reason_label:"7일 사용량 제한",resets_at:null,usage_warning:false},
  {id:"rejected-opus",label:"Claude - Opus",backend:"claude",available:false,reason:"limit_rejected",reason_label:"5시간 한도 거부 중",resets_at:"2030-01-02T03:04:00.000Z",usage_warning:false},
- {id:"rejected-weekly-fable",label:"Claude - Fable",backend:"claude",available:false,reason:"limit_rejected",reason_label:"7일 한도 거부 중",resets_at:"2030-01-02T03:04:00.000Z",usage_warning:false},
- {id:"unavailable-astra",label:"Codex - 6 Astra",backend:"codex",available:false,reason:"not_authenticated",reason_label:"미인증",resets_at:null,usage_warning:false},
+ {id:"rejected-weekly-model-a",label:"Claude - Model A",backend:"claude",available:false,reason:"limit_rejected",reason_label:"7일 한도 거부 중",resets_at:"2030-01-02T03:04:00.000Z",usage_warning:false},
+ {id:"unavailable-astra",label:"Codex - 6 Kilo",backend:"codex",available:false,reason:"not_authenticated",reason_label:"미인증",resets_at:null,usage_warning:false},
 ]};
 
 /** Actual handoff/picker layout with local callbacks and no operational writes. */
@@ -33,7 +33,7 @@ export function CardHandoffSample({onSend}:{onSend(text:string):void}) {
  const folder=reviewFolders.find(folder=>folder.id===selection.folderId)!;
  const agent=agents.find(agent=>agent.id===selection.agentId)!;
  const model=catalog.presets.find(preset=>preset.id===selection.modelPreset);
- const modelReason=model&&!model.available?modelPresetUnavailableReason(model):null;
+ const modelReason=model&&!model.available?modelPresetReasonText(model):null;
  const unavailableMessage=model&&!model.available?`${model.label}${modelReason?` · ${modelReason}`:""}`:null;
  const draftModel=catalog.presets.find(preset=>preset.id===draftSelection.modelPreset);
  const canConfirm=Boolean(draftSelection.nodeId&&agents.some(candidate=>candidate.id===draftSelection.agentId)

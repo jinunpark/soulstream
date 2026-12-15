@@ -1,5 +1,7 @@
 import type { Logger } from "pino";
 
+import type { AgentProfile } from "@soulstream/agent-profile-contract";
+import type { AgentRegistry } from "../agent_registry.js";
 import type { SessionDB, SessionRow } from "../db/session_db.js";
 import {
   TaskHydrationFailedError,
@@ -27,7 +29,6 @@ import {
   extractPersistentSession,
 } from "./task_metadata.js";
 import { resolveGenerationState } from "./persistent_generation_state.js";
-import { ORCHESTRATION_PROFILE_ID, orchestrationPurposeFromMetadata } from "./task_orchestration_purpose.js";
 import { readStoredReasoningEffort } from "./session_effort_storage.js";
 
 function completedAtFromRow(row: SessionRow, status: TaskStatus): Date | undefined {
@@ -84,6 +85,7 @@ function executionRegistrationFromRow(
 export function hydrateEvictedTaskFromSessionRow(
   row: SessionRow,
   logger: Logger,
+  profile?: AgentProfile,
 ): Task | null {
   const status = row.status;
   if (!isTaskStatus(status)) {
@@ -97,13 +99,6 @@ export function hydrateEvictedTaskFromSessionRow(
   const metadata = Array.isArray(row.metadata)
     ? (row.metadata as Array<Record<string, unknown>>)
     : [];
-  const orchestrationPurpose = orchestrationPurposeFromMetadata(metadata);
-  if (orchestrationPurpose === null
-    || (row.agent_id === ORCHESTRATION_PROFILE_ID && orchestrationPurpose === undefined)
-    || (orchestrationPurpose !== undefined && row.session_type !== "llm")) {
-    logger.warn({ sessionId: row.session_id }, "loadEvictedTask: invalid card orchestration purpose");
-    return null;
-  }
   const agentsRunState = extractAgentsRunStateFromMetadata(metadata);
   const agentsSessionItems = extractAgentsSessionItemsFromMetadata(metadata);
   const claudePermissionMode = extractClaudePermissionModeFromMetadata(metadata);
@@ -162,7 +157,6 @@ export function hydrateEvictedTaskFromSessionRow(
     ...(generationState.activeGenerationRollover === undefined
       ? {}
       : { activeGenerationRollover: generationState.activeGenerationRollover }),
-    orchestrationPurpose,
     agentsRunState: agentsRunState?.serialized,
     agentsRunStateSchemaVersion: agentsRunState?.schemaVersion,
     agentsPendingApprovalId: agentsRunState?.pendingApprovalId,
@@ -209,6 +203,7 @@ export function createEvictedTaskLoader(input: {
   db: SessionDB;
   logger: Logger;
   nodeId: string;
+  agentRegistry?: AgentRegistry;
 }): (sessionId: string) => Promise<Task | null> {
   return async (sessionId) => {
     let row: SessionRow | null;
@@ -233,6 +228,6 @@ export function createEvictedTaskLoader(input: {
       );
       throw new TaskOwnedByAnotherNodeError(sessionId, row.node_id, input.nodeId);
     }
-    return hydrateEvictedTaskFromSessionRow(row, input.logger);
+    return hydrateEvictedTaskFromSessionRow(row, input.logger, row.agent_id ? input.agentRegistry?.get(row.agent_id) : undefined);
   };
 }

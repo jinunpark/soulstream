@@ -28,28 +28,25 @@ import type { Task } from "../../src/task/task_models.js";
 import type { SessionBroadcaster } from "../../src/upstream/session_broadcaster.js";
 
 import { makeEventPersistenceTestDouble } from "./event_persistence_test_double.js";
+import { makeTaskExecutor } from "../helpers/task_executor_fixture.js";
+import { makeClaudeEngine, makeTaskFixture, runExecution } from "../helpers/task_fixture.js";
 
 const silentLogger = pino({ level: "silent" });
 
 const claudeAgent: AgentProfile = {
-  id: "claude-roselin",
-  name: "Roselin",
+  id: "claude-agent-q",
+  name: "Rowan",
   backend: "claude",
-  workspace_dir: "/tmp/claude-roselin",
+  workspace_dir: "/tmp/claude-agent-q",
 };
 
 function makeTask(overrides: Partial<Task> = {}): Task {
-  return {
-    agentSessionId: "sess-1",
+  return makeTaskFixture({
     prompt: "initial prompt",
-    status: "running",
     profileId: claudeAgent.id,
     createdAt: new Date("2026-11-09T00:00:00.000Z"),
-    lastEventId: 0,
-    lastReadEventId: 0,
-    interventionQueue: [],
     ...overrides,
-  };
+  });
 }
 
 function makeMocks() {
@@ -69,21 +66,16 @@ function makeEngine(
   turns: EngineExecuteParams[],
   onExecute?: () => void,
 ): EnginePort {
-  return {
-    backendId: "claude",
-    workspaceDir: "/tmp/claude-roselin",
-    async *execute(params): AsyncIterable<SSEEventPayload> {
-      turns.push(params);
-      onExecute?.();
-      yield {
-        type: "assistant_message",
-        content: "done",
-        timestamp: 1,
-      } as SSEEventPayload;
-      yield { type: "complete", result: "done", timestamp: 2 } as SSEEventPayload;
-    },
-    async interrupt() { return true; },
-    async close() {},
+  return makeClaudeEngine(async function* (params) {
+    turns.push(params);
+    onExecute?.();
+    yield {
+      type: "assistant_message",
+      content: "done",
+      timestamp: 1,
+    } as SSEEventPayload;
+    yield { type: "complete", result: "done", timestamp: 2 } as SSEEventPayload;
+  }, {
     async intervene() {
       return {
         status: "not_delivered",
@@ -91,7 +83,7 @@ function makeEngine(
         reason: "next_turn_required",
       };
     },
-  };
+  });
 }
 
 function makeExecutor(
@@ -101,29 +93,13 @@ function makeExecutor(
   queuedTerminalResume?: (task: Task) => void | Promise<void>,
 ): TaskExecutor {
   const mocks = makeMocks();
-  return new TaskExecutor(
-    () => engine, // 1 engineFactory
-    mocks.db, // 2
-    mocks.persistence, // 3
-    mocks.broadcaster, // 4
-    silentLogger, // 5
-    undefined, // 6 contextBuilder
-    undefined, // 7 completionNotifier
-    undefined, // 8 scheduleToolHandler
-    undefined, // 9 claudeRuntimeTaskFollowup
-    undefined, // 10 deliveryConsumptionRecorder
-    undefined, // 11 modelCatalog
-    runnerProcessFactory, // 12 runnerProcessFactory
-    undefined, // 13 transientEventLogAggregator
-    queuedTerminalResume, // 14
-    undefined, // 15 worktreeResolver
-    undefined, // 16 sessionMutations
-    undefined, // 17 persistentDecisionRuntime
-    undefined, // 18 waitForAttachmentRefs
-    undefined, // 19 prepareAttachmentInput
-    false, // 20 claudeAccountPoolEnabled
-    gate, // 21 sessionIsolation
-  );
+  return makeTaskExecutor({
+    engineFactory: () => engine,
+    ...mocks,
+    runnerProcessFactory,
+    queuedTerminalResume,
+    sessionIsolation: gate,
+  });
 }
 
 function makeGate(
@@ -183,9 +159,7 @@ function makeRecoveredRunner(engine: EnginePort, restricted: boolean): TaskRunne
     RunnerProcessDispatcher.prototype as unknown as { initialize(): Promise<void> },
     "initialize",
   ).mockResolvedValue(undefined);
-  const recovered = factory.recover!(makeTask(), { config } as never, {
-    persistRunState: vi.fn(), persistSessionItems: vi.fn(),
-  }, "adopt");
+  const recovered = factory.recover!(makeTask(), { config } as never, "adopt");
   initialize.mockRestore();
   const fake = createInProcessTaskRunnerRuntime(engine);
   return { ...recovered, engine: fake.engine, dispatcher: fake.dispatcher, eventPersistence: "host" };
@@ -316,7 +290,7 @@ describe("TaskExecutor turn isolation gate", () => {
 
       expect(recover).toHaveBeenCalledOnce();
       expect(recover.mock.calls[0]?.[1]).toBe(registration);
-      expect(recover.mock.calls[0]?.[3]).toBe("adopt");
+      expect(recover.mock.calls[0]?.[2]).toBe("adopt");
       expect(dispatcher.recoverFrames).toHaveBeenCalledWith("execute-old", undefined);
       expect(attempts).toHaveLength(1);
       expect(attempts[0]?.isolation?.tier).toBe("restricted");
@@ -379,8 +353,7 @@ describe("TaskExecutor turn isolation gate", () => {
       user: "user",
       deliveryId: "delivery-next-execution",
     });
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(gate.resolveDecision).toHaveBeenCalledTimes(1);
     expect(factory).toHaveBeenCalledTimes(1);
@@ -411,8 +384,7 @@ describe("TaskExecutor turn isolation gate", () => {
     const executor = makeExecutor(makeEngine([]), gate, factory);
     const task = makeTask({ runner: retained, runnerRetainedForDetachedWork: true });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(retainedTurns).toHaveLength(reused ? 1 : 0);
     expect(freshTurns).toHaveLength(reused ? 0 : 1);
@@ -423,8 +395,7 @@ describe("TaskExecutor turn isolation gate", () => {
     const executor = makeExecutor(makeEngine(turns));
     const task = makeTask();
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(turns).toHaveLength(1);
     expect(task.executionSecurity).toBeUndefined();
@@ -438,16 +409,15 @@ describe("TaskExecutor turn isolation gate", () => {
       tier: "full",
       policyVersion: 1,
       reason: "trusted",
-      presetId: "claude-opus",
+      presetId: "claude-sigma",
     });
     const executor = makeExecutor(makeEngine(turns), gate);
-    const task = makeTask({ modelPreset: "claude-opus", modelPresetBackend: "claude" });
+    const task = makeTask({ modelPreset: "claude-sigma", modelPresetBackend: "claude" });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(gate.resolveDecision).toHaveBeenCalledTimes(1);
-    expect(gate.resolveDecision).toHaveBeenCalledWith("sess-1", "claude-opus");
+    expect(gate.resolveDecision).toHaveBeenCalledWith("sess-1", "claude-sigma");
     expect(task.executionSecurity).toMatchObject({ tier: "full" });
     expect(turns).toHaveLength(1);
     expect(turns[0]?.executionSecurity).toMatchObject({ tier: "full" });
@@ -465,8 +435,7 @@ describe("TaskExecutor turn isolation gate", () => {
     const executor = makeExecutor(makeEngine(turns), gate);
     const task = makeTask({ sessionType: "llm" });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(gate.resolveDecision).not.toHaveBeenCalled();
     expect(task.executionSecurity).toBeUndefined();
@@ -480,13 +449,12 @@ describe("TaskExecutor turn isolation gate", () => {
       tier: "restricted",
       policyVersion: 1,
       reason: "untrusted-preset",
-      presetId: "deepseek-flash-4.1",
+      presetId: "deepseek-uniform-4.1",
     });
     const executor = makeExecutor(makeEngine(turns), gate);
-    const task = makeTask({ modelPreset: "deepseek-flash-4.1", modelPresetBackend: "claude" });
+    const task = makeTask({ modelPreset: "deepseek-uniform-4.1", modelPresetBackend: "claude" });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(gate.resolveDecision).toHaveBeenCalledTimes(1);
     expect(turns).toHaveLength(0);
@@ -505,10 +473,9 @@ describe("TaskExecutor turn isolation gate", () => {
       worktreeAttachmentIds: vi.fn().mockResolvedValue([]),
     } as unknown as SessionIsolationTurnGate;
     const executor = makeExecutor(makeEngine(turns), gate);
-    const task = makeTask({ modelPreset: "claude-opus", modelPresetBackend: "claude" });
+    const task = makeTask({ modelPreset: "claude-sigma", modelPresetBackend: "claude" });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(turns).toHaveLength(0);
     expect(`${task.error ?? ""}`).toContain("ISOLATION_POLICY_UNAVAILABLE");
@@ -521,7 +488,7 @@ describe("TaskExecutor turn isolation gate", () => {
       tier: "restricted",
       policyVersion: 1,
       reason: "untrusted-preset",
-      presetId: "deepseek-flash-4.1",
+      presetId: "deepseek-uniform-4.1",
     });
     let factoryCalls = 0;
     const factory = (() => {
@@ -529,10 +496,9 @@ describe("TaskExecutor turn isolation gate", () => {
       return createInProcessTaskRunnerRuntime(makeEngine(turns));
     }) as RunnerProcessRuntimeFactory;
     const executor = makeExecutor(makeEngine(turns), gate, factory);
-    const task = makeTask({ modelPreset: "deepseek-flash-4.1", modelPresetBackend: "claude" });
+    const task = makeTask({ modelPreset: "deepseek-uniform-4.1", modelPresetBackend: "claude" });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(factoryCalls).toBe(0);
     expect(turns).toHaveLength(0);
@@ -547,7 +513,7 @@ describe("TaskExecutor turn isolation gate", () => {
       tier: "restricted",
       policyVersion: 1,
       reason: "untrusted-preset",
-      presetId: "deepseek-flash-4.1",
+      presetId: "deepseek-uniform-4.1",
     }, ["wt-a"]);
     let factoryCalls = 0;
     const factory = (() => {
@@ -557,14 +523,13 @@ describe("TaskExecutor turn isolation gate", () => {
     factory.isolationSupported = true;
     const executor = makeExecutor(makeEngine([]), gate, factory);
     const task = makeTask({
-      modelPreset: "deepseek-flash-4.1",
+      modelPreset: "deepseek-uniform-4.1",
       modelPresetBackend: "claude",
       runner: retained,
       runnerRetainedForDetachedWork: true,
     });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(gate.worktreeAttachmentIds).toHaveBeenCalledWith("sess-1", undefined);
     expect(factoryCalls).toBe(0);
@@ -580,7 +545,7 @@ describe("TaskExecutor turn isolation gate", () => {
       tier: "restricted",
       policyVersion: 1,
       reason: "untrusted-preset",
-      presetId: "deepseek-flash-4.1",
+      presetId: "deepseek-uniform-4.1",
     }, ["wt-a", "wt-b"]);
     let factoryCalls = 0;
     const factory = (() => {
@@ -590,14 +555,13 @@ describe("TaskExecutor turn isolation gate", () => {
     factory.isolationSupported = true;
     const executor = makeExecutor(makeEngine([]), gate, factory);
     const task = makeTask({
-      modelPreset: "deepseek-flash-4.1",
+      modelPreset: "deepseek-uniform-4.1",
       modelPresetBackend: "claude",
       runner: retained,
       runnerRetainedForDetachedWork: true,
     });
 
-    executor.startNewExecution(task, claudeAgent);
-    await task.executionPromise;
+    await runExecution(executor, task, claudeAgent);
 
     expect(factoryCalls).toBe(1);
     expect(retainedTurns).toHaveLength(0);

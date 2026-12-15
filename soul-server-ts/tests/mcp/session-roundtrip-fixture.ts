@@ -1,3 +1,4 @@
+import { workerSessionFixture } from "../../../orch-server-ts/tests/mcp-cluster-unused-fixture.js";
 import { createHash } from "node:crypto";
 import { TaskOwnedByAnotherNodeError } from "../../src/task/task_hydration_errors.js";
 import { FolderHostClient } from "../../src/folder/folder_host_client.js";
@@ -115,13 +116,14 @@ export async function createSessionRoundtripFixture() {
       return { results: [], navigation_results: [], session_results: params.q === "missing" ? [] : Object.values(sessions)
         .filter(s => !params.session_filters?.folder_id || s.folder_id === params.session_filters.folder_id)
         .slice(0, params.top_k).map(s => ({ session_id: s.session_id, title: s.display_name,
-          agent_name: "로젤린", node_id: s.node_id, status: s.status, created_at: at.toISOString(), updated_at: at.toISOString(),
+          agent_name: "라온빈", node_id: s.node_id, status: s.status, created_at: at.toISOString(), updated_at: at.toISOString(),
           folder_name: "폴더", relevance: 1, best_match: { excerpt: "needle" }, session_url: `/?session=${s.session_id}` })),
         ...(partial ? { search_status: { search: { status: "partial" as const, stage: "semantic" as const, reason: "timeout" as const }, query_expansion: { status: "skipped" as const, latency_ms: 0 } } } : {}) };
     } } };
   registerCogitoRoutes(app, cogito);
   const catalog = { deleteSession: async (id: string) => { delete sessions[id]; notifications.push({ deleted: id }); } };
-  const options = { authBearerToken: "token", folders: { authBearerToken: "token", serviceProvider: async () => folderService },
+  const caller = workerSessionFixture("local");
+  const options = { ...caller, cluster: { ...caller.cluster, logger: app.log }, authBearerToken: "token", folders: { authBearerToken: "token", serviceProvider: async () => folderService },
     cards: { resolveAccess: () => ({ restricted: false, allowedFolderIds: [] }), provider: { listFolders: () => [], listSessionAssignments: () => ({}) } },
     sessions: { repositoryProvider: async () => repositories, cogito, catalogProvider: catalog,
       resolveAccess: () => ({ restricted: false, allowedFolderIds: [] }),
@@ -155,7 +157,7 @@ export async function createSessionRoundtripFixture() {
     sessions = Object.fromEntries(["parent", "child", "other"].map(id => [id, { session_id: id, display_name: id,
       status: id === "child" ? settings.status ?? "completed" : "running", session_type: "agent", created_at: at, updated_at: at,
       event_count: 4, caller_session_id: id === "child" ? settings.caller === undefined ? "parent" : settings.caller : null,
-      last_event_id: 4, away_summary: null, agent_id: "roselin", node_id: id === "child" ? "remote" : "local", folder_id: "folder" }]));
+      last_event_id: 4, away_summary: null, agent_id: "agent-q", node_id: id === "child" ? "remote" : "local", folder_id: "folder" }]));
   }
   return { app, runtime, options, reset, paths, notifications, renameKeys,
     observations: () => observations, sessions: () => sessions };

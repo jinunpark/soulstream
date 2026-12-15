@@ -11,7 +11,7 @@ import {
   SessionDeliveryNotificationHostClient,
 } from "../src/control_plane/persistence_host_clients.js";
 
-const logger = { info: vi.fn(), warn: vi.fn() } as unknown as Logger;
+const logger = { info: vi.fn(), debug: vi.fn(), warn: vi.fn() } as unknown as Logger;
 const orch = { baseUrl: "https://orch.example", headers: { authorization: "Bearer token" } };
 
 afterEach(() => {
@@ -34,7 +34,8 @@ describe("worker control-plane host clients", () => {
   });
   it("records all four persistence host round-trip timestamps", async () => {
     const info = vi.fn();
-    const timingLogger = { info, warn: vi.fn() } as unknown as Logger;
+    const debug = vi.fn();
+    const timingLogger = { info, debug, warn: vi.fn() } as unknown as Logger;
     const now = vi.spyOn(Date, "now")
       .mockReturnValueOnce(1_000)
       .mockReturnValueOnce(1_300);
@@ -56,7 +57,8 @@ describe("worker control-plane host clients", () => {
     await expect(transport.request("session-data", "get", ["session-a"])).resolves.toBeNull();
 
     expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(info).toHaveBeenCalledWith(
+    expect(info).not.toHaveBeenCalled();
+    expect(debug).toHaveBeenCalledWith(
       {
         requestId,
         domain: "session-data",
@@ -73,6 +75,28 @@ describe("worker control-plane host clients", () => {
       },
       "persistence host request completed",
     );
+    now.mockRestore();
+  });
+
+  it("keeps a slow persistence host success at info", async () => {
+    const info = vi.fn();
+    const debug = vi.fn();
+    const now = vi.spyOn(Date, "now")
+      .mockReturnValueOnce(1_000)
+      .mockReturnValueOnce(2_000);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("null", { status: 200 })));
+    const transport = new PersistenceHostTransport({
+      orch,
+      logger: { info, debug, warn: vi.fn() } as unknown as Logger,
+    });
+
+    await transport.request("session-data", "get", ["session-a"]);
+
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ totalDurationMs: 1_000 }),
+      "persistence host request completed",
+    );
+    expect(debug).not.toHaveBeenCalled();
     now.mockRestore();
   });
 
@@ -276,13 +300,10 @@ describe("worker control-plane host clients", () => {
     });
   });
 
-  it("reads a folder header from the canonical folder snapshot host operation", async () => {
+  it("reads a folder header from the single folder row host operation", async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({
-      folder: {
-        id: "folder-1", name: "Work", status: "open",
-        version: 4, settings: { folderPrompt: "Guide" }, parentFolderId: null,
-      },
-      sections: [], items: [],
+      id: "folder-1", name: "Work", status: "open",
+      version: 4, settings: { folderPrompt: "Guide" }, parent_folder_id: null,
     }), { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
     const client = new FolderHostClient({ orch, logger });
@@ -291,7 +312,7 @@ describe("worker control-plane host clients", () => {
       id: "folder-1", name: "Work",
       settings: { folderPrompt: "Guide" }, parent_folder_id: null,
     });
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://orch.example/api/folders/host/get_folder");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://orch.example/api/folders/host/get_folder_row");
   });
 
   it("serializes background terminalize and its delivery identity in one request", async () => {
@@ -355,7 +376,7 @@ describe("worker control-plane host clients", () => {
         payload: {
           delivery_id: "delivery-1",
           caller_info: {
-            display_name: "로젤린",
+            display_name: "라온빈",
             mixedCaseProof: "preserved",
           },
         },
@@ -375,7 +396,7 @@ describe("worker control-plane host clients", () => {
       payload: {
         delivery_id: "delivery-1",
         caller_info: {
-          display_name: "로젤린",
+          display_name: "라온빈",
           mixedCaseProof: "preserved",
         },
       },

@@ -26,9 +26,13 @@ export type VirtualizedItemProps = {
   sessionId?: string;
   toolGroupKey?: string;
   toolGroupExpanded?: boolean;
+  toolFocusEventId?: number;
+  toolFocusRequestId?: number;
   onToolGroupExpandedChange?: (key: string, expanded: boolean) => void;
   onRetryPending?: (pending: PendingChatSend) => void;
   onRestorePending?: (pending: PendingChatSend) => void;
+  onDismissPending?: (pending: PendingChatSend) => void;
+  onDismissDelivery?: (inputId: string) => void;
   deliveryFailures?: Readonly<Record<string, string>>;
   onRetryDelivery?: (message: { text: string; attachmentPaths: readonly string[] }) => void;
   onRestoreDelivery?: (text: string) => void;
@@ -42,9 +46,13 @@ function VirtualizedItemImpl({
   sessionId,
   toolGroupKey,
   toolGroupExpanded,
+  toolFocusEventId,
+  toolFocusRequestId,
   onToolGroupExpandedChange,
   onRetryPending,
   onRestorePending,
+  onDismissPending,
+  onDismissDelivery,
   deliveryFailures,
   onRetryDelivery,
   onRestoreDelivery,
@@ -61,6 +69,7 @@ function VirtualizedItemImpl({
         presentation={presentation}
         onRetry={(_sessionId, pending) => onRetryPending?.(pending)}
         onRestore={(_sessionId, pending) => onRestorePending?.(pending)}
+        onDismiss={onDismissPending && ((_sessionId, pending) => onDismissPending(pending))}
       />
     );
   }
@@ -75,9 +84,13 @@ function VirtualizedItemImpl({
           sessionId={sessionId}
           toolGroupKey={toolGroupKey}
           toolGroupExpanded={toolGroupExpanded}
+          toolFocusEventId={toolFocusEventId}
+          toolFocusRequestId={toolFocusRequestId}
           onToolGroupExpandedChange={onToolGroupExpandedChange}
           onRetryPending={onRetryPending}
           onRestorePending={onRestorePending}
+          onDismissPending={onDismissPending}
+          onDismissDelivery={onDismissDelivery}
           deliveryFailures={deliveryFailures}
           onRetryDelivery={onRetryDelivery}
           onRestoreDelivery={onRestoreDelivery}
@@ -93,6 +106,7 @@ function VirtualizedItemImpl({
             deliveryFailures={deliveryFailures}
             onRetryDelivery={onRetryDelivery}
             onRestoreDelivery={onRestoreDelivery}
+            onDismissDelivery={onDismissDelivery}
           />
         ))}
       </>
@@ -104,6 +118,8 @@ function VirtualizedItemImpl({
         messages={item.messages}
         sessionId={sessionId}
         expanded={toolGroupExpanded}
+        toolFocusEventId={toolFocusEventId}
+        toolFocusRequestId={toolFocusRequestId}
         onExpandedChange={toolGroupKey && onToolGroupExpandedChange
           ? (expanded) => onToolGroupExpandedChange(toolGroupKey, expanded)
           : undefined}
@@ -117,6 +133,8 @@ function VirtualizedItemImpl({
         sessionId={sessionId}
         presentation="manuscript"
         expanded={toolGroupExpanded}
+        toolFocusEventId={toolFocusEventId}
+        toolFocusRequestId={toolFocusRequestId}
         onExpandedChange={toolGroupKey && onToolGroupExpandedChange
           ? (expanded) => onToolGroupExpandedChange(toolGroupKey, expanded)
           : undefined}
@@ -130,9 +148,12 @@ function VirtualizedItemImpl({
       sessionId={sessionId}
       presentation={presentation}
       narration={narration}
+      toolFocusEventId={toolFocusEventId}
+      toolFocusRequestId={toolFocusRequestId}
       deliveryFailures={deliveryFailures}
       onRetryDelivery={onRetryDelivery}
       onRestoreDelivery={onRestoreDelivery}
+      onDismissDelivery={onDismissDelivery}
     />
   );
 }
@@ -154,9 +175,13 @@ export function arePropsEqual(prev: VirtualizedItemProps, next: VirtualizedItemP
   if (prev.sessionId !== next.sessionId) return false;
   if (prev.toolGroupKey !== next.toolGroupKey) return false;
   if (prev.toolGroupExpanded !== next.toolGroupExpanded) return false;
+  if (prev.toolFocusEventId !== next.toolFocusEventId) return false;
+  if (prev.toolFocusRequestId !== next.toolFocusRequestId) return false;
   if (prev.onToolGroupExpandedChange !== next.onToolGroupExpandedChange) return false;
   if (prev.onRetryPending !== next.onRetryPending) return false;
   if (prev.onRestorePending !== next.onRestorePending) return false;
+  if (prev.onDismissPending !== next.onDismissPending) return false;
+  if (prev.onDismissDelivery !== next.onDismissDelivery) return false;
   if (prev.deliveryFailures !== next.deliveryFailures) return false;
   if (prev.onRetryDelivery !== next.onRetryDelivery) return false;
   if (prev.onRestoreDelivery !== next.onRestoreDelivery) return false;

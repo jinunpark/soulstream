@@ -1,14 +1,17 @@
 import { z } from "zod";
 import {
+  ARCHIVE_THAW_WAIT_MS,
   sessionTools,
   errorResult,
   jsonResult,
   serializeSessionStoryTurnSummary,
 } from "@soulstream/mcp-contract";
+import { archiveThawBlocked } from "./archive_thaw_gate.js";
 import { applyToolContentPolicy } from "./session_content_policy.js";
 import { SessionConsumptionBoundary } from "./session_consumption_boundary.js";
 import { readSessionFolders, sessionReadAdapter } from "./session_read_adapter.js";
 import { parseSessionReadPeriod, serializeDate } from "./session_query_values.js";
+import { knownModelPresets } from "../model/model_catalog_source.js";
 import type { McpToolHandler } from "./types.js";
 
 type SessionArgs<N extends keyof typeof sessionTools> = z.infer<
@@ -38,15 +41,17 @@ export const sessionListQueryHandlers = {
         const c = cursor ?? 0;
         const l = Math.min(limit ?? 20, 100);
 
+        const access = await options.cards.resolveAccess();
         let resolvedFolderId = folder_id ?? null;
         if (folder_name && !folder_id) {
           const folders = await runtime.db.getAllFolders();
-          const matched = folders.find((f) => f.name === folder_name);
+          const matched = folders.find((f) => f.name === folder_name && (!access.restricted || access.allowedFolderIds?.includes(f.id)));
           resolvedFolderId = matched ? matched.id : null;
         }
         const resolvedNodeId = node_id ?? node_name ?? null;
 
         const { sessions, total } = await runtime.db.listSessionsSummary({
+          ...(access.restricted && {allowedFolderIds: access.allowedFolderIds ?? []}),
           search: search ?? null,
           limit: l,
           offset: c,
@@ -55,7 +60,8 @@ export const sessionListQueryHandlers = {
           ...(parsedPeriod.period === undefined ? {} : { period: parsedPeriod.period }),
         });
         const hasMore = c + l < total;
-        const presets = options.cluster?.centralAgentProfiles?.modelCatalog?.snapshot().presets ?? [];
+        const modelCatalog = options.cluster?.centralAgentProfiles?.modelCatalog;
+        const presets = modelCatalog ? knownModelPresets(modelCatalog) : [];
         return jsonResult({
           total,
           sessions: sessions.map((s) => ({
@@ -106,6 +112,13 @@ export const sessionListQueryHandlers = {
         if (parsedPeriod.error) return errorResult(parsedPeriod.error);
         const session = await runtime.db.getSession(session_id);
         if (!session) return errorResult(`세션을 찾을 수 없습니다: ${session_id}`);
+        if (context.principal === "internal") {
+          const thaw = await options.sessions?.archiveThaw?.ensureThawed(session_id, {
+            userKey: "mcp-internal", waitMs: ARCHIVE_THAW_WAIT_MS,
+          });
+          const blocked = archiveThawBlocked(thaw);
+          if (blocked) return blocked;
+        }
         const lim = limit ?? 20;
         const cur = cursor ?? 0;
         const fetched = parsedPeriod.period === undefined

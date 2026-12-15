@@ -64,8 +64,6 @@ describe('readPhoneLocation', () => {
   });
 
   test('탭 안의 스택 최상단 화면과 하위 폴더 문맥을 읽는다', () => {
-    expect(readPhoneLocation(phoneState('DailyTab', [{ name: 'Daily' }, { name: 'DailyHistory' }])))
-      .toEqual({ originTab: 'DailyTab', kind: 'dailyHistory' });
     expect(readPhoneLocation(phoneState('FolderTab', [{ name: 'FolderList' }])))
       .toEqual({ originTab: 'FolderTab', kind: 'folderList' });
     expect(readPhoneLocation(phoneState('FolderTab', [{ name: 'FolderList' }, { name: 'FolderWorkspace', params: folder }])))
@@ -200,7 +198,6 @@ describe('buildPhoneState', () => {
 
   test.each<[string, NormalizedNavigationLocation]>([
     ['daily', { originTab: 'DailyTab', kind: 'daily' }],
-    ['dailyHistory', { originTab: 'DailyTab', kind: 'dailyHistory' }],
     ['folderList', { originTab: 'FolderTab', kind: 'folderList' }],
     ['folderWorkspace', { originTab: 'FolderTab', kind: 'folderWorkspace', folder }],
     ['feed', { originTab: 'FeedTab', kind: 'feed' }],
@@ -215,6 +212,7 @@ describe('buildPhoneState', () => {
     ['chat with folder', { originTab: 'FolderTab', kind: 'chat', sessionId: 'session-1', folder, returnTab: 'FolderTab' }],
     ['chat with daily folder', { originTab: 'DailyTab', kind: 'chat', sessionId: 'session-2', folder, returnTab: 'DailyTab' }],
     ['chat with PAS card', { originTab: 'FeedTab', kind: 'chat', sessionId: 'session-3', cardId: 'card-5', returnTab: 'PersistentTab' }],
+    ['chat opened from a card', { originTab: 'FeedTab', kind: 'chat', sessionId: 'session-4', cardId: 'card-6', cardChat: true, returnTab: 'DailyTab' }],
     ['settings', { originTab: 'SettingsTab', kind: 'settings', category: 'recurring-jobs' }],
   ])('%s 위치는 phone 상태 왕복에서 보존된다', (_label, location) => {
     const expected = location.kind === 'settings'
@@ -228,10 +226,6 @@ describe('buildPhoneState', () => {
 
 describe('buildTabletState', () => {
   test('Route가 아닌 화면은 Main 위 효과로 표현한다', () => {
-    const history = buildTabletState({ originTab: 'DailyTab', kind: 'dailyHistory' });
-    expect(history.initialState.routes.map(route => route.name)).toEqual(['Main']);
-    expect(history.tabletEffects).toEqual({ activeSectionKind: 'daily', lastMainFocus: 'dailyHistory' });
-
     const workspace = buildTabletState({ originTab: 'FolderTab', kind: 'folderWorkspace', folder });
     expect(workspace.tabletEffects.folderOverlay).toEqual({ ...folder, sessionId: null });
 
@@ -269,14 +263,13 @@ describe('buildTabletState', () => {
 
   test.each<[string, NormalizedNavigationLocation]>([
     ['daily', { originTab: 'DailyTab', kind: 'daily' }],
-    ['dailyHistory', { originTab: 'DailyTab', kind: 'dailyHistory' }],
     ['folderList', { originTab: 'FolderTab', kind: 'folderList' }],
     ['folderWorkspace', { originTab: 'FolderTab', kind: 'folderWorkspace', folder }],
     ['feed', { originTab: 'FeedTab', kind: 'feed' }],
     ['search', { originTab: 'FeedTab', kind: 'search', initialQuery: '검색어' }],
     ['chat', { originTab: 'FeedTab', kind: 'chat', sessionId: 'session-1' }],
     ['chat with folder', { originTab: 'FolderTab', kind: 'chat', sessionId: 'session-2', folder, returnTab: 'FolderTab' }],
-    ['chat with card', { originTab: 'FeedTab', kind: 'chat', sessionId: 'session-3', cardId: 'card-5' }],
+    ['chat with card', { originTab: 'FeedTab', kind: 'chat', sessionId: 'session-3', cardId: 'card-5', cardChat: true }],
     ['cardDetail from daily', { originTab: 'DailyTab', kind: 'cardDetail', cardId: 'card-3' }],
     ['markdown from feed', { originTab: 'FeedTab', kind: 'markdownDocument', documentId: 'doc-3' }],
     ['persistentSession', { originTab: 'PersistentTab', kind: 'persistentSession' }],
@@ -305,14 +298,13 @@ describe('LayoutContinuityProvider', () => {
   const wrapper = ({ children }: { children: React.ReactNode }) =>
     React.createElement(LayoutContinuityProvider, null, children);
 
-  test('스크롤·초안·답장 대상·뷰 상태와 레이아웃 스냅샷을 메모리에 보관한다', () => {
+  test('스크롤·초안·뷰 상태와 레이아웃 스냅샷을 메모리에 보관한다', () => {
     const { result } = renderHook(() => useLayoutContinuity(), { wrapper });
 
     act(() => {
       result.current.setScrollPosition('feed', { offsetY: 120, followBottom: true });
       result.current.writeScroll('folder', { offsetY: 8 });
       result.current.setMemoryDraft('auth-scope-1', 'chat', 'session-1', '초안');
-      result.current.setComposerReplyTarget('session-1', { itemId: 4 });
       result.current.setViewState('settings', { category: 'recurring-jobs' });
       result.current.setPhoneStateSnapshot({ type: 'tab', key: 'phone', index: 0, routes: [] } as never);
       result.current.setLastLocation({ originTab: 'DailyTab', kind: 'daily' });
@@ -322,7 +314,6 @@ describe('LayoutContinuityProvider', () => {
     expect(result.current.readScroll('folder')).toEqual({ offsetY: 8 });
     expect(result.current.getMemoryDraft('auth-scope-1', 'chat', 'session-1')).toBe('초안');
     expect(result.current.getMemoryDraft('auth-scope-1', 'chat', 'session-2')).toBeUndefined();
-    expect(result.current.getComposerReplyTarget<{ itemId: number }>('session-1')).toEqual({ itemId: 4 });
     expect(result.current.getViewState<{ category: string }>('settings')).toEqual({ category: 'recurring-jobs' });
     expect(result.current.getPhoneStateSnapshot()).toMatchObject({ key: 'phone' });
     expect(result.current.getTabletStateSnapshot()).toBeNull();
@@ -334,10 +325,8 @@ describe('LayoutContinuityProvider', () => {
     expect(result.current.getMemoryDraft('auth-scope-1', 'chat', 'session-1')).toBeUndefined();
 
     act(() => {
-      result.current.setComposerReplyTarget('session-1', null);
       result.current.setLastLocation(null);
     });
-    expect(result.current.getComposerReplyTarget('session-1')).toBeUndefined();
     expect(result.current.getLastLocation()).toBeNull();
   });
 });
@@ -366,6 +355,7 @@ describe('readTabletLocation', () => {
       sessionId: 'session-folder-card',
       folder,
       cardId: 'card-folder',
+      cardChat: true,
       returnTab: 'FolderTab',
     };
     const folderCardTablet = buildTabletState(folderCardChat);
@@ -384,6 +374,7 @@ describe('readTabletLocation', () => {
       kind: 'chat',
       sessionId: 'session-pas-card',
       cardId: 'card-pas',
+      cardChat: true,
       returnTab: 'PersistentTab',
     };
     const pasTablet = buildTabletState(pasCardChat);
@@ -416,8 +407,6 @@ describe('readTabletLocation', () => {
       .toEqual({ originTab: 'FeedTab', kind: 'search', initialQuery: '검색어' });
     expect(readTabletLocation(main, { lastMainFocus: 'folder' }))
       .toEqual({ originTab: 'FolderTab', kind: 'folderList' });
-    expect(readTabletLocation(main, { lastMainFocus: 'dailyHistory' }))
-      .toEqual({ originTab: 'DailyTab', kind: 'dailyHistory' });
     expect(readTabletLocation(undefined, {})).toEqual({ originTab: 'DailyTab', kind: 'daily' });
   });
 
@@ -464,7 +453,7 @@ describe('readTabletLocation', () => {
 });
 
 test('inactive phone stacks keep their routes and index while explicitly written chat context wins', () => {
-  const previous = phoneState('DailyTab', [{ name: 'Daily' }, { name: 'DailyHistory' }]);
+  const previous = phoneState('DailyTab', [{ name: 'Daily' }, { name: 'CardDetail', params: { cardId: 'card-1' } }]);
   const next = buildPhoneState({ originTab: 'FeedTab', kind: 'chat', sessionId: 'new', returnTab: 'FolderTab', folder }, previous);
   expect(tabStack(next, 'DailyTab')).toEqual(tabStack(previous, 'DailyTab'));
   expect(next.routes.find(route => route.name === 'DailyTab')!.state!.index).toBe(1);

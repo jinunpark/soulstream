@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 import { flushSync } from "react-dom";
-import { createRoot, type Root } from "react-dom/client";
+import { type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { createDomView } from "./tests/dom_test_helpers";
 vi.mock('./v3/use-persistent-session-startup',()=>({usePersistentSessionStartup:()=>null}));
 // Route tests isolate screen selection; provider behavior is covered separately.
 vi.mock("./v3/DashboardInternalLinks", () => ({
@@ -18,13 +19,14 @@ vi.mock("./v3/ComponentsReviewLayout", () => ({
 vi.mock("./v3/IosComponentsReviewPage", () => ({
   IosComponentsReviewPage: ({ section }: { section?: string }) => <main data-testid="ios-review" data-section={section} />,
 }));
+vi.mock("./constellation/review/ConstellationReviewPage", () => ({
+  ConstellationReviewPage: () => <main data-testid="constellation-review-route" />,
+}));
 
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
+  ({ container, root } = createDomView());
 });
 afterEach(() => {
   flushSync(() => root.unmount());
@@ -48,6 +50,14 @@ it.each(["/components/ios", "/components/ios/"])("opens %s independently on dire
   window.history.replaceState(null, "", pathname);
   flushSync(() => root.render(<App />));
   await vi.waitFor(() => expect(container.querySelector('[data-testid="ios-review"]')).not.toBeNull());
+  expect(container.querySelector('[data-testid="dashboard"]')).toBeNull();
+  expect(container.querySelector('[data-testid="standalone-review"]')).toBeNull();
+});
+
+it.each(["/components/constellation", "/components/constellation/"])("opens %s independently on direct entry", async pathname => {
+  window.history.replaceState(null, "", pathname);
+  flushSync(() => root.render(<App />));
+  await vi.waitFor(() => expect(container.querySelector('[data-testid="constellation-review-route"]')).not.toBeNull());
   expect(container.querySelector('[data-testid="dashboard"]')).toBeNull();
   expect(container.querySelector('[data-testid="standalone-review"]')).toBeNull();
 });

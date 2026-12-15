@@ -13,8 +13,15 @@ export const DASHBOARD_PWA_OPTIONS = {
       "**/manifest.webmanifest",
       "**/registerSW.js",
       "**/sw-update-migration.js",
-      "**/characters/seosoyoung/**",
+      "**/wallpapers/**",
       "**/brand-icons/**",
+      "**/vendor-heic2any-*.js",
+      "**/ComponentsReviewLayout-*.js",
+      "**/DialoguesReviewPage-*.js",
+      "**/IosComponentsReviewPage-*.js",
+      "**/ConstellationReviewPage-*.js",
+      "**/ConstellationIndexPage-*.js",
+      "**/constellation-*.js",
     ],
     runtimeCaching: [
       {

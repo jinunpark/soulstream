@@ -1,9 +1,7 @@
-import { readFileSync } from "node:fs";
 import postgres from "postgres";
 import Fastify from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { startPostgresTestContainer } from "../../packages/db-schema/scripts/postgres-test-container.mjs";
-import { waitForPostgres } from "./persistent-session-settings-world.js";
+import { openIsolatedPostgres } from "./isolated_postgres_harness.js";
 import { createFolderContentSqlAdapter } from "../src/board/folder_content_sql.js";
 import { CardControlPlaneService } from "../src/cards/card_control_plane_service.js";
 import { CardDispatchRepository } from "../src/cards/card_dispatch_repository.js";
@@ -15,13 +13,13 @@ import type { FolderRouteOptions } from "../src/folders/folder_routes.js";
 
 // Same disposable production-schema fixture as card-question-answer.postgres.test.ts.
 describe("card question threads keep the question open while user and assignee exchange comments", () => {
-  let sql: ReturnType<typeof postgres>, stop: () => void;
+  let sql: ReturnType<typeof postgres>, stop: () => Promise<void>;
   let cards: CardControlPlaneService, reports: PersistentReportService, dispatcher: CardDispatcher;
   let reader: {
     getCard: (cardId: string, input: CardMcpGetInput, allowedFolderIds: readonly string[] | null) => Promise<Record<string, any>>;
   };
   const human = { actorKind: "user" as const, actorSessionId: null, actorUserId: "director" };
-  const messages = vi.fn(async (_sessionId: string, _text: string, _admission?: unknown,
+  const messages = vi.fn(async (_sessionId: string, _text: string,
     _delivery?: { deliveryId: string }) => {});
   const pushes = vi.fn(async (_input: unknown) => {});
   const publish = vi.fn(async (_updates: unknown[]) => {});
@@ -30,15 +28,9 @@ describe("card question threads keep the question open while user and assignee e
   const key = () => `thread-test:${++sequence}`;
 
   beforeAll(async () => {
-    const container = startPostgresTestContainer({
-      user: "question_thread_test", password: "question_thread_test", database: "question_thread_test_db",
-    });
-    stop = container.stop;
-    sql = postgres(`postgres://question_thread_test:question_thread_test@127.0.0.1:${container.port}/question_thread_test_db`, {
-      max: 4, onnotice: () => {},
-    });
-    await waitForPostgres(sql);
-    await sql.unsafe(readFileSync(new URL("../../packages/db-schema/sql/schema.sql", import.meta.url), "utf8"));
+    const db = await openIsolatedPostgres({ max: 4 });
+    sql = db.sql;
+    stop = db.cleanup;
     expect(Number((await sql`SELECT COUNT(*) AS n FROM sessions`)[0]!.n)).toBe(0);
     await sql`INSERT INTO folders(id,name) VALUES('thread-folder','질문 글타래')`;
     const adapted = createFolderContentSqlAdapter(sql as never);
@@ -47,7 +39,7 @@ describe("card question threads keep the question open while user and assignee e
       return rows[0]!.id;
     } }, undefined, change => dispatcher.acceptMutation(change), publish, warn);
     reports = new PersistentReportService(adapted, publish);
-    dispatcher = new CardDispatcher({ defaultNodeId:"eiaserinnys", repository: new CardDispatchRepository(async () => adapted), cards: async () => cards,
+    dispatcher = new CardDispatcher({ defaultNodeId:()=>"node-a", repository: new CardDispatchRepository(async () => adapted), cards: async () => cards,
       resolveTarget: () => ({ nodeId: "node", agentId: "worker", modelPreset: null, available: false, reason: "test" }),
       launch: async () => {}, sendMessage: messages, notify: pushes, deliveryExists: async () => false,
       abandonDelivery: async () => {}, warn });
@@ -79,7 +71,7 @@ describe("card question threads keep the question open while user and assignee e
     publish.mockClear();
     warn.mockClear();
   });
-  afterAll(async () => { await dispatcher?.drain(); await sql?.end({ timeout: 2 }); stop?.(); });
+  afterAll(async () => { await dispatcher?.drain(); await stop?.(); });
 
   async function createCard(title: string, sessionId: string | null = null): Promise<string> {
     const result = await cards.createCard({
@@ -154,7 +146,7 @@ describe("card question threads keep the question open while user and assignee e
       expect(messages).toHaveBeenCalledTimes(1);
       expect(messages.mock.calls[0]![0]).toBe("thread-worker");
       expect(messages.mock.calls[0]![1]).toBe(openNotice("반복 글타래", cardId, questionId, "선택지가 애매합니다"));
-      expect(messages.mock.calls[0]![3]).toMatchObject({
+      expect(messages.mock.calls[0]![2]).toMatchObject({
         deliveryId: expect.stringMatching(new RegExp(`^card:${cardId}:question-comment:[^:]+:thread-worker$`)),
       });
       expect(pushes).not.toHaveBeenCalled();
@@ -307,7 +299,7 @@ describe("card question threads keep the question open while user and assignee e
       await reply(cardId, "j3-worker", firstQuestion, "첫째 두 번째 답").then(
         () => { throw new Error("a second reply in the same thread must be rejected"); },
         error => expect(error).toMatchObject({ statusCode: 422, code: "INVALID_CARD_REQUEST" }));
-      await expect(reply(cardId, "j3-worker", secondQuestion, "가".repeat(301)))
+      await expect(reply(cardId, "j3-worker", secondQuestion, "가".repeat(1201)))
         .rejects.toMatchObject({ statusCode: 422, code: "INVALID_CARD_REQUEST" });
       expect(messages).not.toHaveBeenCalled();
 

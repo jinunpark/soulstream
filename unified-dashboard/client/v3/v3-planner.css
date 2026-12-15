@@ -341,28 +341,12 @@
   flex-direction: column;
 }
 
-.v3-daily-memo {
-  display: flex;
-  min-height: 106px;
-  flex-direction: column;
-  /* 라벨↔본문 간격은 프로젝트 컨텍스트 카드(.v3-project-context gap: 10px) 준거 */
-  gap: 10px;
-  margin-bottom: 24px;
-  border: 1px solid var(--glass-border);
-  padding: 14px 18px;
-}
-
 .v3-memo-label {
   color: var(--muted-foreground);
   font-size: var(--font-size-xs);
   font-weight: 800;
   letter-spacing: .06em;
   text-transform: uppercase;
-}
-
-.v3-daily-memo .v3-description-editor {
-  /* 카드 gap(10px)이 간격 정본 — 편집기 자체 마진은 두지 않는다 */
-  margin: 0;
 }
 
 .v3-section-head {
@@ -449,6 +433,22 @@
   }
 }
 
+@media (760px < width < 1024px) {
+  .v3-shell[data-mobile-project-open] > .v3-main {
+    grid-column: 3 / -1;
+    margin-inline-end: var(--v3-main-columns-outer-margin);
+  }
+
+  .v3-shell[data-mobile-project-open] > .v3-workspace-scrim > .v3-workspace.is-chat-open[data-testid="v3-card-workspace"] {
+    width: calc(100% - 2 * var(--v3-panel-gap));
+    margin-inline: var(--v3-panel-gap);
+  }
+
+  .v3-shell[data-mobile-project-open] > .v3-workspace-scrim .v3-card-detail .v3-task-default-values {
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 760px) {
   .v3-shell {
     display: block;
@@ -482,3 +482,8 @@
 
 /* 폴더 화면 첫 로딩은 오류 상자가 아니라 스크롤 프레임을 채우는 로딩 자리로 쓴다. */
 .v3-planner-loading { display: flex; flex-direction: column; min-height: 100%; }
+
+.v3-main:focus { outline: initial; }
+
+[data-notice-status] > .v3-workspace { animation: none; }
+[data-notice-status] .v3-chat-pane { grid-column: 3; }

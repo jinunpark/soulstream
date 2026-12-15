@@ -25,7 +25,7 @@ describe("an answer that leaves the card status unchanged survives an unavailabl
   // changeDelivery and routes it through sendCardChangeOnce; a message without
   // one goes straight to the router and leaves no delivery record. The router
   // always fails here, as it does while the node is away.
-  const messages = vi.fn<CardDispatcherOptions["sendMessage"]>(async (sessionId, text, _admission, changeDelivery) => {
+  const messages = vi.fn<CardDispatcherOptions["sendMessage"]>(async (sessionId, text, changeDelivery) => {
     const parsed = intervenePayload(sessionId, {
       text,
       ...(changeDelivery ? { delivery_id: changeDelivery.deliveryId, delivery_intent: "durable_next_turn",
@@ -52,7 +52,7 @@ describe("an answer that leaves the card status unchanged survives an unavailabl
     deliveries = new SessionDeliveryRepository(h.liveSql as never);
     cards = new CardControlPlaneService(sql, { appendEventTx: appendCardEventTx }, undefined,
       (change: CardMutationChange) => dispatcher.acceptMutation(change));
-    dispatcher = new CardDispatcher({ defaultNodeId:"eiaserinnys", repository: new CardDispatchRepository(async () => sql), cards: async () => cards,
+    dispatcher = new CardDispatcher({ defaultNodeId:()=>"node-a", repository: new CardDispatchRepository(async () => sql), cards: async () => cards,
       resolveTarget: () => ({ nodeId: "node", agentId: "worker", modelPreset: "model", available: true, reason: null }),
       launch: async () => {}, sendMessage: messages, notify: async () => {}, deliveryExists: async () => false,
       abandonDelivery: async () => {}, warn });

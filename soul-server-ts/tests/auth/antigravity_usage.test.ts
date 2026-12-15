@@ -1,13 +1,16 @@
+import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { collectAntigravityUsage } from "../../src/auth/antigravity_usage.js";
+import { AntigravityUsageChildren, collectAntigravityUsage } from "../../src/auth/antigravity_usage.js";
 import { ProviderUsageCommands } from "../../src/upstream/provider_usage_commands.js";
 import { ProviderUsageService } from "../../src/auth/provider_usage.js";
 import { resetProviderUsageObservationMemo } from "../../src/auth/provider_usage_observation.js";
+import { isAlive, waitFor } from "../agent_login/fake_clis.js";
 
 const fixture = await readFile(new URL("./fixtures/antigravity_usage.jsonl", import.meta.url), "utf8");
+const weeklyExhaustedFixture = await readFile(new URL("./fixtures/antigravity_usage_weekly_exhausted.jsonl", import.meta.url), "utf8");
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
 
@@ -44,6 +47,19 @@ describe("Antigravity account usage", () => {
     const invocation = JSON.parse(await readFile(join(config.stateDirectory, "invocation.json"), "utf8"));
     expect(invocation).toEqual({ args: ["--output-format", "stream-json", "--log-file", join(config.stateDirectory, "antigravity-usage.log"), "--print=/usage"], cwd: config.stateDirectory });
     expect(limits.observedAt).toEqual(expect.any(String));
+  });
+
+  it("keeps the weekly quota when agy disables the 5h bucket after the weekly limit runs out", async () => {
+    // 261130 관찰: 주간 한도가 0이 되자 5시간 칸이 disabled로 바뀌고 reset_time이 빠졌다. 이를 실패로 읽으면 첫 성공 전 서버가 미인증으로 보인다.
+    const config = await fakeCli(`process.stdout.write(${JSON.stringify(weeklyExhaustedFixture)})`);
+    const limits = await new ProviderUsageService({ antigravity: config }).fetchProvider("antigravity");
+    expect(limits).toMatchObject({
+      status: "auto", weeklyUsedPercent: 100, weeklyResetAt: Date.parse("2026-12-03T07:01:48Z") / 1000,
+      shortUsedPercent: null, shortResetAt: null, shortWindowMinutes: null,
+    });
+    expect(limits.quotas).toEqual([
+      expect.objectContaining({ id: "antigravity:gemini:weekly", window: "7d", remainingPercent: 0, resetAt: Date.parse("2026-12-03T07:01:48Z") / 1000 }),
+    ]);
   });
 
   it("does not spawn an unconfigured CLI and dispatches that state through the service", async () => {
@@ -96,7 +112,7 @@ describe("Antigravity usage on a node that is not logged in", () => {
     const started = Date.now();
     const limits = await collectAntigravityUsage(config, new AbortController().signal);
     expect(Date.now() - started).toBeLessThan(10_000);
-    expect(limits).toMatchObject({ status: "error", error: "Antigravity authentication required", quotas: [] });
+    expect(limits).toMatchObject({ status: "error", unavailable: true, error: "Antigravity authentication required", quotas: [] });
     // 한 번도 성공하지 않았으면 지금처럼 not_configured로 바뀐다.
     const service = new ProviderUsageService({ antigravity: config });
     expect(await service.fetchProvider("antigravity")).toMatchObject({ status: "not_configured" });
@@ -121,4 +137,58 @@ describe("Antigravity usage on a node that is not logged in", () => {
     expect(await service.fetchProvider("antigravity")).toMatchObject({ status: "not_configured" });
     await expect(readFile(join(config.stateDirectory, "started.flag"), "utf8")).rejects.toThrow();
   });
+});
+
+describe("Antigravity usage child cleanup", () => {
+  beforeEach(() => resetProviderUsageObservationMemo());
+  // SIGTERM을 무시하는 agy가 SIGTERM을 무시하는 자손을 띄운다. 자손이 준비된 뒤에야 agy가 다음 동작(onReady)을 한다.
+  const stubbornCli = (onReady: string) => `
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    process.on('SIGTERM', () => {});
+    spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('gc.pid', String(process.pid)); setInterval(() => {}, 1000);"], { stdio: 'ignore' });
+    fs.writeFileSync('agy.pid', String(process.pid));
+    const ready = setInterval(() => { if (fs.existsSync('gc.pid') && fs.readFileSync('gc.pid', 'utf8')) { clearInterval(ready); ${onReady} } }, 20);
+    setInterval(() => {}, 1000);
+  `;
+  const readPids = (directory: string) => {
+    try {
+      const agy = Number(readFileSync(join(directory, "agy.pid"), "utf8"));
+      const grandchild = Number(readFileSync(join(directory, "gc.pid"), "utf8"));
+      return agy > 0 && grandchild > 0 ? { agy, grandchild } : null;
+    } catch { return null; }
+  };
+  const pidsReady = (directory: string) => waitFor(() => readPids(directory), (value) => value !== null, 5_000) as Promise<{ agy: number; grandchild: number }>;
+  const expectGone = async (pids: { agy: number; grandchild: number }) => {
+    await waitFor(() => [isAlive(pids.agy), isAlive(pids.grandchild)], (alive) => !alive[0] && !alive[1], 6_000);
+  };
+
+  it("reaps agy and its descendant after failEarly while returning the result right away", async () => {
+    const config = await fakeCli(stubbornCli("process.stderr.write('Error: Authentication required.\\n');"));
+    const started = Date.now();
+    const limits = await collectAntigravityUsage(config, new AbortController().signal);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(limits).toMatchObject({ status: "error", unavailable: true, error: "Antigravity authentication required" });
+    await expectGone((await pidsReady(config.stateDirectory)));
+  }, 15_000);
+
+  it("reaps agy and its descendant after the abort deadline", async () => {
+    const config = await fakeCli(stubbornCli("process.stdout.write('ready\\n');"));
+    const controller = new AbortController();
+    const pending = collectAntigravityUsage(config, controller.signal);
+    const pids = await pidsReady(config.stateDirectory);
+    controller.abort();
+    expect(await pending).toMatchObject({ status: "error", error: "Antigravity usage aborted" });
+    await expectGone(pids);
+  }, 15_000);
+
+  it("shutdown reaps in-flight lookups and resolves only after they are gone", async () => {
+    const children = new AntigravityUsageChildren();
+    const config = { ...(await fakeCli(stubbornCli("process.stdout.write('ready\\n');"))), children };
+    const pending = collectAntigravityUsage(config, new AbortController().signal);
+    const pids = await pidsReady(config.stateDirectory);
+    await children.shutdown();
+    await expectGone(pids);
+    expect(await pending).toMatchObject({ status: "error" });
+  }, 15_000);
 });

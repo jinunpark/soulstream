@@ -13,12 +13,13 @@ import type {
 } from "@shared/types";
 import type { ProcessingContext } from "./processing-context";
 import type { ClaudeRuntimeView } from "../lib/claude-runtime-projection";
+import type { FlattenTreeText } from "../lib/flatten-tree";
 import type { WallpaperMode, WallpaperSettings } from "../lib/wallpaper-settings";
 import type { LiquidGlassSettings } from "../lib/glass-settings";
 import type { ChatFontSize } from "../lib/chat-typography";
-import type { ChatFocusTarget } from "../shared/search-focus";
+import type { ChatFocusTarget } from "@soulstream/search-contract";
 import type { PersistentTurnUsageMode } from "@soulstream/wire-schema/persistent-session-settings";
-import type { PersistentReportEntry } from '@soulstream/wire-schema/persistent-report';
+import type { PersistentReportEntry, PersistentReportMachineClosed } from '@soulstream/wire-schema/persistent-report';
 import type { ReportSendContext } from '../shared/persistent-report';
 
 export interface NewSessionDefaults {
@@ -46,6 +47,7 @@ export interface PendingChatSend extends ReportSendContext {
   attachments: PendingChatSendAttachment[];
   mode: "intervention" | "resume";
   reason?: string;
+  ledgerFailed?: boolean;
 }
 // === Folder Sort Mode ===
 
@@ -66,8 +68,15 @@ export interface HistoryCursorSnapshot {
   sessionId: string;
   historyResetVersion: number;
   nextCursor: string | null;
+  newerCursor?: string | null;
   initialPageLoaded: boolean;
   reachedTop: boolean;
+}
+
+/** 검색 도착이 before 크롤 대신 표적 주변 창(around)을 보여 주는 동안의 대화 모드. */
+export interface ChatAnchorMode {
+  sessionId: string;
+  eventId: number;
 }
 
 // === Desktop Left Navigation ===
@@ -80,6 +89,7 @@ export type { ChatFontSize, LiquidGlassSettings, WallpaperMode, WallpaperSetting
 
 export interface DashboardState {
   persistentReports: Record<string, PersistentReportEntry[] | undefined>;
+  persistentReportMachineClosed: Record<string, PersistentReportMachineClosed[] | undefined>;
   /** Current PAS chat display settings, read by the dashboard for one active session. */
   persistentSessionDisplaySettings: {
     sessionId: string;
@@ -92,9 +102,6 @@ export interface DashboardState {
   } | null;
   /** 뷰 모드 — URL 해시에서 파생. */
   viewMode: DashboardViewMode;
-
-  /** 피드 스크롤 오프셋 (뷰 전환 시 위치 복원용) */
-  feedScrollOffset: number;
 
   /** 활성 세션 (현재 보고 있는 세션) */
   activeSessionKey: string | null;
@@ -133,14 +140,17 @@ export interface DashboardState {
   /** Current session's history cursor so a remounted chat view can continue pagination. */
   historyCursor: HistoryCursorSnapshot | null;
 
+  /**
+   * 표적 주변 창을 보는 동안의 앵커 모드. 세션을 떠나면 사라진다.
+   * 켜져 있는 동안 라이브 이벤트는 대화에 붙지 않고 자동 따라가기도 멈춘다.
+   */
+  chatAnchorMode: ChatAnchorMode | null;
+
   /** 모든 세션의 정규화된 브라우저 알림 큐. */
   pendingNotifications: SessionNotice[];
 
   /** New Session 모달 열림 상태 */
   isNewSessionModalOpen: boolean;
-
-  /** New Session 모달을 연 진입 경로 ('folder': 폴더 뷰, 'feed': 피드 뷰) */
-  newSessionSource: "folder" | "feed";
 
   /** 특정 진입점에서 New Session 모달에 주입하는 초기 선택값 */
   newSessionDefaults: NewSessionDefaults | null;
@@ -161,7 +171,7 @@ export interface DashboardState {
   lastPromptSuggestions: Record<string, string | null>;
 
   /** HTTP 응답과 서버 사용자 이벤트 사이의 세션별 임시 전송 한 칸. persist 대상이 아니다. */
-  pendingChatSends: Record<string, PendingChatSend>;
+  pendingChatSends: Record<string, PendingChatSend[]>;
 
   /**
    * 전달 장부에서 dead_letter로 닫힌 사람 발신 메시지의 input_id -> 실패 사유.
@@ -181,17 +191,20 @@ export interface DashboardState {
   /** focusEventId의 소유 세션. 다른 세션의 같은 이벤트 번호에 포커스하지 않도록 구분한다. */
   focusEventSessionId: string | null;
 
-  /** 같은 이벤트를 다시 선택한 요청과 이전 highlight timer를 구분한다. 세션 데이터로 저장하지 않는다. */
+  /** 같은 이벤트를 다시 선택한 요청과 이전 고리를 구분한다. 세션 데이터로 저장하지 않는다. */
   focusEventRequestId: number;
+
+  /** clearFocusHighlight가 불린 횟수. 검색 원문 카드를 지우는 신호로만 쓴다. */
+  focusClearRequestId: number;
+
+  /** 도착을 마친 뒤에도 남는 고리 대상. 새 포커스·세션 전환·clearFocusHighlight에서만 지운다. */
+  highlightedEventId: number | null;
+  highlightedEventTarget: ChatFocusTarget | null;
+  highlightedEventSessionId: string | null;
+  highlightedEventRequestId: number | null;
 
   /** 세션 다중 선택 ID 집합 */
   selectedSessionIds: Set<string>;
-
-  /** Shift+클릭 범위 기준점 */
-  lastSelectedSessionId: string | null;
-
-  /** 인라인 편집 중인 세션 */
-  editingSessionId: string | null;
 
   /** 모바일 활성 탭 */
   activeTab: MobileTab;
@@ -201,6 +214,9 @@ export interface DashboardState {
 
   /** 대시보드 배경 설정. 정본 localStorage 키: soul-wallpaper */
   wallpaper: WallpaperSettings;
+
+  /** 서버에 올려 둔 내 배경 사진 주소. 없으면 null. 설정 동기화가 서버 응답으로 채운다. */
+  uploadedBackgroundUrl: string | null;
 
   /** 리퀴드 글래스 설정. 계정 preferences glass가 정본이다. */
   liquidGlass: LiquidGlassSettings;
@@ -269,6 +285,7 @@ export interface FolderBoardLayoutSnapshot {
 
 export interface DashboardActions {
   setPersistentReport: (sessionId: string, entries: PersistentReportEntry[], expected?: { current: PersistentReportEntry[] | undefined }) => void;
+  setPersistentReportMachineClosed: (sessionId: string, cards: PersistentReportMachineClosed[], expected?: { current: PersistentReportMachineClosed[] | undefined }) => void;
   setPersistentSessionDisplaySettings: (sessionId: string, settings: {
     show_generation_separator: boolean;
     show_jev_candidates: boolean;
@@ -290,6 +307,7 @@ export interface DashboardActions {
   // SSE 이벤트 배치 처리 (히스토리 리플레이 최적화: N개 이벤트를 트리에 적용 후 set() 1회)
   processEvents: (
     events: Array<{ event: SoulSSEEvent; eventId: number }>,
+    noticeText?: FlattenTreeText,
   ) => void;
 
   /**
@@ -306,6 +324,7 @@ export interface DashboardActions {
    */
   processHistoryEvents: (
     events: Array<{ event: SoulSSEEvent; eventId: number }>,
+    direction?: "older" | "newer" | "around",
   ) => { addedCount: number };
 
   // 낙관적 세션 추가 + 활성 세션 설정 (세션 생성 직후 즉시 목록 반영)
@@ -323,10 +342,7 @@ export interface DashboardActions {
   ) => void;
 
   // New Session 모달
-  openNewSessionModal: (
-    source?: "folder" | "feed",
-    defaults?: NewSessionDefaults | null,
-  ) => void;
+  openNewSessionModal: (defaults?: NewSessionDefaults | null) => void;
   closeNewSessionModal: () => void;
 
   // 상태 초기화
@@ -346,7 +362,8 @@ export interface DashboardActions {
   clearDraft: (key: string) => void;
 
   // 전송 중 메시지
-  setPendingChatSend: (sessionId: string, pending: PendingChatSend | null) => void;
+  setPendingChatSend: (sessionId: string, pending: PendingChatSend) => void;
+  removePendingChatSend: (sessionId: string, id: string) => void;
 
   // 전달 실패 목록 (카드 #1524)
   setDeliveryFailures: (sessionId: string, failures: Record<string, string>) => void;
@@ -362,24 +379,23 @@ export interface DashboardActions {
     sessionId?: string,
     target?: ChatFocusTarget,
   ) => void;
+  /** 도착한 포커스 요청을 지속 고리로 옮기고 요청을 끝낸다. */
+  settleFocusHighlight: (eventId?: number | null, target?: ChatFocusTarget) => void;
+  /** 진행 중 요청과 지속 고리를 함께 지운다. */
+  clearFocusHighlight: () => void;
   setHistoryCursor: (snapshot: HistoryCursorSnapshot | null) => void;
+  setChatAnchorMode: (mode: ChatAnchorMode | null) => void;
 
-  // 뷰 모드 (URL 동기화 전용)
-  setViewMode: (mode: DashboardViewMode) => void;
-  setFeedScrollOffset: (offset: number) => void;
+  // 폴더 워크스페이스
   openFolderWorkspace: (folderId: string, parentFolderId?: string | null) => void;
 
   // 카탈로그
   setCatalog: (catalog: CatalogState) => void;
   selectFolder: (folderId: string | null) => void;
-  clearSelectedFolder: () => void;
   moveSessionsToFolder: (sessionIds: string[], folderId: string | null) => void;
   renameSession: (sessionId: string, displayName: string | null) => void;
   addFolder: (folder: CatalogFolder) => void;
-  setBoardItemsForFolder: (folderId: string, boardItems: CatalogBoardItem[]) => void;
-  setBoardItemsForContainer: (container: BoardContainerRef, boardItems: CatalogBoardItem[]) => void;
   addBoardItem: (boardItem: CatalogBoardItem) => void;
-  updateBoardItemPosition: (boardItemId: string, x: number, y: number) => void;
   removeBoardItem: (boardItemId: string) => void;
   updateFolderName: (folderId: string, name: string) => void;
   updateFolderSettings: (
@@ -390,12 +406,6 @@ export interface DashboardActions {
   /** 폴더 부모/순서 낙관적 갱신 */
   reorderFolders: (items: CatalogFolderReorderItem[]) => void;
 
-  // 폴더 정렬 모드
-  setFolderSortMode: (mode: FolderSortMode) => void;
-
-  // 폴더 보드 레이아웃 (folder page id 키, 부분 병합 저장)
-  setFolderBoardLayout: (folderPageId: string, patch: Partial<FolderBoardLayoutSnapshot>) => void;
-
   // 모바일 탭 전환
   setActiveTab: (tab: MobileTab) => void;
 
@@ -405,6 +415,7 @@ export interface DashboardActions {
   // 배경 설정
   setWallpaper: (settings: WallpaperSettings) => void;
   setWallpaperMode: (mode: WallpaperMode) => void;
+  setUploadedBackgroundUrl: (url: string | null) => void;
   setWallpaperCustomImage: (file: File) => Promise<void>;
 
   // 리퀴드 글래스 설정
@@ -418,12 +429,5 @@ export interface DashboardActions {
   clearActiveSession: () => void;
 
   // 다중 선택
-  toggleSessionSelection: (
-    id: string,
-    ctrlKey: boolean,
-    shiftKey: boolean,
-    folderSessions?: SessionSummary[],
-  ) => void;
   clearSelection: () => void;
-  setEditingSession: (id: string | null) => void;
 }

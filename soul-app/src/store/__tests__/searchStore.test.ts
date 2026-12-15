@@ -1,9 +1,6 @@
 import * as SecureStore from 'expo-secure-store';
-import {
-  DEFAULT_SEARCH_FILTERS,
-  migrateSearchPersistedState,
-  useSearchStore,
-} from '../searchStore';
+import { DEFAULT_SEARCH_FILTERS } from '../../../../packages/search-contract/src/search_model';
+import { migrateSearchPersistedState, useSearchStore } from '../searchStore';
 
 beforeEach(() => {
   useSearchStore.getState().reset();
@@ -52,6 +49,16 @@ test('최근 검색과 최근 본 세션은 중복을 앞으로 옮기고 상한
   ]);
 });
 
+test('최근 검색어 하나를 지우면 그것만 사라지고 나머지 순서는 그대로다', () => {
+  useSearchStore.getState().rememberQuery('alpha');
+  useSearchStore.getState().rememberQuery('beta');
+  useSearchStore.getState().rememberQuery('gamma');
+
+  useSearchStore.getState().removeRecentQuery('beta');
+
+  expect(useSearchStore.getState().recentQueries).toEqual(['gamma', 'alpha']);
+});
+
 test('저장 스코프와 전체 필터를 한 정본에서 갱신·초기화한다', () => {
   useSearchStore.getState().setScope('messages');
   useSearchStore.getState().setFilters({
@@ -85,18 +92,18 @@ test('저장 스코프와 전체 필터를 한 정본에서 갱신·초기화한
   expect(useSearchStore.getState().filters).toEqual(DEFAULT_SEARCH_FILTERS);
 });
 
-test('옛 persisted 필터에서 tools와 비허용 값을 제거하고 남은 사람용 필터를 보존한다', () => {
+test('저장된 필터의 tools 범주는 다시 읽어도 남고 모르는 값과 중복은 버린다', () => {
   const migrated = migrateSearchPersistedState({
     scope: 'messages',
     filters: {
       ...DEFAULT_SEARCH_FILTERS,
-      eventCategories: ['tools', 'thinking', 'future-category'],
+      eventCategories: ['tools', 'thinking', 'future-category', 'tools'],
     },
   }) as {
     filters: { eventCategories: string[] };
   };
 
-  expect(migrated.filters.eventCategories).toEqual(['thinking']);
+  expect(migrated.filters.eventCategories).toEqual(['tools', 'thinking']);
 });
 
 test('옛 persisted 필터에 없던 포함 범위는 모두 꺼진 상태로 이관한다', () => {
@@ -125,7 +132,43 @@ test('옛 persisted 필터에 없던 포함 범위는 모두 꺼진 상태로 �
   });
 });
 
-test('옛 tools 전용 persisted 필터를 hydration하면 기본 메시지·응답으로 복구한다', async () => {
+test('대화가 열린 동안 앞쪽에 결과가 끼어들면 같은 세션을 가리킨 채 번호만 바뀐다', () => {
+  const match = (eventId: number) => ({
+    event_id: eventId,
+    event_type: 'user_message',
+    excerpt: `일치 ${eventId}`,
+    source: 'message' as const,
+  });
+  const row = (sessionId: string, eventIds: number[]) => ({
+    session_id: sessionId,
+    session: null,
+    matches: eventIds.map(match),
+  });
+  const rows = [
+    row('session-a', [1]),
+    row('session-b', [2]),
+    row('session-c', [3, 4]),
+  ];
+  useSearchStore.getState().startSearchExploration({
+    query: '검색어',
+    flowId: 'flow-1',
+    context: { rows, rowIndex: 2, matchIndex: 1 },
+  });
+
+  const nextRows = [row('session-x', [0]), ...rows];
+  useSearchStore.getState().reconcileSearchExploration(nextRows);
+
+  const context = useSearchStore.getState().searchExploration?.context;
+  expect(context?.rows).toBe(nextRows);
+  expect(context?.rowIndex).toBe(3);
+  expect(context?.matchIndex).toBe(1);
+  expect(context?.rows[context.rowIndex]?.session_id).toBe('session-c');
+
+  useSearchStore.getState().reconcileSearchExploration([row('session-y', [9])]);
+  expect(useSearchStore.getState().searchExploration?.context).toBe(context);
+});
+
+test('tools 전용 persisted 필터를 hydration해도 tools를 유지한다', async () => {
   jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(JSON.stringify({
     state: {
       scope: 'messages',
@@ -145,7 +188,7 @@ test('옛 tools 전용 persisted 필터를 hydration하면 기본 메시지·응
   expect(useSearchStore.getState()).toMatchObject({
     scope: 'messages',
     filters: {
-      eventCategories: ['messages', 'responses'],
+      eventCategories: ['tools'],
     },
     recentQueries: ['needle'],
   });

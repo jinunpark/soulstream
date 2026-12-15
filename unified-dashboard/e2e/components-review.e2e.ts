@@ -1,12 +1,12 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { installV3VisualQaRoutes } from "./v3-visual-fixtures";
 import { waitForStableLayout } from "./layout-stability";
 
-const output = path.resolve("../../../.local/artifacts/20261001-components-full-page");
-const argonOutput = path.resolve("../../../.local/artifacts/20261015-argon385");
-const withdrawalCaptureRoot = path.resolve("../../../.local/artifacts");
+const output = path.resolve("../.local/artifacts/20261001-components-full-page");
+const argonOutput = path.resolve("../.local/artifacts/20261015-argon385");
+const withdrawalCaptureRoot = path.resolve("../.local/artifacts");
 const withdrawalCaptureStamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
 const withdrawalCaptureStage = process.env.CARD_WITHDRAWAL_CAPTURE_STAGE ?? "capture";
 const withdrawalReasonText = "커멘트에서 여러 의견을 비교한 결과 B안으로 정리됐고, 같은 내용을 다시 확인할 필요가 없어 이 질문은 철회합니다.";
@@ -67,9 +67,9 @@ for (const width of [1440, 390]) {
     await page.goto("/");
     if (width < 760) {
       await page.getByTestId("v3-mobile-tab-projects").click();
-      await page.getByTestId("v3-mobile-project-list").getByRole("button", { name: "소울스트림", exact: true }).click();
+      await page.getByTestId("v3-mobile-project-list").getByRole("button", { name: "가상 프로젝트", exact: true }).click();
     } else {
-      await page.getByTestId("v3-all-projects").getByRole("button", { name: "소울스트림", exact: true }).click();
+      await page.getByTestId("v3-all-projects").getByRole("button", { name: "가상 프로젝트", exact: true }).click();
     }
     await expect(page.locator("[data-task-section=sessions] .v3-run-row").first()).toBeVisible();
     await capture(page, `folder-${width}`);
@@ -85,7 +85,7 @@ for (const width of [1440, 390]) {
       body: JSON.stringify({ authEnabled: true, devModeEnabled: false }) }));
     await page.route("**/api/auth/status", route => route.fulfill({ contentType: "application/json",
       body: JSON.stringify({ authenticated: true, user: { email: "qa@example.test", name: "QA", isAdmin: true } }) }));
-    const errors: string[] = [], writes: string[] = [], fixtureRequests: string[] = [], dashboardReads: string[] = [];
+    const errors: string[] = [], writes: string[] = [], fixtureRequests: string[] = [], dashboardReads: string[] = [], pasCardReads: string[] = [];
     // 검수 레이아웃과 표본이 마운트 때 여는 대시보드 골격 읽기. 이 밖의 운영 읽기는
     // 여전히 없어야 한다(카드 #1460).
     const bootReads = new Set(["/api/folders", "/api/sessions", "/api/sessions/stream", "/api/nodes/stream"]);
@@ -100,8 +100,19 @@ for (const width of [1440, 390]) {
       // 그 밖의 components- 경로와 대시보드 운영 경로는 읽지 않아야 한다(카드 #1460).
       const sampleSessionRead = /^\/api\/sessions\/components-review-[^/]+(\/|$)/.test(url.pathname);
       if (url.pathname.includes("components-") && !sampleSessionRead) fixtureRequests.push(url.pathname);
+      // 전화면 PAS 견본은 별도 /persistent 프레임에서 실제 카드 목록을 읽는다.
+      // 그 프레임의 두 목록 조회만 허용하고, 다른 카드 읽기는 계속 잡는다.
+      const params = url.searchParams;
+      const pasFrame = request.frame() !== page.mainFrame() && new URL(request.frame().url()).pathname === "/persistent";
+      const pasCardRead = pasFrame && url.pathname === "/api/cards" && params.get("view") === "summary" && (
+        (params.size === 2 && params.get("includeCompleted") === "false") ||
+        (params.size === 4 && params.get("status") === "done" && params.has("completedFrom") && params.get("limit") === "100")
+      );
+      if (pasCardRead) pasCardReads.push(params.get("status") ?? "active");
       if (!sampleSessionRead && (/^\/api\/(planner|sessions|folders|pages|cards|catalog)(\/|$)/.test(url.pathname)
-        || /^\/api\/nodes(\/stream)?$/.test(url.pathname))) dashboardReads.push(url.pathname);
+        || /^\/api\/nodes(\/stream)?$/.test(url.pathname)) && !pasCardRead) {
+        dashboardReads.push(url.pathname);
+      }
     });
     await page.goto("/components");
     const review = page.getByTestId("components-review");
@@ -122,7 +133,7 @@ for (const width of [1440, 390]) {
     await expect(review.locator('#components-heads .v3-detail-section-head > h3').filter({ hasText: "섹션 머리와 캡" })).toHaveText("섹션 머리와 캡");
     await page.reload();
     await expect(review).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator(".v3-navigation, .v3-session-panel, .v3-planner, .v3-global-toolbar")).toHaveCount(0);
+    await expect(page.locator(':is(.v3-navigation, .v3-session-panel, .v3-planner, .v3-global-toolbar):not([data-testid="settings-toolbar-review"] *)')).toHaveCount(0);
     // 카드 질문 장 표본의 PAS 판(main.persistent-session-main)과 구분한다.
     const viewport = await page.locator("main.v3-components-main").evaluate(el => {
       const r = el.getBoundingClientRect();
@@ -160,6 +171,25 @@ for (const width of [1440, 390]) {
         .map(node => `${node.tagName}.${node.className}`);
     });
     expect(overflowOutsideFixedCanvas).toEqual([]);
+    const reviewScroll = page.locator("main.v3-components-main");
+    const scrollBeforeBadges = await reviewScroll.evaluate(element => element.scrollTop);
+    const badgesSample = review.locator('[data-component="GuideParts 배지와 연결 칩"]');
+    const longBadge = badgesSample.locator('[data-slot="badge"][title^="include cobalt-reconcile"]');
+    await longBadge.scrollIntoViewIfNeeded();
+    await expect(longBadge).toBeVisible();
+    const bounds = await longBadge.evaluate(element => {
+      const badge = element.getBoundingClientRect();
+      const sample = element.closest('[data-component]')!.getBoundingClientRect();
+      return { badgeRight: badge.right, sampleRight: sample.right, badgeHeight: badge.height, lineHeight: parseFloat(getComputedStyle(element).lineHeight) };
+    });
+    expect(bounds.badgeRight).toBeLessThanOrEqual(bounds.sampleRight);
+    if (width === 390) expect(bounds.badgeHeight).toBeGreaterThan(bounds.lineHeight * 1.5);
+    const captures = path.resolve('../.local/artifacts/card1964-display');
+    mkdirSync(captures, { recursive: true });
+    writeFileSync(path.join(captures, `guide-badges-${width}-metrics.json`), JSON.stringify(bounds, null, 2));
+    await badgesSample.screenshot({ path: path.join(captures, `guide-badges-${width}-after.png`), animations: 'disabled' });
+    await page.screenshot({ path: path.join(captures, `guide-badges-${width}-page-after.png`), animations: 'disabled' });
+    await reviewScroll.evaluate((element, top) => { element.scrollTop = top; }, scrollBeforeBadges);
     if (width >= 760) expect(viewport.scrollWidth).toBe(viewport.clientWidth);
     await capture(page, `components-${width}-rows`);
     await sessionSample.locator(".v3-run-open").focus();
@@ -246,7 +276,8 @@ for (const width of [1440, 390]) {
     await page.keyboard.press("Escape");
     expect(errors).toEqual([]); expect(writes).toEqual([]); expect(fixtureRequests).toEqual([]);
     expect(dashboardReads.filter(path => !bootReads.has(path))).toEqual([]);
-    writeFileSync(path.join(output, `${phase}-${width}-metrics.json`), JSON.stringify({ viewport, initial, multiline, writes, fixtureRequests, dashboardReads }, null, 2));
+    expect(pasCardReads).toEqual(expect.arrayContaining(["active", "done"]));
+    writeFileSync(path.join(output, `${phase}-${width}-metrics.json`), JSON.stringify({ viewport, initial, multiline, writes, fixtureRequests, dashboardReads, pasCardReads }, null, 2));
     await review.getByRole("button", { name: "대시보드로 돌아가기", exact: true }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(review).toHaveCount(0);
@@ -268,7 +299,9 @@ for (const width of [1440, 390]) {
     // 자기 작업대(v3-card-workspace) 안에서 찾는다.
     const detail = page.getByTestId("v3-card-workspace").getByTestId("card-detail");
     await expect(detail).toBeVisible();
-    await detail.getByRole("tab", { name: "커멘트" }).click();
+    await expect(detail.getByRole("tablist")).toHaveCount(0);
+    await expect(detail.locator(".v3-card-panel-scroll [data-chronicle-items]")).toBeAttached();
+    await expect(detail.locator(".v3-card-panel-scroll [data-chronicle-timeline]")).toBeAttached();
     const timeline = detail.locator(".v3-card-timeline");
     const openQuestion = timeline.locator('[data-card-entry="질문"]').filter({ hasText: "내용을 확인했나요?" });
     const withdrawnQuestion = timeline.locator('[data-card-entry="질문"]').filter({ hasText: "어느 안으로 할까요?" });
@@ -276,11 +309,12 @@ for (const width of [1440, 390]) {
     const commentTarget = timeline.locator(".v3-card-comment-target");
     await expect(openQuestion).toBeVisible();
     await expect(withdrawnQuestion).toBeVisible();
-    // 카드 상세의 질문 장은 새 질문 부품으로 그린다. 철회된 질문도 선택지를 보여 주되
-    // 잠그므로, 열린 질문에만 고를 수 있는 단추가 있어야 한다(카드 #1197).
-    await expect(openQuestion.locator(".v3-card-question-choices button")).toHaveCount(1);
+    // 작업 이력의 열린 질문은 읽기 전용이며 답변은 아래 결재 막대에서 고른다.
+    await expect(openQuestion.getByRole("list", { name: "선택지" })).toContainText("확인했습니다");
+    await expect(detail.locator(".v3-card-decide-bar").getByRole("button", { name: "확인했습니다", exact: true })).toBeEnabled();
     await expect(withdrawnQuestion.locator(".v3-card-bubble-kind")).toContainText("철회됨");
     await expect(withdrawalReason).toHaveText(withdrawalReasonText);
+    await expect(withdrawnQuestion.locator(".v3-card-question-choices button")).toHaveCount(2);
     await expect(withdrawnQuestion.locator(".v3-card-question-choices button:not([disabled])")).toHaveCount(0);
     await expect(commentTarget).toHaveCount(1);
     await openQuestion.scrollIntoViewIfNeeded();
@@ -323,7 +357,7 @@ for (const width of [1440, 390]) {
   });
 }
 
-const w13CaptureRoot = path.resolve("../../../.local/artifacts");
+const w13CaptureRoot = path.resolve("../.local/artifacts");
 const w13Now = new Date().toISOString();
 const w13Stamp = `${w13Now.slice(0, 10).replaceAll("-", "")}-${w13Now.slice(11, 16).replace(":", "")}`;
 
@@ -480,18 +514,20 @@ for (const width of [1440, 390]) {
     await agentHeader.click({ position: { x: 4, y: agentHeaderBox.height / 2 } });
     await expect(agentHeader).toHaveAttribute("aria-expanded", "true");
     await expect(collapsedAgent.locator('[data-slot="chat-body"]')).toHaveCount(1);
-    await collapsedAgent.screenshot({ path: path.join(w13CaptureRoot, `${w13Stamp}-w13-agent-expanded-${width}.png`), animations: "disabled" });
+    await page.screenshot({ path: path.join(w13CaptureRoot, `${w13Stamp}-w13-agent-expanded-${width}.png`), animations: "disabled" });
 
     // 표본 첨부(사람 메시지)는 서버 없이 같은 출처의 번들 raster 그림으로 로드된다.
     await defaultChat.getByText("첨부 이미지를 확인해주세요.").scrollIntoViewIfNeeded();
-    const reviewAttachmentImages = defaultChat.locator('img[src*="review-assets"][src*=".png"]');
+    const reviewAttachmentImages = defaultChat.locator('img[src*="pas-settings-1"][src*=".png"]');
     await expect(reviewAttachmentImages.first()).toBeVisible();
     await expect.poll(async () => reviewAttachmentImages.first().evaluate(
       image => (image as HTMLImageElement).naturalWidth,
     )).toBeGreaterThan(0);
     await expect.poll(async () => reviewAttachmentImages.count()).toBeGreaterThan(0);
     for (const source of await reviewAttachmentImages.evaluateAll(images => images.map(image => (image as HTMLImageElement).getAttribute("src") ?? ""))) {
-      expect(source).toMatch(/review-assets\/[^/]+\.png/);
+      const imageUrl = new URL(source, page.url());
+      expect(imageUrl.origin).toBe(new URL(page.url()).origin);
+      expect(imageUrl.pathname).toMatch(/^(?:\/assets\/pas-settings-1-[\w-]+|\/client\/v3\/review-assets\/pas-settings-1)\.png$/);
       expect(source).not.toContain("/api/attachments");
     }
     await expect(defaultChat).not.toContainText("첨부를 찾을 수 없거나");
@@ -508,15 +544,67 @@ for (const width of [1440, 390]) {
   });
 }
 
+for (const width of [1280, 1440, 390]) {
+  test(`OIDC provider actions remain visible with a long issuer at ${width}`, async ({ page }) => {
+    await prepare(page, width);
+    await page.goto("/components");
+    const sample = page.locator('[data-component="LoginSettingsTab"]');
+    if (width === 390) await sample.evaluate(element => { element.style.maxWidth = "306px"; });
+    await sample.scrollIntoViewIfNeeded();
+    const issuer = sample.locator('[title^="https://login.microsoftonline.com/"]:visible').first();
+    await expect(issuer).toBeVisible();
+    const table = sample.locator("table");
+    const bounds = await table.evaluate(element => ({ left: element.getBoundingClientRect().left, right: element.getBoundingClientRect().right }));
+    const container = sample.locator('[data-slot="table-container"]');
+    expect(await container.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+    if (width === 390) {
+      await expect(table.getByText("Example SSO")).toBeVisible();
+      await expect(table.getByText("Entra Company")).toBeVisible();
+      for (const name of ["Example SSO", "Entra Company"]) {
+        expect(await table.getByText(name).evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      }
+      expect((await issuer.boundingBox())!.width).toBeGreaterThan(80);
+    }
+    for (const button of await sample.locator("td button").all()) {
+      const box = await button.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(bounds.left);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(bounds.right);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+    }
+    expect(await issuer.getAttribute("title")).toContain("/v2.0");
+    await capture(page, `oidc-provider-${width}`);
+    await sample.locator("td button").first().click();
+    await expect(page.getByRole("dialog").locator('input[type="url"]')).toHaveValue(/login\.microsoftonline\.com/);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+}
+
+for (const width of [390, 1280]) {
+  test(`account email verification error at ${width}`, async ({ page }) => {
+    await prepare(page, width);
+    await page.goto("/components");
+    const sample = page.locator('[data-component="LoginSettingsTab"]');
+    await sample.scrollIntoViewIfNeeded();
+    await sample.locator('input[type="email"]').fill("unverified@example.com");
+    await sample.locator('form').first().locator('button[type="submit"]').click();
+    const error = sample.getByRole("alert");
+    await expect(error).toContainText("연결된 로그인에서 인증한 이메일을 사용하세요.");
+    await expect(error).toBeVisible();
+    await capture(page, `account-email-unverified-${width}`);
+  });
+}
+
 test("components inherits the login boundary before authenticated entry", async ({ page }) => {
   await prepare(page, 390);
   await page.route("**/api/auth/config", route => route.fulfill({ contentType: "application/json",
-    body: JSON.stringify({ authEnabled: true, devModeEnabled: false }) }));
+    body: JSON.stringify({ authEnabled: true, devModeEnabled: false, oidcProviders: [{ id: "example", name: "Example" }] }) }));
   let authenticated = false;
   await page.route("**/api/auth/status", route => route.fulfill({ contentType: "application/json",
     body: JSON.stringify({ authenticated, user: authenticated ? { email: "qa@example.test", name: "QA" } : null }) }));
   await page.goto("/components");
-  await expect(page.getByRole("button", { name: /Google/ })).toBeVisible();
+  await expect(page.getByTestId("oidc-login-button")).toContainText("Example");
   await expect(page.getByTestId("components-review")).toHaveCount(0);
   await capture(page, "login-390");
   authenticated = true;

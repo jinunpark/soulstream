@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { retainEqualSet, retainEqualValue } from "@seosoyoung/soul-ui";
+import { folderErrorText } from "./folder-messages";
+import { useTranslation } from "react-i18next";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { consumeBootstrapSection, peekBootstrapSection, retainEqualValue } from "@seosoyoung/soul-ui";
 import type { PageDto } from "../../../packages/page-model/src/types";
 import type { PageApiClient } from "@seosoyoung/soul-ui/page";
 
@@ -12,15 +14,14 @@ import {
 } from "./planner-query-state";
 import type { FolderStarChange } from "./folder-star-store";
 import {
-  loadDailyPlanner,
+  loadTodayPlanner,
   loadFolderSubfolderPage,
   loadStarredFolders,
   loadFolderPlanner,
   starredFolderPage,
-  type DailyPlannerData,
+  type TodayPlannerData,
   type PlannerDataDependencies,
   type PlannerPage,
-  type PlannerFolder,
   type FolderPlannerData,
   type StarredPlannerFolder,
 } from "./planner-data";
@@ -34,31 +35,29 @@ import {
   isStarredFolderRequestCurrent,
   isStarredFolderSnapshotCurrent,
 } from "./starred-folder-order";
-import {
-  movePlannerSession,
-  removePlannerSessions,
-  replacePlannerFolder,
-} from "./planner-mutation-projection";
-import { usePlannerProjectMoveProjection } from "./use-planner-project-move-projection";
 import { useStarredFolderReorder } from "./use-starred-folder-reorder";
 import { useV3PageInvalidationKey } from "./v3-live-invalidation-plane";
 
+const RECENT_FOLDER_LIMIT = 10;
+
+function bootSeededDependencies(dependencies: PlannerDataDependencies): PlannerDataDependencies {
+  const starred = peekBootstrapSection("starredFolders") as { items?: unknown } | null;
+  return Array.isArray(starred?.items) ? { ...dependencies, fetchPlanner: async () => starred } : dependencies;
+}
 
 export function usePlannerCollections({
+  enabled = true,
   api,
   dependencies,
-  selectedDate,
-  today,
   selectedProject,
   selectedFolderId,
   folderStarChanges,
   refreshKeys,
   notify,
 }: {
+  enabled?: boolean;
   api: PageApiClient;
   dependencies: PlannerDataDependencies;
-  selectedDate: string;
-  today: string;
   selectedProject: PageDto | null;
   selectedFolderId: string | null;
   folderStarChanges: readonly FolderStarChange[];
@@ -69,14 +68,14 @@ export function usePlannerCollections({
   };
   notify(message: string): void;
 }) {
-  const [daily, setDaily] = useState<PlannerLoadState<DailyPlannerData>>({ status: "loading", data: null, message: null });
-  const [todayFolderIds, setTodayFolderIds] = useState<ReadonlySet<string>>(() => new Set());
+  const { t } = useTranslation();
+  const [todayData, setTodayData] = useState<PlannerLoadState<TodayPlannerData>>({ status: "loading", data: null, message: null });
   const [project, setProject] = useState<PlannerLoadState<FolderPlannerData>>({ status: "loading", data: null, message: null });
   const [starredFolderIndex, setStarredFolderIndex] = useState<PlannerLoadState<PlannerPage<StarredPlannerFolder>>>({ status: "loading", data: null, message: null });
   const [starredLoadedRefreshKey, setStarredLoadedRefreshKey] = useState<number | null>(null);
   const [starredFoldersLoadingMore, setStarredFoldersLoadingMore] = useState(false);
   const [subfoldersLoadingMore, setSubfoldersLoadingMore] = useState(false);
-  const [mutationRefresh, setMutationRefresh] = useState({ daily: 0, project: 0 });
+  const [mutationRefresh, setMutationRefresh] = useState({ project: 0 });
   const pendingReads = useRef(new Set<Promise<unknown>>());
   const trackRead = useCallback(<T,>(read: Promise<T>): Promise<T> => {
     pendingReads.current.add(read);
@@ -86,29 +85,24 @@ export function usePlannerCollections({
   const waitForReads = useCallback(async () => {
     await Promise.all([...pendingReads.current]);
   }, []);
-  const dailyRef = useRef(daily);
+  const recentFoldersRef = useRef(new Map<string, FolderPlannerData>());
   const projectRef = useRef(project);
   const starredFolderIndexRef = useRef(starredFolderIndex);
   const starredRefreshKeyRef = useRef(refreshKeys.starred);
   const starredLoadedRefreshKeyRef = useRef<number | null>(null);
   const starredOrderRevisionRef = useRef(0);
-  const stableProjectsRef = useRef<PageDto[]>([]);
   const stableStarredFoldersRef = useRef<StarredPlannerFolder[]>([]);
-  dailyRef.current = daily;
   projectRef.current = project;
   starredFolderIndexRef.current = starredFolderIndex;
   starredRefreshKeyRef.current = refreshKeys.starred;
 
-  const dailyPageRefreshKey = useV3PageInvalidationKey([
-    daily.data?.daily.page.id,
-    ...(daily.data?.folders.map((task) => task.page.id) ?? []),
-  ]);
   const projectPageRefreshKey = useV3PageInvalidationKey([
     selectedProject?.id,
     project.data?.project.id,
   ]);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     const refreshKey = refreshKeys.starred;
     const orderRevision = starredOrderRevisionRef.current;
@@ -120,12 +114,12 @@ export function usePlannerCollections({
       currentOrderRevision: starredOrderRevisionRef.current,
     });
     starredLoadedRefreshKeyRef.current = null;
-    setStarredLoadedRefreshKey(null);
+    if (!starredFolderIndexRef.current.data) setStarredLoadedRefreshKey(null);
     const previous = starredFolderIndexRef.current.data;
     setStarredFolderIndex(beginPlannerLoad);
     void trackRead(loadConfirmedResult({
       previous,
-      load: () => loadStarredFolders(dependencies, {}),
+      load: () => loadStarredFolders(bootSeededDependencies(dependencies), {}),
       clearsVisibleContent: (current, next) => current.items.length > 0 && next.items.length === 0,
     })).then((data) => {
       if (active && isStarredFolderRequestCurrent({
@@ -134,6 +128,7 @@ export function usePlannerCollections({
         expectedOrderRevision: orderRevision,
         currentOrderRevision: starredOrderRevisionRef.current,
       })) {
+        consumeBootstrapSection("starredFolders");
         starredLoadedRefreshKeyRef.current = refreshKey;
         setStarredLoadedRefreshKey(refreshKey);
         setStarredFolderIndex((current) => isStarredFolderRequestCurrent({
@@ -166,92 +161,63 @@ export function usePlannerCollections({
         }
         starredLoadedRefreshKeyRef.current = null;
         setStarredLoadedRefreshKey(null);
-        const message = errorText(error);
+        const message = folderErrorText(t, error);
         setStarredFolderIndex((current) => {
           const failed = failPlannerLoad(current, message);
           return failed.data
             ? { ...failed, data: { ...failed.data, nextCursor: null } }
             : failed;
         });
-        notify(`별표 폴더 조회 실패 · ${message}`);
+        notify(t("folders.errors.starredList", { detail: message }));
       }
     });
     return () => { active = false; };
-  }, [dependencies, notify, refreshKeys.starred]);
+  }, [enabled, t, dependencies, notify, refreshKeys.starred]);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
-    const previous = dailyRef.current.data;
-    setDaily(beginPlannerLoad);
-    void trackRead(loadConfirmedResult({
-      previous,
-      load: () => loadDailyPlanner(api, selectedDate, dependencies),
-      clearsVisibleContent: (current, next) => current.folders.length > 0 && next.folders.length === 0,
-    })).then((data) => {
-      if (active) {
-        setDaily((current) => completePlannerLoad(current, data));
-        if (selectedDate === today) {
-          setTodayFolderIds((current) => retainEqualSet(current, new Set(data.folders.map((task) => task.page.id))));
-        }
-      }
+    setTodayData(beginPlannerLoad);
+    void trackRead(loadTodayPlanner(dependencies)).then((data) => {
+      if (active) setTodayData((current) => completePlannerLoad(current, data));
     }).catch((error: unknown) => {
-      if (active) setDaily((current) => failPlannerLoad(current, errorText(error)));
+      if (active) setTodayData((current) => failPlannerLoad(current, folderErrorText(t, error)));
     });
     return () => { active = false; };
-  }, [api, dailyPageRefreshKey, dependencies, mutationRefresh.daily, refreshKeys.daily, selectedDate, today]);
+  }, [enabled, t, dependencies, refreshKeys.daily, trackRead]);
 
-  useEffect(() => {
-    if (selectedDate === today) return;
-    let active = true;
-    void loadDailyPlanner(api, today, dependencies).then((data) => {
-      if (active) {
-        setTodayFolderIds((current) => retainEqualSet(current, new Set(data.folders.map((task) => task.page.id))));
-      }
-    }).catch(() => {
-      // The selected planner remains usable; its own error surface handles load failures.
-    });
-    return () => { active = false; };
-  }, [api, dailyPageRefreshKey, dependencies, mutationRefresh.daily, refreshKeys.daily, selectedDate, today]);
-
-  const setFolderTodayPresence = useCallback((folderId: string, present: boolean) => {
-    setTodayFolderIds((current) => {
-      const next = new Set(current);
-      if (present) next.add(folderId);
-      else next.delete(folderId);
-      return retainEqualSet(current, next);
-    });
-  }, []);
-
-  const addFolderToToday = useCallback((task: PlannerFolder) => {
-    setFolderTodayPresence(task.page.id, true);
-    if (selectedDate !== today) return;
-    setDaily((current) => {
-      if (!current.data || current.data.folders.some((candidate) => candidate.page.id === task.page.id)) return current;
-      return retainEqualValue(current, {
-        ...current,
-        data: { ...current.data, folders: [...current.data.folders, task] },
-      });
-    });
-  }, [selectedDate, setFolderTodayPresence, today]);
-
-  const projects = useMemo(() => {
-    const next = mergePages(daily.data?.projects ?? [], selectedProject ? [selectedProject] : []);
-    stableProjectsRef.current = retainEqualValue(stableProjectsRef.current, next);
-    return stableProjectsRef.current;
-  }, [daily.data?.projects, selectedProject]);
+  const projects = useMemo(() => selectedProject ? [selectedProject] : [], [selectedProject]);
   const starredFolders = useMemo(() => {
     const next = applyStarredPlannerFolderChanges(starredFolderIndex.data?.items ?? [], folderStarChanges);
     stableStarredFoldersRef.current = retainEqualValue(stableStarredFoldersRef.current, next);
     return stableStarredFoldersRef.current;
   }, [starredFolderIndex.data?.items, folderStarChanges]);
 
+  useLayoutEffect(() => {
+    const recent = selectedFolderId ? recentFoldersRef.current.get(selectedFolderId) : undefined;
+    if (recent && projectRef.current.data?.folder.id !== selectedFolderId) {
+      setProject({ status: "ready", data: recent, message: null });
+    }
+  }, [selectedFolderId]);
+
   useEffect(() => {
+    if (!enabled) return;
+    const data = project.data;
+    if (!data) return;
+    const recentFolders = recentFoldersRef.current;
+    recentFolders.delete(data.folder.id);
+    recentFolders.set(data.folder.id, data);
+    if (recentFolders.size > RECENT_FOLDER_LIMIT) recentFolders.delete(recentFolders.keys().next().value!);
+  }, [enabled, project.data]);
+
+  useEffect(() => {
+    if (!enabled) return;
     if (!selectedProject || !selectedFolderId) return;
     let active = true;
     setSubfoldersLoadingMore(false);
     const previous = projectRef.current.data?.project.id === selectedProject.id
       ? projectRef.current.data
-      : null;
+      : recentFoldersRef.current.get(selectedFolderId) ?? null;
     setProject((current) => current.data?.project.id === selectedProject.id
       ? beginPlannerLoad(current)
       : { status: "loading", data: null, message: null });
@@ -262,35 +228,11 @@ export function usePlannerCollections({
     })).then((data) => {
       if (active) setProject((current) => completePlannerLoad(current, data));
     }).catch((error: unknown) => {
-      if (active) setProject((current) => failPlannerLoad(current, errorText(error)));
+      if (active) setProject((current) => failPlannerLoad(current, folderErrorText(t, error)));
     });
     return () => { active = false; };
-  }, [api, dependencies, mutationRefresh.project, projectPageRefreshKey, refreshKeys.project, selectedFolderId, selectedProject]);
+  }, [enabled, t, api, dependencies, mutationRefresh.project, projectPageRefreshKey, refreshKeys.project, selectedFolderId, selectedProject]);
 
-  const updateLoadedFolders = useCallback((update: (tasks: PlannerFolder[]) => PlannerFolder[]) => {
-    setDaily((current) => {
-      if (!current.data) return current;
-      const folders = update(current.data.folders);
-      return folders === current.data.folders
-        ? current
-        : retainEqualValue(current, { ...current, data: { ...current.data, folders } });
-    });
-  }, []);
-
-  const patchFolder = useCallback((folderId: string, update: (task: PlannerFolder) => PlannerFolder) => {
-    updateLoadedFolders((tasks) => replacePlannerFolder(tasks, folderId, update));
-  }, [updateLoadedFolders]);
-
-  const removeSessions = useCallback((sessionIds: readonly string[]) => {
-    const removedIds = new Set(sessionIds);
-    updateLoadedFolders((tasks) => removePlannerSessions(tasks, removedIds));
-  }, [updateLoadedFolders]);
-
-  const moveSession = useCallback((sessionId: string, targetFolderId: string) => {
-    updateLoadedFolders((tasks) => movePlannerSession(tasks, sessionId, targetFolderId));
-  }, [updateLoadedFolders]);
-
-  const moveFolderParent = usePlannerProjectMoveProjection(setDaily);
   const { starredFoldersReordering, reorderStarredFolders } = useStarredFolderReorder({
     dependencies,
     notify,
@@ -303,18 +245,10 @@ export function usePlannerCollections({
     setStarredFolderIndex,
   });
 
-  const refreshDaily = useCallback(() => {
-    setMutationRefresh((current) => ({ ...current, daily: current.daily + 1 }));
-  }, []);
-
   const refreshFolder = useCallback((folderId: string) => {
-    const inDaily = dailyRef.current.data?.folders.some((task) => task.page.id === folderId) ?? false;
-    const inProject = selectedProject?.id === folderId;
-    if (!inDaily && !inProject) return;
-    setMutationRefresh((current) => ({
-      daily: inDaily ? current.daily + 1 : current.daily,
-      project: inProject ? current.project + 1 : current.project,
-    }));
+    if (selectedProject?.id === folderId) {
+      setMutationRefresh((current) => ({ ...current, project: current.project + 1 }));
+    }
   }, [selectedProject?.id]);
 
   const loadMoreStarredFolders = useCallback(async () => {
@@ -355,11 +289,11 @@ export function usePlannerCollections({
         });
       });
     } catch (error) {
-      notify(`별표 폴더 더 보기 실패 · ${errorText(error)}`);
+      notify(t("folders.errors.moreStarred", { detail: folderErrorText(t, error) }));
     } finally {
       setStarredFoldersLoadingMore(false);
     }
-  }, [dependencies, notify, starredFolderIndex.data, starredFoldersLoadingMore]);
+  }, [t, dependencies, notify, starredFolderIndex.data, starredFoldersLoadingMore]);
 
   const loadMoreSubfolders = useCallback(async () => {
     const data = project.data;
@@ -375,45 +309,28 @@ export function usePlannerCollections({
         })
         : current);
     } catch (error) {
-      notify(`하위 폴더 더 보기 실패 · ${errorText(error)}`);
+      notify(t("folders.errors.moreSubfolders", { detail: folderErrorText(t, error) }));
     } finally {
       setSubfoldersLoadingMore(false);
     }
-  }, [dependencies, notify, project.data, selectedFolderId, subfoldersLoadingMore]);
+  }, [t, dependencies, notify, project.data, selectedFolderId, subfoldersLoadingMore]);
 
   return {
     waitForReads,
-    daily,
-    todayFolderIds,
-    setFolderTodayPresence,
-    addFolderToToday,
+    todayData,
     project,
     projects,
     selectedProject,
     starredFolders,
-    starredFoldersHasMore: Boolean(starredFolderIndex.data?.nextCursor)
-      && isStarredFolderRefreshCurrent(starredLoadedRefreshKey, refreshKeys.starred),
-    starredFoldersLoading: (starredFolderIndex.status === "loading" && !starredFolderIndex.data)
-      || !isStarredFolderRefreshCurrent(starredLoadedRefreshKey, refreshKeys.starred),
+    starredFoldersHasMore: Boolean(starredFolderIndex.data?.nextCursor),
+    starredFoldersLoading: !starredFolderIndex.data && (starredFolderIndex.status === "loading"
+      || !isStarredFolderRefreshCurrent(starredLoadedRefreshKey, refreshKeys.starred)),
     starredFoldersLoadingMore,
     starredFoldersReordering,
     subfoldersLoadingMore,
     loadMoreStarredFolders,
     reorderStarredFolders,
     loadMoreSubfolders,
-    patchFolder,
-    removeSessions,
-    moveSession,
-    moveFolderParent,
-    refreshDaily,
     refreshFolder,
   };
-}
-
-function mergePages(first: readonly PageDto[], second: readonly PageDto[]): PageDto[] {
-  return [...new Map([...first, ...second].map((page) => [page.id, page])).values()];
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : String(error);
 }

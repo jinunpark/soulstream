@@ -7,12 +7,13 @@
 
 import type { SessionBindingWarning } from "@soulstream/page-model";
 import type { SessionStatus } from "@soulstream/wire-schema";
-import type { PersistentReportEntry } from "@soulstream/wire-schema/persistent-report";
+import type { PersistentReportEntry, PersistentReportMachineClosed } from "@soulstream/wire-schema/persistent-report";
 import type { ReviewState } from "@soulstream/wire-schema/session-review";
 
 import type { EventRecord } from "./api-types";
 import type {
   LastChatMessage,
+  LastActivity,
   PendingAttention,
   SessionNotice,
 } from "@soulstream/wire-schema/session-feed-contract";
@@ -66,6 +67,7 @@ export interface UserProfile {
 /** 세션 요약 정보 (목록 조회용) */
 export interface SessionSummary extends AgentProfile, UserProfile {
   persistentReport?: PersistentReportEntry[];
+  persistentReportMachineClosed?: PersistentReportMachineClosed[];
   /** 세션의 유일한 키. JSONL 파일명. */
   agentSessionId: string;
   status: SessionStatus;
@@ -73,6 +75,8 @@ export interface SessionSummary extends AgentProfile, UserProfile {
   reviewState?: ReviewState;
   /** Durable read projection of page/legacy binding work that still needs attention. */
   bindingWarnings?: SessionBindingWarning[];
+  /** 오래된 도구 기록이 보관 저장소로 옮겨진 세션. 없으면 false로 본다. */
+  historyArchived?: boolean;
   eventCount: number;
   lastEventType?: string;
   createdAt?: string;
@@ -92,6 +96,7 @@ export interface SessionSummary extends AgentProfile, UserProfile {
   clientId?: string;
   /** 마지막 readable-event의 메시지 정보 */
   lastMessage?: LastMessage;
+  lastActivity?: LastActivity | null;
   /** Durable compact projection used while detail chat is not mounted. */
   pendingAttentions?: readonly PendingAttention[];
   attentionRevision?: number;
@@ -102,6 +107,8 @@ export interface SessionSummary extends AgentProfile, UserProfile {
   /** 카탈로그 폴더 배정. 세션 목록 응답에서 catalog.sessions를 보강할 때 사용한다. */
   folderId?: string | null;
   cardId?: string | null;
+  /** 연결 카드 이름. 검색과 session_id 조회 응답에만 실린다. */
+  cardTitle?: string | null;
   /** 카탈로그에서 설정한 세션 표시 이름 */
   displayName?: string | null;
   /** 세션 메타데이터 (커밋, 브랜치, 카드 등 산출물 기록) */

@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import pino from "pino";
+import { CHAT_UI_NODE_KINDS, LIVE_BINDING_KEYS } from "@soulstream/chat-ui";
 import { AgentRegistry } from "../../src/agent_registry.js";
 import { EventAcknowledgementTimeoutError } from "../../src/upstream/event_outbox_pump.js";
 import { buildMcpServer } from "../../src/mcp/server.js";
@@ -49,7 +50,6 @@ async function createClient(runtime: McpRuntime): Promise<Client> {
 function activeTask(): Record<string, unknown> {
   return {
     executionRegistration: { registrationId: "registration-1", executionCommandId: "command-1" },
-    orchestrationPurpose: false,
   };
 }
 
@@ -82,6 +82,20 @@ describe("publish_chat_ui", () => {
     expect(tool?.description).toEqual(expect.any(String));
     expect(description.length).toBeLessThanOrEqual(2000);
     expect(description).toContain("title은 맨 위에 제목으로 표시되니");
+    expect(description).not.toContain("조작이 나은 경우에만");
+    expect(description).toContain("live");
+  });
+
+  it("documents every node kind and live source the validator accepts in the document argument", async () => {
+    const client = await createClient(makeRuntime());
+    const { tools } = await client.listTools();
+    const schema = tools.find(({ name }) => name === "publish_chat_ui")?.inputSchema;
+    const description = String((schema?.properties?.document as { description?: unknown } | undefined)?.description ?? "");
+    const sources = new Set([...Object.keys(LIVE_BINDING_KEYS.list), ...Object.keys(LIVE_BINDING_KEYS.stats)]);
+
+    expect(CHAT_UI_NODE_KINDS.filter(kind => !description.includes(`${kind}{`))).toEqual([]);
+    expect([...sources].sort()).toEqual(["card", "card_list", "node", "session"]);
+    expect([...sources].filter(source => !description.includes(`source:"${source}"`))).toEqual([]);
   });
 
   it("requires an authenticated caller and an active execution registration", async () => {
@@ -95,7 +109,7 @@ describe("publish_chat_ui", () => {
 
     const missingRegistrationClient = await createClient(makeRuntime({
       publisher,
-      task: { orchestrationPurpose: false },
+      task: {},
     }));
     const missingRegistration = await callTool(missingRegistrationClient, args, "session-1");
     expect(missingRegistration.isError).toBe(true);
@@ -269,5 +283,28 @@ describe("publish_chat_ui", () => {
       code: "PUBLISH_FAILED",
       reason: expect.any(String),
     });
+  });
+});
+
+describe('publish_chat_ui 그림 첨부', () => {
+  it('다른 세션이나 없는 첨부는 거부하고 현재 실행의 첨부만 발행한다', async () => {
+    const publisher = vi.fn<NonNullable<McpRuntime["chatUiPublisher"]>["publish"]>(async () => ({ eventId: 41 }));
+    const runtime = makeRuntime({ publisher, task: activeTaskWithCommand('command-1') });
+    const validateSessionOutput = vi.fn(async ({ attachment_ids }: { attachment_ids: string[] }) => {
+      if (attachment_ids[0] !== 'valid') throw Error('첨부를 찾을 수 없습니다');
+      return { attachment_ids };
+    });
+    Object.assign(runtime, { producedAttachments: { validateSessionOutput } });
+    const client = await createClient(runtime);
+    for (const attachment_id of ['missing', 'other-session']) {
+      const result = await callTool(client, { publication_key: attachment_id, document: { schema_version: 1, body: [{ id: 'picture', kind: 'image', attachment_id, alt: '그림' }] } }, 'session-1');
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).toContain('body[0]');
+    }
+    expect(publisher).not.toHaveBeenCalled();
+    const result = await callTool(client, { publication_key: 'valid', document: { schema_version: 1, body: [{ id: 'picture', kind: 'image', attachment_id: 'valid', alt: '그림' }] } }, 'session-1');
+    expect(result.isError).not.toBe(true);
+    expect(publisher.mock.calls[0]?.[1]).toMatchObject({ attachment_ids: ['valid'] });
+    expect(validateSessionOutput).toHaveBeenCalledWith({ attachment_ids: ['valid'] }, expect.objectContaining({ sessionId: 'session-1', outputCommandId: 'command-1' }), expect.anything());
   });
 });

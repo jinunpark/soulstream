@@ -1,0 +1,188 @@
+:root {
+  --ar-tick: 6px;
+  --ar-node: 3px;
+  --ar-key: 5px;
+  --ar-planet: 10px;
+  --ar-star: 14px;
+  --ar-lock: 140ms;
+  --ar-interval: 5000ms;
+  --ar-flash: 100ms;
+}
+
+.constellation-index,
+html[data-design="index"] {
+  --cst-font-min: 13px;
+  --cst-body: 400 14px/21px var(--cst-sans);
+  --cst-meta: 500 13px/18px var(--cst-sans);
+  --cst-badge: 600 13px/18px var(--cst-sans);
+  --cst-index-complete: #368fe8;
+  --cst-index-review: #ecbade;
+  --cst-index-block: #ff938e;
+  --cst-index-question: #ffce80;
+  --cst-index-accent-soft: rgb(79 214 156 / 10%);
+  --cst-index-mask: #000;
+  --cst-index-tool-w: 450px;
+  --cst-index-tool-h: 42px;
+  --cst-index-corner-w: 208px;
+  --cst-index-cap: 32px;
+  --cst-index-glyph: 18px;
+  --cst-index-chat-size: 15px;
+  --cst-index-dot: 6px;
+  --cst-index-level: 2px;
+  --radius-pill: 0px;
+  --radius-root: 0px;
+  --radius-floor: 0px;
+  --radius-mark: 0px;
+}
+
+.constellation-review,
+.constellation-index,
+html[data-design="index"] {
+  color-scheme: dark;
+  --cst-bg: #020308;
+  --cst-chrome: rgb(10 13 12 / 80%);
+  --cst-chrome-solid: #0c100e;
+  --cst-dock-scrim: rgb(8 12 18 / 28%);
+  --cst-dock-mask: linear-gradient(to bottom, transparent, rgb(0 0 0 / 14%) 12%, rgb(0 0 0 / 30%) 24%, rgb(0 0 0 / 54%) 36%, rgb(0 0 0 / 78%) 48%, var(--cst-index-mask) 60%);
+  --cst-surface-2: #121715;
+  --cst-ink: #e8eae6;
+  --cst-ink-2: #b4b9b3;
+  --cst-ink-3: #8a908a;
+  --cst-rule: #273029;
+  --cst-rule-strong: #e8eae6;
+  --cst-accent: #4fd69c;
+  --cst-accent-soft: rgb(79 214 156 / 12%);
+  --cst-label-bg: rgb(5 8 15 / 78%);
+  --cst-shadow: #020308;
+  --cst-ar-ice: #b6deee;
+  --cst-ar-hot: #ff6652;
+  --cst-ar-cold: #54cbe2;
+  --cst-ar-frost: rgb(173 218 237 / 42%);
+  --cst-ar-dim: rgb(173 218 237 / 25%);
+  --cst-ar-scan: rgb(175 217 238 / 2.4%);
+  --cst-gem-amber: #ee9f3e;
+  --cst-gem-ruby: #e66a7c;
+  --cst-st-ask: #ee9f3e;
+  --cst-st-block: #e66a7c;
+  --cst-st-review: #5cc49c;
+  --cst-st-queue: #6e93e6;
+  --cst-st-run: #f4f8ff;
+  --cst-st-draft: #9c978e;
+  --cst-line: 1px;
+  --cst-line-strong: 2px;
+  --cst-edge: 1.2px;
+  --cst-negative: -1.2px;
+  --cst-space-0-5: 4px;
+  --cst-space-1: 8px;
+  --cst-space-1-5: 12px;
+  --cst-space-2: 16px;
+  --cst-space-3: 24px;
+  --cst-space-4: 32px;
+  --cst-space-5: 48px;
+  --cst-space-6: 64px;
+  --cst-blur: 16px;
+  --cst-float: 28px;
+  --cst-label-w: 156px;
+  --cst-owner-w: 232px;
+  --cst-running: #fbbf24;
+  --cst-completed: #60a5fa;
+  --cst-error: #f15757;
+  --cst-session-w: 188px;
+  --cst-session-h: 64px;
+  --cst-session-line: 18px;
+  --cst-tap: 40px;
+  --cst-type-meta: 13px;
+  --cst-type-small: 14px;
+  --cst-radius-round: 50%;
+  --cst-radius-pill: 9999px;
+  --cst-fade-in: 140ms ease-in-out;
+  --cst-fade-out: 110ms ease-in-out;
+  --cst-control-time: 180ms ease-in-out;
+  --cst-sans: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, "Apple SD Gothic Neo", "Segoe UI", "Malgun Gothic", sans-serif;
+  --cst-mono: "IBM Plex Mono", "Pretendard Variable", Pretendard, ui-monospace, monospace;
+}
+
+html[data-design="index"] {
+  --bg: var(--cst-bg);
+  --chrome-solid: var(--cst-chrome-solid);
+  --chrome: var(--cst-chrome);
+  --surface-2: var(--cst-surface-2);
+  --ink: var(--cst-ink);
+  --ink-2: var(--cst-ink-2);
+  --ink-3: var(--cst-ink-3);
+  --rule: var(--cst-rule);
+  --rule-strong: var(--cst-rule-strong);
+  --index-accent: var(--cst-accent);
+  --index-accent-soft: var(--cst-index-accent-soft);
+  --zero: 0px;
+  --line: 1px solid var(--cst-rule);
+  --strong: 2px solid var(--cst-rule-strong);
+  --active: 2px solid var(--cst-accent);
+  --space: var(--cst-space-2);
+  --sm: var(--cst-space-1);
+  --md: var(--cst-space-1-5);
+  --xs: var(--cst-space-0-5);
+  --top: var(--cst-index-tool-h);
+  --cap: var(--cst-index-cap);
+  --glyph: var(--cst-index-glyph);
+  --meta: var(--cst-meta);
+  --badge: var(--cst-badge);
+  --body: var(--cst-body);
+  --sans: var(--cst-sans);
+  --mono: var(--cst-mono);
+  --font-min: var(--cst-font-min);
+  --chat-size: var(--cst-index-chat-size);
+
+  --foreground: var(--cst-ink);
+  --background: var(--cst-chrome-solid);
+  --card: var(--cst-chrome-solid);
+  --card-foreground: var(--cst-ink);
+  --popover: var(--cst-chrome-solid);
+  --popover-foreground: var(--cst-ink);
+  --muted: var(--cst-surface-2);
+  --muted-foreground: var(--cst-ink-3);
+  --border: var(--cst-rule);
+  --input: var(--cst-rule);
+  --primary: var(--cst-accent);
+  --primary-foreground: var(--cst-bg);
+  --secondary: var(--cst-surface-2);
+  --secondary-foreground: var(--cst-ink);
+  --accent: var(--cst-surface-2);
+  --accent-foreground: var(--cst-ink);
+  --color-accent: var(--cst-surface-2);
+  --ring: var(--cst-accent);
+  --radius: 0px;
+  --radius-root: 0px;
+  --radius-floor: 0px;
+  --radius-mark: 0px;
+  --radius-pill: 0px;
+  --v3-complete: var(--cst-index-complete);
+}
+
+html[data-design="index"] :is(.v3-shell, .v3-surface, .approved-dialog, .v3-frame-seat) {
+  --v3-complete: var(--cst-index-complete);
+  --accent: var(--cst-surface-2);
+  --radius-root: 0px;
+  --radius-floor: 0px;
+  --radius-mark: 0px;
+  --radius-pill: 0px;
+  --v3-accent: var(--cst-accent);
+  --v3-type-meta: var(--cst-meta);
+  --v3-type-badge: var(--cst-badge);
+  --v3-font-family: var(--cst-sans);
+  --v3-text-primary: var(--cst-ink);
+  --v3-text-secondary: var(--cst-ink-2);
+  --muted-foreground: var(--cst-ink-3);
+  --foreground: var(--cst-ink);
+  --background: var(--cst-chrome-solid);
+  --persistent-session-line: var(--cst-rule);
+  --persistent-session-paper: var(--cst-chrome-solid);
+  --v3-outer-inset: 0px;
+  --v3-card-gap: var(--cst-space-1);
+  font: var(--cst-body);
+  color: var(--cst-ink);
+  background: var(--cst-chrome-solid);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
